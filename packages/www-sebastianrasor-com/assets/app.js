@@ -259,6 +259,8 @@ let halted = false;
 let rebooting = false;
 let txChunks = [];
 let txTimer = null;
+let pendingResize = null;
+let resizeTimer = null;
 
 function flushInput() {
   txTimer = null;
@@ -295,12 +297,29 @@ function sendInput(str) {
   }
 }
 
+function flushResize() {
+  resizeTimer = null;
+  if (!vm || !started || !pendingResize) return;
+
+  const ctrlRxQueue = vm.v86?.cpu?.devices?.virtio_console?.virtio?.queues?.[2];
+  if (!ctrlRxQueue?.is_configured() || !ctrlRxQueue.has_request()) {
+    resizeTimer = setTimeout(flushResize, 8);
+    return;
+  }
+
+  const size = pendingResize;
+  pendingResize = null;
+  vm.bus.send("virtio-console0-resize", size);
+}
+
 function sendResize(cols, rows) {
   if (!vm || !started) return;
   const safeCols = Math.max(20, Math.floor(Number(cols) || 80));
   const safeRows = Math.max(6, Math.floor(Number(rows) || 24));
-  // v86's VirtioConsole.SendWindowSize writes its two arguments in swapped order into Linux's { cols, rows }
-  vm.bus.send("virtio-console0-resize", [safeRows, safeCols]);
+  pendingResize = [safeCols, safeRows];
+  if (resizeTimer === null) {
+    flushResize();
+  }
 }
 
 function restartVm(oldVm, pendingStr = "") {
@@ -310,6 +329,9 @@ function restartVm(oldVm, pendingStr = "") {
   vm = null;
   started = false;
   txChunks = pendingStr ? [encoder.encode(pendingStr)] : [];
+  pendingResize = null;
+  clearTimeout(resizeTimer);
+  resizeTimer = null;
   setTimeout(async () => {
     if (oldVm) {
       await oldVm.destroy();
@@ -400,6 +422,9 @@ async function bootVm() {
     halted = true;
     started = false;
     txChunks = [];
+    pendingResize = null;
+    clearTimeout(resizeTimer);
+    resizeTimer = null;
     closeSerialRelay();
     instance.stop();
     io.print("\r\n\x1b[2m[System halted — press any key to reboot]\x1b[0m");
