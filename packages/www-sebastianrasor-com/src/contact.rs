@@ -19,7 +19,7 @@ use axum::{
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter, clock::Clock};
 use hickory_resolver::{
     TokioResolver,
-    config::{CLOUDFLARE, ResolverConfig},
+    config::{GOOGLE, ResolveHosts, ResolverConfig},
     net::{NetError, runtime::TokioRuntimeProvider},
 };
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Tokio1Executor, message::Mailbox};
@@ -116,14 +116,13 @@ struct AppState {
 }
 
 pub fn app(config: Config) -> Result<Router, NetError> {
-    let mut resolver_builder = TokioResolver::builder_tokio().unwrap_or_else(|_| {
-        TokioResolver::builder_with_config(
-            ResolverConfig::udp_and_tcp(&CLOUDFLARE),
-            TokioRuntimeProvider::default(),
-        )
-    });
+    let mut resolver_builder = TokioResolver::builder_with_config(
+        ResolverConfig::udp_and_tcp(&GOOGLE),
+        TokioRuntimeProvider::default(),
+    );
     resolver_builder.options_mut().timeout = Duration::from_secs(5);
     resolver_builder.options_mut().attempts = 1;
+    resolver_builder.options_mut().use_hosts_file = ResolveHosts::Never;
 
     let quota = Quota::per_hour(const { NonZeroU32::new(12).unwrap() })
         .allow_burst(const { NonZeroU32::new(2).unwrap() });
