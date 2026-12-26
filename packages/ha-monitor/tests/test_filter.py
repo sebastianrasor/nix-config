@@ -57,20 +57,21 @@ class TelemetryFilterTest(unittest.TestCase):
     def test_ignores_config_domains_and_noisy_substrings(self) -> None:
         for eid in (
             "select.kitchen_dimmer_led_mode",
+            "light.kitchen_dimmer_light_rgb_indicator",
             "number.living_room_hold_time",
             "button.identify",
             "update.ha_mcp",
             "sensor.kitchen_dimmer_power",
             "sensor.bedroom_1_motion_sensor_battery",
-            "sensor.microwave_plug_voltage",
-            "binary_sensor.living_room_front_door_sensor_front_door_bypassable",
-            "binary_sensor.bed_presence_c945b8_bed_occupied_left_fast",
-            "sensor.emporia_vue_3_ct_clamp_12_opposite_phase_power",
+            "sensor.kitchen_microwave_plug_voltage",
+            "binary_sensor.living_room_front_door_sensor_bypassable",
+            "binary_sensor.bedroom_1_bed_presence_bed_occupied_left_fast",
+            "sensor.garage_emporia_vue_3_ct_clamp_12_opposite_phase_power",
         ):
             self.assertIsNone(self.f.process(_change(eid, "off", "on"), self.awake_home))
 
     def test_keeps_emporia_phase_voltage_with_deadband(self) -> None:
-        eid = "sensor.emporia_vue_3_phase_a_voltage"
+        eid = "sensor.garage_emporia_vue_3_phase_a_voltage"
         self.assertIsNone(
             self.f.process(_change(eid, None, "124.0", device_class="voltage", unit="V", added=True), self.awake_home)
         )
@@ -82,7 +83,7 @@ class TelemetryFilterTest(unittest.TestCase):
         self.assertEqual(ev.detail, "125.5V -> 120.5V")
 
     def test_power_deadband_and_active_boundary_crossing(self) -> None:
-        eid = "sensor.microwave_plug_power"
+        eid = "sensor.kitchen_microwave_plug_power"
         self.f.process(_change(eid, None, "0.0", device_class="power", unit="W", added=True), self.awake_home)
         self.assertIsNone(
             self.f.process(_change(eid, "0.0", "4.0", device_class="power", unit="W"), self.awake_home)
@@ -98,8 +99,17 @@ class TelemetryFilterTest(unittest.TestCase):
         ev2 = self.f.process(_change(eid, "60.0", "110.0", device_class="power", unit="W"), self.awake_home)
         self.assertIsNotNone(ev2)
 
+        # Emporia main power uses 200W active threshold instead of 15W.
+        main_eid = "sensor.garage_emporia_vue_3_total_power"
+        self.f.process(_change(main_eid, None, "10.0", device_class="power", unit="W", added=True), self.awake_home)
+        self.assertIsNone(
+            self.f.process(_change(main_eid, "10.0", "40.0", device_class="power", unit="W"), self.awake_home)
+        )
+        main_ev = self.f.process(_change(main_eid, "40.0", "220.0", device_class="power", unit="W"), self.awake_home)
+        self.assertIsNotNone(main_ev)
+
     def test_fault_transitions_always_pass_and_urgency_rules(self) -> None:
-        eid = "sensor.fridge_outlet_power_top"
+        eid = "sensor.kitchen_fridge_outlet_power_top"
         self.f.process(_change(eid, None, "65.0", device_class="power", unit="W", added=True), self.awake_home)
         ev = self.f.process(_change(eid, "65.0", "unavailable", device_class="power", unit="W"), self.awake_home)
         self.assertIsNotNone(ev)
@@ -107,14 +117,14 @@ class TelemetryFilterTest(unittest.TestCase):
 
         # Normal motion while awake/home is not urgent, but urgent when away.
         m_home = self.f.process(
-            _change("binary_sensor.kitchen_motion", "off", "on", device_class="motion"),
+            _change("binary_sensor.kitchen_motion_sensor_filtered", "off", "on", device_class="motion"),
             self.awake_home,
         )
         self.assertIsNotNone(m_home)
         self.assertFalse(m_home.urgent)
 
         m_away = self.f.process(
-            _change("binary_sensor.kitchen_motion", "off", "on", device_class="motion"),
+            _change("binary_sensor.kitchen_motion_sensor_filtered", "off", "on", device_class="motion"),
             self.away,
         )
         self.assertIsNotNone(m_away)

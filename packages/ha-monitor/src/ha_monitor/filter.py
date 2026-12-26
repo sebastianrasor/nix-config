@@ -61,6 +61,7 @@ IGNORED_SUBSTRINGS = (
     "_rssi",
     "_lqi",
     "_led_",
+    "_light_rgb_indicator",
     "_transition",
     "_bypassable",
     "_fast",
@@ -91,16 +92,16 @@ class SemanticEvent:
 
 
 def _is_emporia_phase_voltage(entity_id: str) -> bool:
-    return entity_id.startswith("sensor.emporia_vue_3_phase_") and entity_id.endswith(
+    return entity_id.startswith("sensor.garage_emporia_vue_3_phase_") and entity_id.endswith(
         "_voltage"
     )
 
 
 def _is_emporia_main_power(entity_id: str) -> bool:
     return entity_id in (
-        "sensor.emporia_vue_3_total_power",
-        "sensor.emporia_vue_3_ct_clamp_a_power",
-        "sensor.emporia_vue_3_ct_clamp_b_power",
+        "sensor.garage_emporia_vue_3_total_power",
+        "sensor.garage_emporia_vue_3_ct_clamp_a_power",
+        "sensor.garage_emporia_vue_3_ct_clamp_b_power",
     )
 
 
