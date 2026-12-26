@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,10 @@ READONLY_MCP_TOOLS = [
     "ha_get_skill_guide",
     "ha_eval_template",
     "ha_get_state",
+    "ha_get_entity",
+    "ha_get_device",
+    "ha_get_integration",
+    "ha_list_floors_areas",
     "ha_search",
     "ha_get_history",
     "ha_get_logs",
@@ -40,6 +44,13 @@ VALID_SEVERITIES = frozenset({"none", "info", "warning", "critical"})
 
 
 @dataclass(frozen=True)
+class ProposedAction:
+    title: str
+    service: str
+    entity_id: str
+
+
+@dataclass(frozen=True)
 class Tier2Verdict:
     alert: bool
     severity: str
@@ -48,6 +59,7 @@ class Tier2Verdict:
     message: str
     evidence: list[str]
     suggested_baseline_note: str = ""
+    proposed_actions: list[ProposedAction] = field(default_factory=list)
     raw_status: str = ""
 
 
@@ -138,6 +150,20 @@ def parse_agy_output(raw_stdout: str) -> Tier2Verdict:
     if not isinstance(evidence, list):
         evidence = []
 
+    raw_actions = data.get("proposed_actions")
+    proposed_actions: list[ProposedAction] = []
+    if isinstance(raw_actions, list):
+        for item in raw_actions:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title", "")).strip()
+            service = str(item.get("service", "")).strip()
+            entity_id = str(item.get("entity_id", "")).strip()
+            if title and service and entity_id:
+                proposed_actions.append(
+                    ProposedAction(title=title, service=service, entity_id=entity_id)
+                )
+
     return Tier2Verdict(
         alert=bool(data.get("alert", False)),
         severity=severity,
@@ -146,6 +172,7 @@ def parse_agy_output(raw_stdout: str) -> Tier2Verdict:
         message=str(data.get("message", "")).strip(),
         evidence=[str(item) for item in evidence],
         suggested_baseline_note=str(data.get("suggested_baseline_note", "")).strip(),
+        proposed_actions=proposed_actions,
         raw_status=status,
     )
 
@@ -226,9 +253,16 @@ class Tier2Investigator:
             "Investigate this Tier-1 Home Assistant escalation and determine whether it is a "
             "real anomaly worth alerting the homeowner about.\n"
             "First read `home-baseline.md` if needed, then verify using read-only ha-mcp tools "
-            "(ha_get_history, ha_get_logs, ha_get_automation_traces, ha_eval_template, ha_get_state). "
-            "If this turns out to be benign or expected, set alert=false, severity='none', and "
-            "propose a concise one-line `suggested_baseline_note` so Tier 1 stops escalating it.\n\n"
+            "(ha_get_history, ha_get_logs, ha_get_automation_traces, ha_eval_template, ha_get_state, "
+            "ha_get_entity, ha_get_device). "
+            "If this turns out to be benign or expected, set alert=false, severity='none', "
+            "proposed_actions=[], and propose a concise one-line `suggested_baseline_note` so Tier 1 stops escalating it.\n"
+            "When alert=true, you may include up to 2 `proposed_actions` (short <=20 char `title`, "
+            "`service`, and exact `entity_id`) ONLY from these safe-direction services when one-tap "
+            "remediation directly helps: cover.close_cover, lock.lock, light.turn_off, switch.turn_off, "
+            "fan.turn_off, media_player.turn_off, climate.turn_off, vacuum.return_to_base; otherwise use []. "
+            "Also include a concise `suggested_baseline_note` describing the pattern in case the homeowner "
+            "taps 'Normal (Learn)'.\n\n"
             f"## Tier-1 Escalation\n"
             f"- Reason: {tier1_verdict.reason}\n"
             f"- Note: {tier1_verdict.note}\n"
@@ -251,7 +285,9 @@ class Tier2Investigator:
             "Look for slow-burn anomalies, repeating integration errors, sensor drift/flatlines, "
             "unusual energy creep, or automation gaps that haven't been automated yet.\n"
             "Set alert=true (severity='info' for digest/recommendations, 'warning' for real issues needing attention) "
-            "only if there is something actionable to surface.\n\n"
+            "only if there is something actionable to surface. Include `proposed_actions` (max 2, safe-direction "
+            "services only: cover.close_cover, lock.lock, light.turn_off, switch.turn_off, fan.turn_off, "
+            "media_player.turn_off, climate.turn_off, vacuum.return_to_base) only if immediately helpful, else [].\n\n"
             f"## Active Monitor Alerts\n{alerts_block}\n\n"
             f"## Recent Watch Journal\n{journal_excerpt or '(empty)'}\n"
         )

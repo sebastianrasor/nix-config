@@ -63,12 +63,22 @@ class Tier2Test(unittest.TestCase):
                 "message": "Unlocked while asleep.",
                 "evidence": ["lock.back_door changed at 02:14"],
                 "suggested_baseline_note": "",
+                "proposed_actions": [
+                    {
+                        "title": "Lock Back Door",
+                        "service": "lock.lock",
+                        "entity_id": "lock.back_door",
+                    }
+                ],
             },
         }
         verdict = parse_agy_output(json.dumps(envelope))
         self.assertTrue(verdict.alert)
         self.assertEqual(verdict.severity, "warning")
         self.assertEqual(verdict.fingerprint, "back_door_night")
+        self.assertEqual(len(verdict.proposed_actions), 1)
+        self.assertEqual(verdict.proposed_actions[0].service, "lock.lock")
+        self.assertEqual(verdict.proposed_actions[0].entity_id, "lock.back_door")
 
         captured_cmd: list[str] = []
 

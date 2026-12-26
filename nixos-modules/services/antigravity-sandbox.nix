@@ -23,6 +23,10 @@ let
     "ha_get_skill_guide"
     "ha_eval_template"
     "ha_get_state"
+    "ha_get_entity"
+    "ha_get_device"
+    "ha_get_integration"
+    "ha_list_floors_areas"
     "ha_search"
     "ha_get_history"
     "ha_get_logs"
@@ -106,6 +110,40 @@ let
         suggested_baseline_note = {
           type = "string";
         };
+        proposed_actions = {
+          type = "array";
+          maxItems = 2;
+          items = {
+            type = "object";
+            properties = {
+              title = {
+                type = "string";
+              };
+              service = {
+                type = "string";
+                enum = [
+                  "cover.close_cover"
+                  "lock.lock"
+                  "light.turn_off"
+                  "switch.turn_off"
+                  "fan.turn_off"
+                  "media_player.turn_off"
+                  "climate.turn_off"
+                  "vacuum.return_to_base"
+                ];
+              };
+              entity_id = {
+                type = "string";
+              };
+            };
+            required = [
+              "title"
+              "service"
+              "entity_id"
+            ];
+            additionalProperties = false;
+          };
+        };
       };
       required = [
         "alert"
@@ -115,6 +153,7 @@ let
         "message"
         "evidence"
         "suggested_baseline_note"
+        "proposed_actions"
       ];
       additionalProperties = false;
     }
@@ -127,10 +166,11 @@ let
 
     You are the read-only Tier-2 Home Assistant anomaly investigator.
     - Read `home-baseline.md` in this workspace to avoid flagging expected household behavior.
-    - Verify escalations using read-only `ha-mcp` tools (`ha_get_history`, `ha_get_logs`, `ha_get_automation_traces`, `ha_eval_template`, `ha_get_state`) before deciding to alert.
+    - Verify escalations using read-only `ha-mcp` tools (`ha_get_history`, `ha_get_logs`, `ha_get_automation_traces`, `ha_eval_template`, `ha_get_state`, `ha_get_entity`, `ha_get_device`) before deciding to alert.
     - Do not duplicate alerts already handled by existing native Home Assistant automations unless the automation itself appears broken or silent.
     - Return concise, evidence-backed structured JSON matching the provided schema.
-    - When an escalation turns out to be benign or expected, set `alert: false`, `severity: "none"`, and provide a one-line `suggested_baseline_note` describing the normal pattern.
+    - When `alert: true` and a safe-direction one-tap action directly resolves the issue, include up to 2 `proposed_actions` (short <=20 char `title`, allowlisted `service`, exact `entity_id`); otherwise return `proposed_actions: []`.
+    - When an escalation turns out to be benign or expected, set `alert: false`, `severity: "none"`, `proposed_actions: []`, and provide a one-line `suggested_baseline_note` describing the normal pattern.
   '';
 
   haMonitorSeedBaselineFile = pkgs.writeText "home-baseline.md" ''

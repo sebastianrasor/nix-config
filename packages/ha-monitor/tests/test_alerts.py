@@ -6,8 +6,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ha_monitor.alerts import AlertManager
-from ha_monitor.tier2 import Tier2Verdict
+from ha_monitor.alerts import AlertManager, build_notification_actions
+from ha_monitor.tier2 import ProposedAction, Tier2Verdict
 
 
 class AlertManagerTest(unittest.TestCase):
@@ -79,6 +79,126 @@ class AlertManagerTest(unittest.TestCase):
             mgr.append_journal({"msg": "y"})
             self.assertTrue((root / "journal.jsonl.1").is_file())
             self.assertIn('"y"', mgr.read_recent_journal())
+
+    def test_dynamic_actions_validation_and_learn_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            webhook = root / "notify-webhook-url"
+            webhook.write_text("https://ha.invalid/api/webhook/test\n", encoding="utf-8")
+            baseline = root / "home-baseline.md"
+            baseline.write_text("# Home Baseline\n\n- Initial rule\n", encoding="utf-8")
+            sent: list[dict] = []
+
+            def fake_post(url: str, payload: dict, timeout: float) -> int:
+                del url, timeout
+                sent.append(payload)
+                return 200
+
+            mgr = AlertManager(
+                state_file=root / "state.json",
+                journal_file=root / "journal.jsonl",
+                suggested_notes_file=root / "notes.md",
+                webhook_url_file=webhook,
+                baseline_file=baseline,
+                action_ttl_seconds=1800.0,
+                post_fn=fake_post,
+            )
+
+            verdict = Tier2Verdict(
+                alert=True,
+                severity="warning",
+                fingerprint="garage_left_open",
+                title="Garage left open",
+                message="Garage door open for 25 minutes while asleep.",
+                evidence=["cover.garage_door=open"],
+                suggested_baseline_note="Garage door open briefly around 22:00 is normal.",
+                proposed_actions=[
+                    ProposedAction(
+                        title="Close Garage Door",
+                        service="cover.close_cover",
+                        entity_id="cover.garage_door",
+                    ),
+                    # Disallowed unsafe service must be dropped.
+                    ProposedAction(
+                        title="Unlock Front Door",
+                        service="lock.unlock",
+                        entity_id="lock.front_door",
+                    ),
+                    # Domain mismatch must be dropped.
+                    ProposedAction(
+                        title="Wrong Domain",
+                        service="cover.close_cover",
+                        entity_id="light.garage",
+                    ),
+                    # Hallucinated entity not in ShadowState must be dropped.
+                    ProposedAction(
+                        title="Turn Off Ghost",
+                        service="light.turn_off",
+                        entity_id="light.does_not_exist",
+                    ),
+                    ProposedAction(
+                        title="Turn Off Garage Light Very Long Title",
+                        service="light.turn_off",
+                        entity_id="light.garage",
+                    ),
+                ],
+            )
+            valid = {"cover.garage_door", "lock.front_door", "light.garage"}
+            self.assertTrue(mgr.dispatch(verdict, now=1000.0, valid_entities=valid))
+            actions = sent[0]["actions"]
+            self.assertEqual(len(actions), 3)
+            self.assertEqual(
+                actions[0],
+                {
+                    "action": "HAMON|cover.close_cover|cover.garage_door|2800",
+                    "title": "Close Garage Door",
+                },
+            )
+            self.assertEqual(
+                actions[1]["action"],
+                "HAMON|light.turn_off|light.garage|2800",
+            )
+            self.assertLessEqual(len(actions[1]["title"]), 24)
+            self.assertEqual(
+                actions[2],
+                {
+                    "action": "HAMON_LEARN|garage_left_open",
+                    "title": "Normal (Learn)",
+                },
+            )
+
+            # Tapping Normal (Learn) promotes the saved note into home-baseline.md.
+            learned = mgr.apply_learned_baseline("garage_left_open")
+            self.assertEqual(
+                learned, "Garage door open briefly around 22:00 is normal."
+            )
+            content = baseline.read_text(encoding="utf-8")
+            self.assertIn("## Learned Patterns", content)
+            self.assertIn(
+                "- `garage_left_open`: Garage door open briefly around 22:00 is normal.",
+                content,
+            )
+            # Duplicate feedback is a no-op once cleared.
+            self.assertIsNone(mgr.apply_learned_baseline("garage_left_open"))
+
+    def test_build_notification_actions_caps_at_two_proposed(self) -> None:
+        verdict = Tier2Verdict(
+            alert=True,
+            severity="warning",
+            fingerprint="many_lights",
+            title="Lights left on",
+            message="Several lights on.",
+            evidence=[],
+            proposed_actions=[
+                ProposedAction("Light 1", "light.turn_off", "light.one"),
+                ProposedAction("Light 2", "light.turn_off", "light.two"),
+                ProposedAction("Light 3", "light.turn_off", "light.three"),
+            ],
+        )
+        actions = build_notification_actions(verdict, None, now=500.0, ttl_seconds=600.0)
+        self.assertEqual(len(actions), 3)
+        self.assertTrue(actions[0]["action"].endswith("|1100"))
+        self.assertEqual(actions[2]["action"], "HAMON_LEARN|many_lights")
 
 
 if __name__ == "__main__":

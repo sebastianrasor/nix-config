@@ -43,6 +43,7 @@ def _build_components(
         journal_file=config.journal_file,
         suggested_notes_file=config.suggested_notes_file,
         webhook_url_file=config.notify_webhook_url_file,
+        baseline_file=config.baseline_file,
         cooldown_seconds=config.alert_cooldown_seconds,
         journal_max_bytes=config.journal_max_bytes,
     )
@@ -128,13 +129,15 @@ async def _process_episode(
         )
         return
 
-    notified = await asyncio.to_thread(alerts.dispatch, t2, now)
+    valid_entities = set(shadow.entities.keys())
+    notified = await asyncio.to_thread(alerts.dispatch, t2, now, valid_entities)
     logger.info(
-        "Tier-2 verdict: alert=%s severity=%s fingerprint=%s notified=%s",
+        "Tier-2 verdict: alert=%s severity=%s fingerprint=%s notified=%s actions=%d",
         t2.alert,
         t2.severity,
         t2.fingerprint,
         notified,
+        len(t2.proposed_actions),
     )
     alerts.append_journal(
         {
@@ -147,6 +150,14 @@ async def _process_episode(
             "title": t2.title,
             "message": t2.message,
             "evidence": t2.evidence,
+            "proposed_actions": [
+                {
+                    "title": a.title,
+                    "service": a.service,
+                    "entity_id": a.entity_id,
+                }
+                for a in t2.proposed_actions
+            ],
             "notified": notified,
             "suggested_baseline_note": t2.suggested_baseline_note,
         }
@@ -206,6 +217,29 @@ async def run_daemon(config: MonitorConfig) -> None:
             return
         ctx = shadow.household_context()
         for ch in changes:
+            if (
+                ch.entity_id == "input_text.ha_monitor_feedback"
+                and ch.new_state
+                and ch.new_state != ch.old_state
+                and ch.new_state not in ("unknown", "unavailable")
+            ):
+                fp = ch.new_state.split("|", 1)[0].strip()
+                if fp:
+                    learned = alerts.apply_learned_baseline(fp)
+                    if learned:
+                        logger.info(
+                            "Learned baseline pattern for fingerprint=%s from feedback",
+                            fp,
+                        )
+                        alerts.append_journal(
+                            {
+                                "ts": now,
+                                "source": "baseline_learned",
+                                "fingerprint": fp,
+                                "note": learned,
+                            }
+                        )
+                continue
             semantic = telemetry_filter.process(ch, ctx)
             if semantic is not None:
                 coalescer.add(semantic, now)

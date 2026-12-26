@@ -27,6 +27,7 @@ IGNORED_DOMAINS = frozenset(
         "notify",
         "counter",
         "input_datetime",
+        "input_text",
     }
 )
 
