@@ -1,0 +1,293 @@
+"""Orchestration loop for the two-tier HA anomaly monitor daemon."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+import logging
+import signal
+import time
+from typing import Any
+
+from ha_monitor.alerts import AlertManager
+from ha_monitor.coalescer import EpisodeCoalescer
+from ha_monitor.config import MonitorConfig
+from ha_monitor.filter import SemanticEvent, TelemetryFilter
+from ha_monitor.state import ShadowState
+from ha_monitor.tier1 import Tier1Watcher
+from ha_monitor.tier2 import Tier2Investigator, sync_readonly_mcp_config
+from ha_monitor.watchdog import SyntheticWatchdog
+
+logger = logging.getLogger(__name__)
+
+
+def _build_components(
+    config: MonitorConfig,
+) -> tuple[Tier1Watcher, Tier2Investigator, AlertManager]:
+    tier1 = Tier1Watcher(
+        llama_url=config.llama_url,
+        baseline_file=config.baseline_file,
+        timeout_seconds=config.tier1_timeout_seconds,
+    )
+    tier2 = Tier2Investigator(
+        agy_bin=config.agy_bin,
+        workspace_dir=config.workspace_dir,
+        settings_file=config.monitor_settings_file,
+        schema_file=config.verdict_schema_file,
+        tier2_model=config.tier2_model,
+        audit_model=config.audit_model,
+        timeout_seconds=config.tier2_timeout_seconds,
+    )
+    alerts = AlertManager(
+        state_file=config.state_file,
+        journal_file=config.journal_file,
+        suggested_notes_file=config.suggested_notes_file,
+        webhook_url_file=config.notify_webhook_url_file,
+        cooldown_seconds=config.alert_cooldown_seconds,
+        journal_max_bytes=config.journal_max_bytes,
+    )
+    return tier1, tier2, alerts
+
+
+async def _process_episode(
+    events: list[SemanticEvent],
+    shadow: ShadowState,
+    tier1: Tier1Watcher,
+    tier2: Tier2Investigator,
+    alerts: AlertManager,
+    recent_episodes: deque[str],
+    now: float,
+) -> None:
+    if not events:
+        return
+
+    context_summary = shadow.build_context_summary(now)
+    active = alerts.active_fingerprints(now)
+    recent_list = list(recent_episodes)
+
+    try:
+        t1 = await asyncio.to_thread(
+            tier1.evaluate, events, context_summary, recent_list, active
+        )
+    except Exception as exc:
+        logger.warning("Tier-1 evaluation failed (%d events): %s", len(events), exc)
+        alerts.append_journal(
+            {
+                "ts": now,
+                "source": "tier1_error",
+                "event_count": len(events),
+                "error": str(exc),
+            }
+        )
+        return
+
+    logger.info(
+        "Tier-1 verdict: action=%s events=%d reason=%s",
+        t1.action,
+        len(events),
+        t1.reason,
+    )
+    recent_episodes.append(f"[{t1.action}] {t1.reason or t1.note}")
+
+    if t1.action == "ignore":
+        return
+
+    if t1.action == "log_watch":
+        alerts.append_journal(
+            {
+                "ts": now,
+                "source": "tier1_watch",
+                "reason": t1.reason,
+                "note": t1.note,
+                "entities": t1.entities_of_interest,
+                "events": [
+                    {
+                        "entity_id": e.entity_id,
+                        "kind": e.kind,
+                        "detail": e.detail,
+                    }
+                    for e in events
+                ],
+            }
+        )
+        return
+
+    try:
+        t2 = await asyncio.to_thread(
+            tier2.investigate_escalation, events, context_summary, t1, recent_list
+        )
+    except Exception as exc:
+        logger.error("Tier-2 investigation failed: %s", exc)
+        alerts.append_journal(
+            {
+                "ts": now,
+                "source": "tier2_error",
+                "tier1_reason": t1.reason,
+                "error": str(exc),
+            }
+        )
+        return
+
+    notified = await asyncio.to_thread(alerts.dispatch, t2, now)
+    logger.info(
+        "Tier-2 verdict: alert=%s severity=%s fingerprint=%s notified=%s",
+        t2.alert,
+        t2.severity,
+        t2.fingerprint,
+        notified,
+    )
+    alerts.append_journal(
+        {
+            "ts": now,
+            "source": "tier2_escalation",
+            "tier1_reason": t1.reason,
+            "alert": t2.alert,
+            "severity": t2.severity,
+            "fingerprint": t2.fingerprint,
+            "title": t2.title,
+            "message": t2.message,
+            "evidence": t2.evidence,
+            "notified": notified,
+            "suggested_baseline_note": t2.suggested_baseline_note,
+        }
+    )
+
+
+async def run_daemon(config: MonitorConfig) -> None:
+    from ha_monitor.ws_client import run_websocket_loop
+
+    if not config.ha_token_file.is_file():
+        raise FileNotFoundError(f"HA token file missing: {config.ha_token_file}")
+    token = config.ha_token_file.read_text(encoding="utf-8").strip()
+    if not token:
+        raise ValueError(f"HA token file is empty: {config.ha_token_file}")
+
+    synced = sync_readonly_mcp_config(
+        config.global_mcp_config_file, config.workspace_mcp_config_file
+    )
+    if synced:
+        logger.info("Synced read-only MCP config to %s", config.workspace_mcp_config_file)
+    else:
+        logger.warning(
+            "Global MCP config at %s did not contain ha-mcp; leaving workspace MCP config unchanged",
+            config.global_mcp_config_file,
+        )
+
+    shadow = ShadowState()
+    telemetry_filter = TelemetryFilter()
+    watchdog = SyntheticWatchdog()
+    coalescer = EpisodeCoalescer(
+        quiet_seconds=config.episode_quiet_seconds,
+        max_seconds=config.episode_max_seconds,
+        urgent_flush_seconds=config.urgent_flush_seconds,
+    )
+    tier1, tier2, alerts = _build_components(config)
+    recent_episodes: deque[str] = deque(maxlen=5)
+    stop_event = asyncio.Event()
+    episode_queue: asyncio.Queue[list[SemanticEvent]] = asyncio.Queue()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    async def on_event(event: dict[str, Any], is_initial: bool) -> None:
+        now = time.time()
+        if is_initial:
+            shadow.entities.clear()
+        changes = shadow.apply_event(event, now=now)
+        if is_initial:
+            # Seed numeric deadbands on initial sync and reconnect without emitting startup floods.
+            for ch in changes:
+                telemetry_filter.process(ch, shadow.household_context())
+            logger.info("Initial entity sync complete (%d entities)", len(shadow.entities))
+            return
+        ctx = shadow.household_context()
+        for ch in changes:
+            semantic = telemetry_filter.process(ch, ctx)
+            if semantic is not None:
+                coalescer.add(semantic, now)
+
+    async def scheduler_task() -> None:
+        last_watchdog = time.time()
+        while not stop_event.is_set():
+            now = time.time()
+            if now - last_watchdog >= config.watchdog_interval_seconds:
+                last_watchdog = now
+                for synth in watchdog.scan(shadow, now):
+                    coalescer.add(synth, now)
+            if coalescer.should_flush(now):
+                episode = coalescer.flush(now)
+                if episode:
+                    await episode_queue.put(episode)
+            await asyncio.sleep(0.5)
+
+    async def worker_task() -> None:
+        while not stop_event.is_set() or not episode_queue.empty():
+            try:
+                episode = await asyncio.wait_for(episode_queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            await _process_episode(
+                events=episode,
+                shadow=shadow,
+                tier1=tier1,
+                tier2=tier2,
+                alerts=alerts,
+                recent_episodes=recent_episodes,
+                now=time.time(),
+            )
+            episode_queue.task_done()
+
+    tasks = [
+        asyncio.create_task(
+            run_websocket_loop(
+                ws_url=config.ha_websocket_url,
+                token=token,
+                on_event=on_event,
+                stop_event=stop_event,
+            )
+        ),
+        asyncio.create_task(scheduler_task()),
+        asyncio.create_task(worker_task()),
+    ]
+    await stop_event.wait()
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def run_audit(config: MonitorConfig) -> int:
+    sync_readonly_mcp_config(
+        config.global_mcp_config_file, config.workspace_mcp_config_file
+    )
+    _, tier2, alerts = _build_components(config)
+    now = time.time()
+    journal_excerpt = alerts.read_recent_journal(max_lines=100)
+    active = alerts.active_fingerprints(now)
+    verdict = tier2.run_deep_audit(journal_excerpt, active)
+    notified = alerts.dispatch(verdict, now)
+    alerts.append_journal(
+        {
+            "ts": now,
+            "source": "deep_audit",
+            "alert": verdict.alert,
+            "severity": verdict.severity,
+            "fingerprint": verdict.fingerprint,
+            "title": verdict.title,
+            "message": verdict.message,
+            "evidence": verdict.evidence,
+            "notified": notified,
+            "suggested_baseline_note": verdict.suggested_baseline_note,
+        }
+    )
+    logger.info(
+        "Deep audit complete: alert=%s severity=%s fingerprint=%s notified=%s",
+        verdict.alert,
+        verdict.severity,
+        verdict.fingerprint,
+        notified,
+    )
+    return 0

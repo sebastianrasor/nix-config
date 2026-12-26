@@ -1,0 +1,86 @@
+"""Unit tests for Tier1Watcher."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from ha_monitor.filter import SemanticEvent
+from ha_monitor.tier1 import Tier1Watcher
+
+
+class Tier1WatcherTest(unittest.TestCase):
+    def test_payload_and_baseline_caching_and_verdict_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "home-baseline.md"
+            baseline.write_text("Desk cover stays open normally.", encoding="utf-8")
+            captured: list[dict] = []
+
+            def fake_post(url: str, payload: dict, timeout: float) -> dict:
+                captured.append({"url": url, "payload": payload, "timeout": timeout})
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "action": "escalate",
+                                        "reason": "Back door unlocked while asleep",
+                                        "note": "Check lock history",
+                                        "entities_of_interest": ["lock.back_door"],
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                }
+
+            watcher = Tier1Watcher(
+                llama_url="http://172.30.0.1:11435/",
+                baseline_file=baseline,
+                post_fn=fake_post,
+            )
+            ev = SemanticEvent(
+                timestamp=1700000000.0,
+                entity_id="lock.back_door",
+                friendly_name="Back Door Lock",
+                kind="state_change",
+                old_state="locked",
+                new_state="unlocked",
+                detail="locked -> unlocked",
+                urgent=True,
+            )
+            verdict = watcher.evaluate(
+                events=[ev],
+                context_summary="sleep_state=Asleep",
+                recent_episodes=["[ignore] quiet"],
+                active_alerts=[],
+            )
+            self.assertEqual(verdict.action, "escalate")
+            self.assertEqual(verdict.entities_of_interest, ["lock.back_door"])
+            self.assertEqual(
+                captured[0]["url"], "http://172.30.0.1:11435/v1/chat/completions"
+            )
+            sys_msg = captured[0]["payload"]["messages"][0]["content"]
+            self.assertIn("Desk cover stays open normally.", sys_msg)
+            self.assertEqual(
+                captured[0]["payload"]["chat_template_kwargs"],
+                {"enable_thinking": False},
+            )
+
+    def test_malformed_json_falls_back_to_log_watch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = Tier1Watcher(
+                llama_url="http://127.0.0.1:11435",
+                baseline_file=Path(tmp) / "missing.md",
+            )
+            verdict = watcher.parse_response(
+                {"choices": [{"message": {"content": "not valid json"}}]}
+            )
+            self.assertEqual(verdict.action, "log_watch")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -15,6 +15,23 @@ let
   guestMac = "02:00:00:00:00:01";
   tailscaleInterface = config.services.tailscale.interfaceName;
   tailscaleTargets = builtins.filter (target: target.viaTailscale) cfg.allowedTargets;
+  hostTargets = builtins.filter (target: target.address == cfg.hostAddress) cfg.allowedTargets;
+
+  haMonitorDir = "/var/lib/antigravity/home/ha-monitor";
+  haMonitorWorkspace = "${haMonitorDir}/workspace";
+  haMonitorReadonlyTools = [
+    "ha_get_skill_guide"
+    "ha_eval_template"
+    "ha_get_state"
+    "ha_search"
+    "ha_get_history"
+    "ha_get_logs"
+    "ha_get_automation_traces"
+    "ha_get_system_health"
+    "ha_get_overview"
+    "ha_get_camera_image"
+    "ha_get_todo"
+  ];
 
   guestHosts = builtins.foldl' (
     acc: target:
@@ -33,9 +50,104 @@ let
       toolPermission = "always-proceed";
       trustedWorkspaces = [
         "/var/lib/antigravity/home/workspace"
-      ];
+      ]
+      ++ lib.optional cfg.haMonitor.enable haMonitorWorkspace;
     }
   );
+
+  haMonitorSettingsFile = pkgs.writeText "ha-monitor-settings.json" (
+    builtins.toJSON {
+      toolPermission = "request-review";
+      permissions = {
+        allow = [
+          "read_file(${haMonitorWorkspace})"
+        ]
+        ++ map (tool: "mcp(ha-mcp/${tool})") haMonitorReadonlyTools;
+        deny = [
+          "command(*)"
+          "write_file(*)"
+          "read_file(${haMonitorDir}/secrets)"
+        ];
+      };
+    }
+  );
+
+  haMonitorVerdictSchemaFile = pkgs.writeText "ha-monitor-verdict-schema.json" (
+    builtins.toJSON {
+      type = "object";
+      properties = {
+        alert = {
+          type = "boolean";
+        };
+        severity = {
+          type = "string";
+          enum = [
+            "none"
+            "info"
+            "warning"
+            "critical"
+          ];
+        };
+        fingerprint = {
+          type = "string";
+        };
+        title = {
+          type = "string";
+        };
+        message = {
+          type = "string";
+        };
+        evidence = {
+          type = "array";
+          items = {
+            type = "string";
+          };
+        };
+        suggested_baseline_note = {
+          type = "string";
+        };
+      };
+      required = [
+        "alert"
+        "severity"
+        "fingerprint"
+        "title"
+        "message"
+        "evidence"
+        "suggested_baseline_note"
+      ];
+      additionalProperties = false;
+    }
+  );
+
+  haMonitorRuleFile = pkgs.writeText "ha-watchdog.md" ''
+    ---
+    trigger: always_on
+    ---
+
+    You are the read-only Tier-2 Home Assistant anomaly investigator.
+    - Read `home-baseline.md` in this workspace to avoid flagging expected household behavior.
+    - Verify escalations using read-only `ha-mcp` tools (`ha_get_history`, `ha_get_logs`, `ha_get_automation_traces`, `ha_eval_template`, `ha_get_state`) before deciding to alert.
+    - Do not duplicate alerts already handled by existing native Home Assistant automations unless the automation itself appears broken or silent.
+    - Return concise, evidence-backed structured JSON matching the provided schema.
+    - When an escalation turns out to be benign or expected, set `alert: false`, `severity: "none"`, and provide a one-line `suggested_baseline_note` describing the normal pattern.
+  '';
+
+  haMonitorSeedBaselineFile = pkgs.writeText "home-baseline.md" ''
+    # Home Baseline
+
+    Document normal household patterns, expected device states, and existing native Home Assistant alerts here so the anomaly monitor avoids false positives.
+  '';
+
+  haMonitorEnv = {
+    HOME = "/var/lib/antigravity/home";
+    HA_BASE_URL = cfg.haMonitor.haBaseUrl;
+    LLAMA_URL = cfg.haMonitor.llamaUrl;
+    HA_MONITOR_DIR = haMonitorDir;
+    TIER2_MODEL = cfg.haMonitor.tier2Model;
+    AUDIT_MODEL = cfg.haMonitor.auditModel;
+    AGY_BIN = lib.getExe' pkgs.antigravity-cli "agy";
+  };
 
   mcpConfigFile = pkgs.writeText "mcp_config.json" (
     builtins.toJSON {
@@ -46,7 +158,7 @@ let
   direnvBashEnvFile = pkgs.writeText "direnv-bash-env" ''
     if [[ -z "''${DIRENV_DIR:-}" && -z "''${_DIRENV_BASH_ENV_LOADING:-}" ]]; then
       _DIRENV_BASH_ENV_LOADING=1
-      eval "$(_DIRENV_BASH_ENV_LOADING=1 ${lib.getExe pkgs.direnv} export bash 2>/dev/null)"
+      eval "$(DIRENV_CONFIG=/etc/direnv _DIRENV_BASH_ENV_LOADING=1 ${lib.getExe pkgs.direnv} export bash 2>/dev/null)"
       unset _DIRENV_BASH_ENV_LOADING
     fi
   '';
@@ -155,7 +267,6 @@ in
       type = lib.types.listOf lib.types.package;
       default = [ ];
     };
-
     nix = {
       enable = lib.mkEnableOption "sandboxed Nix daemon and writable store overlay inside the MicroVM";
 
@@ -183,6 +294,39 @@ in
         type = lib.types.str;
         default = "git@${constants.domain}";
         description = "Jujutsu user.email configured inside the MicroVM.";
+      };
+    };
+
+    haMonitor = {
+      enable = lib.mkEnableOption "two-tier event-driven Home Assistant anomaly monitor";
+
+      haBaseUrl = lib.mkOption {
+        type = lib.types.str;
+        description = "Base HTTPS/HTTP URL of Home Assistant reachable from the MicroVM.";
+      };
+
+      llamaUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "http://${cfg.hostAddress}:11435";
+        description = "Base URL of the Tier-1 llama-server instance.";
+      };
+
+      tier2Model = lib.mkOption {
+        type = lib.types.str;
+        default = "gemini-4-neon-medium";
+        description = "Antigravity model slug used for Tier-2 escalation investigations.";
+      };
+
+      auditModel = lib.mkOption {
+        type = lib.types.str;
+        default = "gemini-4-neon-high";
+        description = "Antigravity model slug used for scheduled deep audits.";
+      };
+
+      auditCalendar = lib.mkOption {
+        type = lib.types.str;
+        default = "*-*-* 08:00:00";
+        description = "systemd OnCalendar schedule for the deep audit.";
       };
     };
   };
@@ -258,6 +402,8 @@ in
         # the 100.64.0.0/10 block. Only explicitly allowlisted targets/ports and public internet
         # egress are permitted; Carbon itself and all other LAN/Tailscale hosts are unreachable.
         firewall = {
+          interfaces.${tapInterface}.allowedTCPPorts = lib.concatMap (target: target.ports) hostTargets;
+
           extraCommands = ''
             iptables -w -t mangle -N agy-sandbox-in 2>/dev/null || iptables -w -t mangle -F agy-sandbox-in
             iptables -w -t mangle -A agy-sandbox-in -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
@@ -423,6 +569,51 @@ in
                   "/nix/var/nix"
                 ];
               };
+
+              ha-monitor = lib.mkIf cfg.haMonitor.enable {
+                description = "Two-tier event-driven Home Assistant anomaly monitor";
+                after = [ "network-online.target" ];
+                wants = [ "network-online.target" ];
+                wantedBy = [ "multi-user.target" ];
+                unitConfig = {
+                  RequiresMountsFor = [ "/var/lib/antigravity" ];
+                  ConditionPathExists = "${haMonitorDir}/secrets/ha-token";
+                };
+                environment = haMonitorEnv;
+                serviceConfig = {
+                  User = "antigravity";
+                  Group = "antigravity";
+                  ExecStart = "${lib.getExe pkgs.ha-monitor} run";
+                  Restart = "on-failure";
+                  RestartSec = 10;
+                };
+              };
+
+              ha-monitor-audit = lib.mkIf cfg.haMonitor.enable {
+                description = "Scheduled deep audit for Home Assistant anomaly monitor";
+                after = [ "network-online.target" ];
+                wants = [ "network-online.target" ];
+                unitConfig = {
+                  RequiresMountsFor = [ "/var/lib/antigravity" ];
+                  ConditionPathExists = "${haMonitorDir}/secrets/ha-token";
+                };
+                environment = haMonitorEnv;
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = "antigravity";
+                  Group = "antigravity";
+                  ExecStart = "${lib.getExe pkgs.ha-monitor} audit";
+                };
+              };
+            };
+
+            timers.ha-monitor-audit = lib.mkIf cfg.haMonitor.enable {
+              description = "Schedule daily deep audit for Home Assistant anomaly monitor";
+              wantedBy = [ "timers.target" ];
+              timerConfig = {
+                OnCalendar = cfg.haMonitor.auditCalendar;
+                Persistent = true;
+              };
             };
 
             tmpfiles.rules = [
@@ -439,6 +630,18 @@ in
             ]
             ++ lib.optionals (cfg.mcpServers != { }) [
               "L+ /var/lib/antigravity/home/.gemini/config/mcp_config.json - - - - ${mcpConfigFile}"
+            ]
+            ++ lib.optionals cfg.haMonitor.enable [
+              "d ${haMonitorDir} 0750 antigravity antigravity -"
+              "d ${haMonitorDir}/data 0750 antigravity antigravity -"
+              "d ${haMonitorDir}/secrets 0700 antigravity antigravity -"
+              "d ${haMonitorWorkspace} 0750 antigravity antigravity -"
+              "d ${haMonitorWorkspace}/.agents 0750 antigravity antigravity -"
+              "d ${haMonitorWorkspace}/.agents/rules 0750 antigravity antigravity -"
+              "L+ ${haMonitorWorkspace}/monitor-settings.json - - - - ${haMonitorSettingsFile}"
+              "L+ ${haMonitorWorkspace}/verdict-schema.json - - - - ${haMonitorVerdictSchemaFile}"
+              "L+ ${haMonitorWorkspace}/.agents/rules/ha-watchdog.md - - - - ${haMonitorRuleFile}"
+              "C ${haMonitorWorkspace}/home-baseline.md 0640 antigravity antigravity - ${haMonitorSeedBaselineFile}"
             ];
           };
 
@@ -512,6 +715,7 @@ in
           environment = {
             sessionVariables = lib.mkIf cfg.nix.enable {
               BASH_ENV = "${direnvBashEnvFile}";
+              DIRENV_CONFIG = "/etc/direnv";
             };
 
             systemPackages =
@@ -525,6 +729,7 @@ in
                 python3
                 ripgrep
               ]
+              ++ lib.optional cfg.haMonitor.enable pkgs.ha-monitor
               ++ cfg.extraPackages;
           };
 

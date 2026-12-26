@@ -16,7 +16,7 @@ in
   config = lib.mkIf cfg.enable {
     services.jellyfin = {
       enable = true;
-      package = lib.mkIf config.sebastianrasor.intel-arc-a380.enable (
+      package = lib.mkIf config.sebastianrasor.intel-arc.enable (
         pkgs.jellyfin.override {
           jellyfin-ffmpeg = pkgs.jellyfin-ffmpeg.override {
             ffmpeg_8-full = pkgs.ffmpeg_8-full.override {

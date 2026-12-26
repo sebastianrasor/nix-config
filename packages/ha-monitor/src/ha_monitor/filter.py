@@ -1,0 +1,262 @@
+"""Pure telemetry compression filter (zero anomaly classification)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ha_monitor.state import StateChange
+
+IGNORED_DOMAINS = frozenset(
+    {
+        "select",
+        "number",
+        "button",
+        "update",
+        "event",
+        "scene",
+        "script",
+        "automation",
+        "zone",
+        "sun",
+        "conversation",
+        "stt",
+        "tts",
+        "camera",
+        "weather",
+        "notify",
+        "counter",
+        "input_datetime",
+    }
+)
+
+KEPT_DISCRETE_DOMAINS = frozenset(
+    {
+        "binary_sensor",
+        "lock",
+        "cover",
+        "vacuum",
+        "climate",
+        "alarm_control_panel",
+        "person",
+        "device_tracker",
+        "input_select",
+        "input_boolean",
+        "fan",
+        "media_player",
+        "alert",
+        "light",
+        "switch",
+    }
+)
+
+IGNORED_SUBSTRINGS = (
+    "_battery",
+    "_current",
+    "_active_current",
+    "_dimmer_power",
+    "_identify",
+    "_linkquality",
+    "_rssi",
+    "_lqi",
+    "_led_",
+    "_transition",
+    "_bypassable",
+    "_fast",
+    "_opposite_phase_power",
+)
+
+FAULT_STATES = frozenset(
+    {"unavailable", "unknown", "error", "problem", "alarm_triggered", "triggered"}
+)
+
+URGENT_DEVICE_CLASSES = frozenset(
+    {"moisture", "smoke", "gas", "problem", "safety", "tamper"}
+)
+
+URGENT_DOMAINS = frozenset({"alarm_control_panel", "lock", "cover", "alert"})
+
+
+@dataclass(frozen=True)
+class SemanticEvent:
+    timestamp: float
+    entity_id: str
+    friendly_name: str
+    kind: str  # "state_change" | "dwell_exceeded" | "sensor_flatlined"
+    old_state: str | None
+    new_state: str
+    detail: str = ""
+    urgent: bool = False
+
+
+def _is_emporia_phase_voltage(entity_id: str) -> bool:
+    return entity_id.startswith("sensor.emporia_vue_3_phase_") and entity_id.endswith(
+        "_voltage"
+    )
+
+
+def _is_emporia_main_power(entity_id: str) -> bool:
+    return entity_id in (
+        "sensor.emporia_vue_3_total_power",
+        "sensor.emporia_vue_3_ct_clamp_a_power",
+        "sensor.emporia_vue_3_ct_clamp_b_power",
+    )
+
+
+def _parse_float(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+class TelemetryFilter:
+    """Strips config chatter and numeric micro-jitter without dropping real events."""
+
+    def __init__(
+        self,
+        temp_deadband: float = 1.0,
+        humidity_deadband: float = 3.0,
+        power_deadband: float = 75.0,
+        voltage_deadband: float = 3.0,
+        outlet_active_watts: float = 15.0,
+        main_active_watts: float = 200.0,
+    ) -> None:
+        self.temp_deadband = temp_deadband
+        self.humidity_deadband = humidity_deadband
+        self.power_deadband = power_deadband
+        self.voltage_deadband = voltage_deadband
+        self.outlet_active_watts = outlet_active_watts
+        self.main_active_watts = main_active_watts
+        self._last_emitted_numeric: dict[str, float] = {}
+
+    def process(
+        self, change: StateChange, household_ctx: dict[str, Any]
+    ) -> SemanticEvent | None:
+        if change.added:
+            # Seed baseline numeric value without generating startup noise.
+            val = _parse_float(change.new_state)
+            if val is not None and change.entity.domain == "sensor":
+                self._last_emitted_numeric[change.entity_id] = val
+            return None
+
+        entity = change.entity
+        eid = change.entity_id
+        dom = entity.domain
+        dc = entity.device_class
+
+        if dom in IGNORED_DOMAINS:
+            return None
+
+        if any(sub in eid for sub in IGNORED_SUBSTRINGS):
+            return None
+
+        if "_voltage" in eid and not _is_emporia_phase_voltage(eid):
+            return None
+
+        is_fault_transition = (
+            change.new_state in FAULT_STATES or change.old_state in FAULT_STATES
+        )
+
+        if dom in KEPT_DISCRETE_DOMAINS:
+            return self._make_event(change, household_ctx, is_fault_transition)
+
+        if dom == "sensor":
+            if dc not in ("temperature", "humidity", "power", "voltage"):
+                if is_fault_transition:
+                    return self._make_event(change, household_ctx, is_fault_transition)
+                return None
+
+            if dc == "voltage" and not _is_emporia_phase_voltage(eid):
+                return None
+
+            if is_fault_transition:
+                new_num = _parse_float(change.new_state)
+                if new_num is not None:
+                    self._last_emitted_numeric[eid] = new_num
+                else:
+                    self._last_emitted_numeric.pop(eid, None)
+                return self._make_event(change, household_ctx, is_fault_transition)
+
+            new_num = _parse_float(change.new_state)
+            if new_num is None:
+                return None
+
+            last_num = self._last_emitted_numeric.get(eid)
+            if last_num is None:
+                old_num = _parse_float(change.old_state)
+                if old_num is None:
+                    self._last_emitted_numeric[eid] = new_num
+                    return None
+                last_num = old_num
+                self._last_emitted_numeric[eid] = old_num
+
+            if not self._exceeds_deadband(eid, dc, last_num, new_num):
+                return None
+
+            self._last_emitted_numeric[eid] = new_num
+            return self._make_event(change, household_ctx, is_fault_transition=False)
+
+        return None
+
+    def _exceeds_deadband(
+        self, entity_id: str, device_class: str, old_val: float, new_val: float
+    ) -> bool:
+        delta = abs(new_val - old_val)
+        if device_class == "temperature":
+            return delta >= self.temp_deadband
+        if device_class == "humidity":
+            return delta >= self.humidity_deadband
+        if device_class == "voltage":
+            return delta >= self.voltage_deadband
+        if device_class == "power":
+            if delta >= self.power_deadband:
+                return True
+            threshold = (
+                self.main_active_watts
+                if _is_emporia_main_power(entity_id)
+                else self.outlet_active_watts
+            )
+            return (old_val < threshold) != (new_val < threshold)
+        return delta > 0
+
+    def _make_event(
+        self,
+        change: StateChange,
+        household_ctx: dict[str, Any],
+        is_fault_transition: bool,
+    ) -> SemanticEvent:
+        entity = change.entity
+        persons = household_ctx.get("persons", {})
+        anyone_home = any(state == "home" for state in persons.values()) if persons else True
+        sleep_state = household_ctx.get("sleep_state", "")
+        alarms = household_ctx.get("alarms", {})
+        armed_away = any(state == "armed_away" for state in alarms.values())
+
+        urgent = (
+            entity.device_class in URGENT_DEVICE_CLASSES
+            or entity.domain in URGENT_DOMAINS
+            or (is_fault_transition and change.new_state in FAULT_STATES)
+            or not anyone_home
+            or sleep_state == "Asleep"
+            or armed_away
+        )
+
+        unit = entity.unit
+        if unit:
+            detail = f"{change.old_state}{unit} -> {change.new_state}{unit}"
+        else:
+            detail = f"{change.old_state} -> {change.new_state}"
+
+        return SemanticEvent(
+            timestamp=change.timestamp,
+            entity_id=change.entity_id,
+            friendly_name=entity.friendly_name,
+            kind="state_change",
+            old_state=change.old_state,
+            new_state=change.new_state,
+            detail=detail,
+            urgent=urgent,
+        )

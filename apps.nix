@@ -10,7 +10,7 @@ let
   );
 
   packageUpdaters = lib.pipe allPackages [
-    (lib.filterAttrs (_: pkg: pkg ? passthru.updateScript))
+    (lib.filterAttrs (_: pkg: lib.isDerivation (pkg.passthru.updateScript or null)))
     (lib.mapAttrs (_: pkg: pkg.passthru.updateScript))
   ];
 

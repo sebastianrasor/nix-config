@@ -6,16 +6,14 @@ _:
   ...
 }:
 let
-  cfg = config.sebastianrasor.intel-arc-a380;
+  cfg = config.sebastianrasor.intel-arc;
 in
 {
-  options.sebastianrasor.intel-arc-a380 = {
-    enable = lib.mkEnableOption "Intel Arc A380";
+  options.sebastianrasor.intel-arc = {
+    enable = lib.mkEnableOption "Intel Arc GPU";
   };
 
   config = lib.mkIf cfg.enable {
-    boot.kernelParams = [ "i915.enable_guc=3" ];
-
     environment.sessionVariables = {
       LIBVA_DRIVER_NAME = "iHD";
     };
@@ -28,7 +26,6 @@ in
         extraPackages = with pkgs; [
           intel-media-driver # VA-API (iHD) userspace
           vpl-gpu-rt # oneVPL (QSV) runtime
-
           intel-compute-runtime # OpenCL (NEO) + Level Zero for Arc/Xe
         ];
       };

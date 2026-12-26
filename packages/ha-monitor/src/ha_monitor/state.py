@@ -1,0 +1,310 @@
+"""In-memory shadow state tracking Home Assistant subscribe_entities diffs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+import time
+from typing import Any
+
+
+@dataclass
+class EntityState:
+    entity_id: str
+    state: str
+    attributes: dict[str, Any] = field(default_factory=dict)
+    last_changed: float = 0.0
+    last_updated: float = 0.0
+
+    @property
+    def domain(self) -> str:
+        return self.entity_id.split(".", 1)[0]
+
+    @property
+    def friendly_name(self) -> str:
+        name = self.attributes.get("friendly_name")
+        return str(name) if name else self.entity_id
+
+    @property
+    def device_class(self) -> str:
+        dc = self.attributes.get("device_class")
+        return str(dc) if dc else ""
+
+    @property
+    def unit(self) -> str:
+        unit = self.attributes.get("unit_of_measurement")
+        return str(unit) if unit else ""
+
+
+@dataclass(frozen=True)
+class StateChange:
+    entity_id: str
+    old_state: str | None
+    new_state: str
+    entity: EntityState
+    added: bool
+    timestamp: float
+
+
+def _as_float(value: Any, fallback: float) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    return fallback
+
+
+class ShadowState:
+    """Maintains a live mirror of Home Assistant entities from compressed diffs."""
+
+    def __init__(self) -> None:
+        self.entities: dict[str, EntityState] = {}
+
+    def apply_event(
+        self, event: dict[str, Any], now: float | None = None
+    ) -> list[StateChange]:
+        ts = time.time() if now is None else now
+        changes: list[StateChange] = []
+
+        added = event.get("a")
+        if isinstance(added, dict):
+            for entity_id, raw in added.items():
+                if not isinstance(raw, dict):
+                    continue
+                lc = _as_float(raw.get("lc"), ts)
+                lu = _as_float(raw.get("lu"), lc)
+                attrs = raw.get("a")
+                entity = EntityState(
+                    entity_id=entity_id,
+                    state=str(raw.get("s", "")),
+                    attributes=dict(attrs) if isinstance(attrs, dict) else {},
+                    last_changed=lc,
+                    last_updated=lu,
+                )
+                self.entities[entity_id] = entity
+                changes.append(
+                    StateChange(
+                        entity_id=entity_id,
+                        old_state=None,
+                        new_state=entity.state,
+                        entity=entity,
+                        added=True,
+                        timestamp=lu,
+                    )
+                )
+
+        changed = event.get("c")
+        if isinstance(changed, dict):
+            for entity_id, diff in changed.items():
+                if not isinstance(diff, dict):
+                    continue
+                existing = self.entities.get(entity_id)
+                old_state = existing.state if existing else None
+                attrs = dict(existing.attributes) if existing else {}
+                prev_lc = existing.last_changed if existing else ts
+                prev_lu = existing.last_updated if existing else ts
+
+                plus = diff.get("+")
+                new_state = old_state if old_state is not None else ""
+                new_lc = prev_lc
+                new_lu = prev_lu
+                if isinstance(plus, dict):
+                    if "s" in plus:
+                        new_state = str(plus["s"])
+                    plus_attrs = plus.get("a")
+                    if isinstance(plus_attrs, dict):
+                        attrs.update(plus_attrs)
+                    if "lc" in plus:
+                        new_lc = _as_float(plus["lc"], prev_lc)
+                    if "lu" in plus:
+                        new_lu = _as_float(plus["lu"], new_lc if "lc" in plus else ts)
+                    elif "lc" in plus:
+                        new_lc = _as_float(plus["lc"], ts)
+                        new_lu = new_lc
+                    elif "s" in plus and new_state != old_state:
+                        new_lc = ts
+                        new_lu = ts
+
+                minus = diff.get("-")
+                removed_attrs: list[str] = []
+                if isinstance(minus, dict):
+                    raw_removed = minus.get("a")
+                    if isinstance(raw_removed, list):
+                        removed_attrs = [str(k) for k in raw_removed]
+                elif isinstance(minus, list):
+                    removed_attrs = [str(k) for k in minus]
+                for key in removed_attrs:
+                    attrs.pop(key, None)
+
+                entity = EntityState(
+                    entity_id=entity_id,
+                    state=new_state,
+                    attributes=attrs,
+                    last_changed=new_lc,
+                    last_updated=new_lu,
+                )
+                self.entities[entity_id] = entity
+                if old_state != new_state:
+                    changes.append(
+                        StateChange(
+                            entity_id=entity_id,
+                            old_state=old_state,
+                            new_state=new_state,
+                            entity=entity,
+                            added=existing is None,
+                            timestamp=new_lu,
+                        )
+                    )
+
+        removed = event.get("r")
+        if isinstance(removed, list):
+            for entity_id in removed:
+                self.entities.pop(str(entity_id), None)
+
+        return changes
+
+    def household_context(self) -> dict[str, Any]:
+        persons = {
+            eid: e.state
+            for eid, e in self.entities.items()
+            if e.domain == "person"
+        }
+        sleep_entity = self.entities.get("input_select.sleep_state")
+        alarm_states = {
+            eid: e.state
+            for eid, e in self.entities.items()
+            if e.domain == "alarm_control_panel"
+        }
+        return {
+            "persons": persons,
+            "sleep_state": sleep_entity.state if sleep_entity else "unknown",
+            "alarms": alarm_states,
+        }
+
+    def build_context_summary(self, now: float) -> str:
+        dt = datetime.fromtimestamp(now).astimezone()
+        lines = [f"Time: {dt.strftime('%Y-%m-%d %H:%M:%S %Z (%A)')}"]
+
+        ctx = self.household_context()
+        persons_str = ", ".join(
+            f"{eid.split('.', 1)[1]}={st}" for eid, st in sorted(ctx["persons"].items())
+        ) or "none"
+        alarms_str = ", ".join(
+            f"{eid.split('.', 1)[1]}={st}" for eid, st in sorted(ctx["alarms"].items())
+        ) or "none"
+        lines.append(
+            f"Household: {persons_str} | sleep_state={ctx['sleep_state']} | alarm={alarms_str}"
+        )
+
+        climate_parts = []
+        for eid, e in sorted(self.entities.items()):
+            if e.domain == "climate":
+                cur = e.attributes.get("current_temperature")
+                action = e.attributes.get("hvac_action", "")
+                low = e.attributes.get("target_temp_low")
+                high = e.attributes.get("target_temp_high")
+                target = e.attributes.get("temperature")
+                if low is not None and high is not None:
+                    sp = f"{low}-{high}"
+                elif target is not None:
+                    sp = str(target)
+                else:
+                    sp = "?"
+                climate_parts.append(
+                    f"{e.friendly_name}={e.state}(cur={cur}, sp={sp}, act={action})"
+                )
+        if climate_parts:
+            lines.append("Climate: " + "; ".join(climate_parts))
+
+        open_items = []
+        unlocked = []
+        active_alerts = []
+        running = []
+        unavailable = []
+        temps = []
+        power_readings: list[tuple[float, str]] = []
+
+        for eid, e in sorted(self.entities.items()):
+            dom = e.domain
+            st = e.state
+            dc = e.device_class
+
+            if st in ("unavailable", "unknown") and dom in (
+                "binary_sensor",
+                "lock",
+                "cover",
+                "climate",
+                "vacuum",
+                "alarm_control_panel",
+                "sensor",
+            ):
+                if dc in ("temperature", "humidity", "power") or dom != "sensor":
+                    if not eid.endswith(("_battery", "_voltage", "_current")):
+                        unavailable.append(eid)
+
+            if dom == "binary_sensor" and st == "on":
+                if "_bypassable" in eid or "_fast" in eid:
+                    continue
+                if dc in ("door", "window", "garage_door") or eid.endswith(
+                    ("_fridge_door", "_freezer_door")
+                ):
+                    open_items.append(e.friendly_name)
+                elif dc in ("moisture", "smoke", "gas", "problem", "safety", "tamper"):
+                    active_alerts.append(f"{e.friendly_name}=on")
+            elif dom == "cover" and st not in ("closed", "unavailable", "unknown"):
+                open_items.append(f"{e.friendly_name}({st})")
+            elif dom == "lock" and st not in ("locked", "unavailable", "unknown"):
+                unlocked.append(f"{e.friendly_name}({st})")
+            elif dom == "alert" and st not in ("idle", "off", "unavailable", "unknown"):
+                active_alerts.append(f"{e.friendly_name}={st}")
+            elif dom == "vacuum" and st not in ("docked", "unavailable", "unknown"):
+                running.append(f"{e.friendly_name}={st}")
+            elif dom == "input_boolean" and st == "on" and eid.endswith("_running"):
+                running.append(e.friendly_name)
+            elif dom == "fan" and st == "on":
+                running.append(e.friendly_name)
+            elif dom == "media_player" and st in ("playing", "on"):
+                running.append(f"{e.friendly_name}={st}")
+            elif dom == "sensor":
+                if dc == "temperature" and "_battery" not in eid:
+                    if not any(
+                        skip in eid
+                        for skip in (
+                            "dew_point",
+                            "heat_index",
+                            "wind_chill",
+                            "apparent_temperature",
+                        )
+                    ):
+                        try:
+                            val = float(st)
+                            label = e.friendly_name.replace(" Temp/Hmd Sensor Temperature", "").replace(" Temperature", "")
+                            temps.append(f"{label}={val:.1f}{e.unit}")
+                        except ValueError:
+                            pass
+                elif dc == "power" and "_dimmer_power" not in eid and "_opposite_phase_power" not in eid:
+                    try:
+                        watts = float(st)
+                        if watts >= 10.0:
+                            label = e.friendly_name.replace(" Power", "").replace(" (top)", "")
+                            power_readings.append((watts, f"{label}={watts:.0f}W"))
+                    except ValueError:
+                        pass
+
+        if open_items:
+            lines.append("Open: " + ", ".join(open_items[:12]))
+        if unlocked:
+            lines.append("Unlocked: " + ", ".join(unlocked))
+        if active_alerts:
+            lines.append("Active faults/alerts: " + ", ".join(active_alerts[:12]))
+        if running:
+            lines.append("Active devices: " + ", ".join(running[:12]))
+        if temps:
+            lines.append("Temps: " + ", ".join(temps[:16]))
+        if power_readings:
+            power_readings.sort(key=lambda item: item[0], reverse=True)
+            lines.append("Top power: " + ", ".join(item[1] for item in power_readings[:12]))
+        if unavailable:
+            preview = ", ".join(unavailable[:8])
+            suffix = f" (+{len(unavailable) - 8} more)" if len(unavailable) > 8 else ""
+            lines.append(f"Unavailable({len(unavailable)}): {preview}{suffix}")
+
+        return "\n".join(lines)

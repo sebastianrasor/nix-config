@@ -1,5 +1,6 @@
 { constants, ... }:
-_: {
+{ config, ... }:
+{
   networking.hostName = "carbon";
 
   sebastianrasor = {
@@ -23,7 +24,16 @@ _: {
           ];
           viaTailscale = true;
         }
+        {
+          address = config.sebastianrasor.antigravity-sandbox.hostAddress;
+          ports = [ config.sebastianrasor.llama-cpp.port ];
+        }
       ];
+      haMonitor = {
+        enable = true;
+        haBaseUrl = "https://homeassistant.ts.${constants.domain}";
+        llamaUrl = "http://${config.sebastianrasor.antigravity-sandbox.hostAddress}:${toString config.sebastianrasor.llama-cpp.port}";
+      };
     };
     authentik.enable = true;
     cheaters-swear-jar.enable = true;
@@ -32,8 +42,12 @@ _: {
     homebox.enable = true;
     hydra.enable = true;
     immich.enable = true;
-    intel-arc-a380.enable = true;
+    intel-arc.enable = true;
     jellyfin.enable = true;
+    llama-cpp = {
+      enable = true;
+      host = config.sebastianrasor.antigravity-sandbox.hostAddress;
+    };
     paperless.enable = true;
     persistence.enable = true;
     postgresql.enable = true;
