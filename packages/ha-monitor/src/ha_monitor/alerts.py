@@ -195,6 +195,40 @@ class AlertManager:
             handle.write(line)
         return True
 
+    def read_suggested_notes(self) -> list[str]:
+        if not self.suggested_notes_file.is_file():
+            return []
+        return [
+            line.strip()
+            for line in self.suggested_notes_file.read_text(encoding="utf-8").splitlines()
+            if line.strip().startswith("- ")
+        ]
+
+    def last_reviewed_notes_hash(self) -> str:
+        return str(self._state.get("last_reviewed_notes_hash", ""))
+
+    def record_reviewed_notes_hash(self, digest: str) -> None:
+        self._state["last_reviewed_notes_hash"] = digest
+        self._save_state()
+
+    def send_info_nudge(self, fingerprint: str, title: str, message: str) -> bool:
+        if not self.webhook_url_file.is_file():
+            return False
+        webhook_url = self.webhook_url_file.read_text(encoding="utf-8").strip()
+        if not webhook_url:
+            return False
+        payload = {
+            "fingerprint": fingerprint,
+            "severity": "info",
+            "notify_info": True,
+            "title": title,
+            "message": message,
+            "evidence": [],
+            "actions": [],
+        }
+        status = self._post_fn(webhook_url, payload, self.webhook_timeout_seconds)
+        return 200 <= status < 300
+
     def should_notify(self, verdict: Tier2Verdict, now: float) -> bool:
         if not verdict.alert or SEVERITY_RANK.get(verdict.severity, 0) <= 0:
             return False

@@ -186,6 +186,7 @@ let
     HA_MONITOR_DIR = haMonitorDir;
     TIER2_MODEL = cfg.haMonitor.tier2Model;
     AUDIT_MODEL = cfg.haMonitor.auditModel;
+    CURATOR_MODEL = cfg.haMonitor.curatorModel;
     AGY_BIN = lib.getExe' pkgs.antigravity-cli "agy";
   };
 
@@ -367,6 +368,18 @@ in
         type = lib.types.str;
         default = "*-*-* 08:00:00";
         description = "systemd OnCalendar schedule for the deep audit.";
+      };
+
+      curatorModel = lib.mkOption {
+        type = lib.types.str;
+        default = "flash";
+        description = "Antigravity model alias/slug used for scheduled baseline curation.";
+      };
+
+      baselineReviewCalendar = lib.mkOption {
+        type = lib.types.str;
+        default = "*-*-* 08:30:00";
+        description = "systemd OnCalendar schedule for reviewing staged baseline notes.";
       };
     };
   };
@@ -645,14 +658,42 @@ in
                   ExecStart = "${lib.getExe pkgs.ha-monitor} audit";
                 };
               };
+
+              ha-monitor-baseline-review = lib.mkIf cfg.haMonitor.enable {
+                description = "Curate staged Home Assistant baseline notes into Antigravity conversation";
+                after = [ "network-online.target" ];
+                wants = [ "network-online.target" ];
+                unitConfig = {
+                  RequiresMountsFor = [ "/var/lib/antigravity" ];
+                  ConditionPathExists = "${haMonitorDir}/data/suggested-baseline-notes.md";
+                };
+                environment = haMonitorEnv;
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = "antigravity";
+                  Group = "antigravity";
+                  ExecStart = "${lib.getExe pkgs.ha-monitor} review-notes";
+                };
+              };
             };
 
-            timers.ha-monitor-audit = lib.mkIf cfg.haMonitor.enable {
-              description = "Schedule daily deep audit for Home Assistant anomaly monitor";
-              wantedBy = [ "timers.target" ];
-              timerConfig = {
-                OnCalendar = cfg.haMonitor.auditCalendar;
-                Persistent = true;
+            timers = {
+              ha-monitor-audit = lib.mkIf cfg.haMonitor.enable {
+                description = "Schedule daily deep audit for Home Assistant anomaly monitor";
+                wantedBy = [ "timers.target" ];
+                timerConfig = {
+                  OnCalendar = cfg.haMonitor.auditCalendar;
+                  Persistent = true;
+                };
+              };
+
+              ha-monitor-baseline-review = lib.mkIf cfg.haMonitor.enable {
+                description = "Schedule daily curation of staged Home Assistant baseline notes";
+                wantedBy = [ "timers.target" ];
+                timerConfig = {
+                  OnCalendar = cfg.haMonitor.baselineReviewCalendar;
+                  Persistent = true;
+                };
               };
             };
 

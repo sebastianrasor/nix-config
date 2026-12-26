@@ -8,7 +8,7 @@ import logging
 import sys
 
 from ha_monitor.config import MonitorConfig
-from ha_monitor.daemon import run_audit, run_daemon
+from ha_monitor.daemon import run_audit, run_baseline_review, run_daemon
 from ha_monitor.tier2 import sync_readonly_mcp_config
 
 
@@ -19,8 +19,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "command",
-        choices=["run", "audit", "sync-mcp"],
-        help="run the live event daemon, execute a scheduled deep audit, or sync read-only MCP config",
+        choices=["run", "audit", "review-notes", "sync-mcp"],
+        help="run the live event daemon, execute a scheduled deep audit, review staged baseline notes, or sync read-only MCP config",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="force review-notes even if staged notes are unchanged since the last review",
     )
     parser.add_argument(
         "--log-level",
@@ -42,6 +47,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
     if args.command == "audit":
         return run_audit(config)
+    if args.command == "review-notes":
+        return run_baseline_review(config, force=args.force)
     asyncio.run(run_daemon(config))
     return 0
 

@@ -200,6 +200,40 @@ class AlertManagerTest(unittest.TestCase):
         self.assertTrue(actions[0]["action"].endswith("|1100"))
         self.assertEqual(actions[2]["action"], "HAMON_LEARN|many_lights")
 
+    def test_suggested_notes_reading_hash_and_info_nudge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            webhook = root / "notify-webhook-url"
+            webhook.write_text("https://ha.invalid/api/webhook/test\n", encoding="utf-8")
+            sent: list[dict] = []
+
+            def fake_post(url: str, payload: dict, timeout: float) -> int:
+                del url, timeout
+                sent.append(payload)
+                return 200
+
+            mgr = AlertManager(
+                state_file=root / "state.json",
+                journal_file=root / "journal.jsonl",
+                suggested_notes_file=root / "notes.md",
+                webhook_url_file=webhook,
+                post_fn=fake_post,
+            )
+            self.assertEqual(mgr.read_suggested_notes(), [])
+            mgr.record_baseline_note("CT 13 is HVAC blower", "ct13_hvac")
+            self.assertEqual(
+                mgr.read_suggested_notes(), ["- `ct13_hvac`: CT 13 is HVAC blower"]
+            )
+            mgr.record_reviewed_notes_hash("abc123")
+            self.assertEqual(mgr.last_reviewed_notes_hash(), "abc123")
+            self.assertTrue(
+                mgr.send_info_nudge(
+                    "baseline_review", "Baseline Review Ready", "1 note waiting"
+                )
+            )
+            self.assertEqual(sent[0]["severity"], "info")
+            self.assertTrue(sent[0]["notify_info"])
+
 
 if __name__ == "__main__":
     unittest.main()

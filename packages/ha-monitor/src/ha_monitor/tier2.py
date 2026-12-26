@@ -292,3 +292,61 @@ class Tier2Investigator:
             f"## Recent Watch Journal\n{journal_excerpt or '(empty)'}\n"
         )
         return self._invoke(prompt, self.audit_model)
+
+    def run_baseline_review(
+        self,
+        baseline_text: str,
+        suggested_notes: list[str],
+        conversation_id: str | None = None,
+        model: str = "flash",
+    ) -> tuple[str, str]:
+        """Post a deduplicated, safety-checked baseline curation proposal into an agy conversation."""
+        staged_block = "\n".join(suggested_notes)
+        prompt = (
+            "Review these newly staged Tier-2 Home Assistant baseline suggestions against the current "
+            "`home-baseline.md` below. Do NOT edit any files or call any tools during this automated pass.\n"
+            "Your job:\n"
+            "1. Deduplicate overlapping suggestions and drop any already covered by `home-baseline.md`.\n"
+            "2. Flag any suggestion that looks overly broad or suppresses safety/security domains "
+            "(`lock`, `cover`, `alarm_control_panel`, `moisture`, `smoke`, `gas`).\n"
+            "3. Present a concise numbered list of clean candidate rules ready to merge into "
+            "`/var/lib/antigravity/home/ha-monitor/workspace/home-baseline.md`, and tell the user they "
+            "can reply with which numbers to approve/merge (e.g., `approve 1, 2; drop 3`) or `approve all`.\n\n"
+            f"## Current home-baseline.md\n{baseline_text or '(empty)'}\n\n"
+            f"## Staged suggested-baseline-notes.md\n{staged_block}\n"
+        )
+
+        def _run(resume_id: str | None) -> subprocess.CompletedProcess[str]:
+            cmd = [
+                self.agy_bin,
+                "-p",
+                prompt,
+                "--model",
+                model,
+                "--settings",
+                str(self.settings_file),
+                "--output-format",
+                "json",
+                "--print-timeout",
+                f"{int(self.timeout_seconds)}s",
+            ]
+            if resume_id:
+                cmd.extend(["--resume", resume_id])
+            return self._run_fn(cmd, self.workspace_dir, self.timeout_seconds + 30.0)
+
+        result = _run(conversation_id)
+        if result.returncode != 0 and conversation_id:
+            result = _run(None)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"agy baseline review failed (rc={result.returncode}): "
+                f"{(result.stderr or result.stdout)[:400]}"
+            )
+        envelope = json.loads(result.stdout)
+        status = str(envelope.get("status", ""))
+        if status != "SUCCESS":
+            err = str(envelope.get("error", f"agy exited with status={status!r}"))
+            raise RuntimeError(f"agy baseline review failed: {err}")
+        returned_id = str(envelope.get("conversation_id", "")).strip() or (conversation_id or "")
+        response_text = str(envelope.get("response", "")).strip()
+        return returned_id, response_text

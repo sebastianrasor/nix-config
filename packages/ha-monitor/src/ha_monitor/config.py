@@ -17,6 +17,7 @@ class MonitorConfig:
     global_mcp_config_file: Path
     tier2_model: str = "gemini-4-neon-medium"
     audit_model: str = "gemini-4-neon-high"
+    curator_model: str = "flash"
     agy_bin: str = "agy"
     episode_quiet_seconds: float = 15.0
     episode_max_seconds: float = 45.0
@@ -64,6 +65,10 @@ class MonitorConfig:
         return self.data_dir / "suggested-baseline-notes.md"
 
     @property
+    def curator_conversation_id_file(self) -> Path:
+        return self.data_dir / "curator-conversation-id"
+
+    @property
     def ha_websocket_url(self) -> str:
         base = self.ha_base_url.rstrip("/")
         if base.startswith("https://"):
@@ -103,6 +108,7 @@ class MonitorConfig:
             ),
             tier2_model=source.get("TIER2_MODEL", "gemini-4-neon-medium"),
             audit_model=source.get("AUDIT_MODEL", "gemini-4-neon-high"),
+            curator_model=source.get("CURATOR_MODEL", "flash"),
             agy_bin=source.get("AGY_BIN", "agy"),
             episode_quiet_seconds=float(source.get("EPISODE_QUIET_SECONDS", "15")),
             episode_max_seconds=float(source.get("EPISODE_MAX_SECONDS", "45")),

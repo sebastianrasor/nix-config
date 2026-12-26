@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import hashlib
 import logging
 import signal
 import time
@@ -322,6 +323,66 @@ def run_audit(config: MonitorConfig) -> int:
         verdict.alert,
         verdict.severity,
         verdict.fingerprint,
+        notified,
+    )
+    return 0
+
+
+def run_baseline_review(config: MonitorConfig, force: bool = False) -> int:
+    _, tier2, alerts = _build_components(config)
+    suggested_notes = alerts.read_suggested_notes()
+    if not suggested_notes:
+        logger.info("No suggested baseline notes to review")
+        return 0
+
+    digest = hashlib.sha256("\n".join(suggested_notes).encode("utf-8")).hexdigest()
+    if not force and digest == alerts.last_reviewed_notes_hash():
+        logger.info("Suggested baseline notes unchanged since last review; skipping")
+        return 0
+
+    curator_id = ""
+    if config.curator_conversation_id_file.is_file():
+        curator_id = config.curator_conversation_id_file.read_text(encoding="utf-8").strip()
+
+    baseline_text = ""
+    if config.baseline_file.is_file():
+        baseline_text = config.baseline_file.read_text(encoding="utf-8").strip()
+
+    conv_id, _ = tier2.run_baseline_review(
+        baseline_text=baseline_text,
+        suggested_notes=suggested_notes,
+        conversation_id=curator_id or None,
+        model=config.curator_model,
+    )
+    if conv_id and conv_id != curator_id:
+        config.curator_conversation_id_file.parent.mkdir(parents=True, exist_ok=True)
+        config.curator_conversation_id_file.write_text(f"{conv_id}\n", encoding="utf-8")
+
+    alerts.record_reviewed_notes_hash(digest)
+    count = len(suggested_notes)
+    noun = "note" if count == 1 else "notes"
+    notified = alerts.send_info_nudge(
+        fingerprint="baseline_review",
+        title=f"Baseline Review Ready ({count} {noun})",
+        message=(
+            f"Curated {count} new suggested baseline {noun} in Antigravity conversation "
+            "'HA Baseline Curator'. Open Antigravity to approve or discard."
+        ),
+    )
+    alerts.append_journal(
+        {
+            "ts": time.time(),
+            "source": "baseline_review",
+            "note_count": count,
+            "conversation_id": conv_id,
+            "notified": notified,
+        }
+    )
+    logger.info(
+        "Baseline review posted to conversation=%s (%d %s, notified=%s)",
+        conv_id,
+        count,
+        noun,
         notified,
     )
     return 0

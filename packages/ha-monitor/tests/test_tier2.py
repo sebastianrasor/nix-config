@@ -128,6 +128,50 @@ class Tier2Test(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             parse_agy_output(json.dumps({"status": "ERROR", "error": "boom"}))
 
+    def test_run_baseline_review_resumes_and_falls_back(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[str]:
+            del cwd, timeout
+            calls.append(cmd)
+            if "--resume" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, returncode=1, stdout="", stderr="conversation not found"
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "status": "SUCCESS",
+                        "conversation_id": "new-curator-id",
+                        "response": "1. Proposed rule",
+                    }
+                ),
+                stderr="",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Tier2Investigator(
+                agy_bin="agy",
+                workspace_dir=Path(tmp),
+                settings_file=Path(tmp) / "monitor-settings.json",
+                schema_file=Path(tmp) / "verdict-schema.json",
+                run_fn=fake_run,
+            )
+            conv_id, response = inv.run_baseline_review(
+                baseline_text="# Home Baseline",
+                suggested_notes=["- `fp1`: Fridge cycles every 26m"],
+                conversation_id="stale-id",
+                model="flash",
+            )
+            self.assertEqual(conv_id, "new-curator-id")
+            self.assertEqual(response, "1. Proposed rule")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--resume", calls[0])
+            self.assertIn("stale-id", calls[0])
+            self.assertNotIn("--resume", calls[1])
+
 
 if __name__ == "__main__":
     unittest.main()
