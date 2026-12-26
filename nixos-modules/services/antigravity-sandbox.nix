@@ -50,6 +50,14 @@ let
       unset _DIRENV_BASH_ENV_LOADING
     fi
   '';
+
+  jjConfigFile = (pkgs.formats.toml { }).generate "jj-config.toml" {
+    user = {
+      name = cfg.jj.userName;
+      email = cfg.jj.userEmail;
+    };
+    git.write-change-id-header = false;
+  };
 in
 {
   options.sebastianrasor.antigravity-sandbox = {
@@ -161,6 +169,20 @@ in
         type = lib.types.ints.positive;
         default = 1024;
         description = "Size of the guest persistent /nix/var/nix volume in MiB.";
+      };
+    };
+
+    jj = {
+      userName = lib.mkOption {
+        type = lib.types.str;
+        default = "Antigravity";
+        description = "Jujutsu user.name configured inside the MicroVM.";
+      };
+
+      userEmail = lib.mkOption {
+        type = lib.types.str;
+        default = "git@${constants.domain}";
+        description = "Jujutsu user.email configured inside the MicroVM.";
       };
     };
   };
@@ -407,9 +429,12 @@ in
               "d /var/lib/antigravity/ssh 0700 root root -"
               "d /var/lib/antigravity/home 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/workspace 0750 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.config 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.config/jj 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini/antigravity-cli 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini/config 0700 antigravity antigravity -"
+              "L+ /var/lib/antigravity/home/.config/jj/config.toml - - - - ${jjConfigFile}"
               "L+ /var/lib/antigravity/home/.gemini/antigravity-cli/settings.json - - - - ${antigravitySettingsFile}"
             ]
             ++ lib.optionals (cfg.mcpServers != { }) [
