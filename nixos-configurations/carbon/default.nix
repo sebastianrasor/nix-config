@@ -7,6 +7,21 @@ _: {
 
     acme.enable = true;
     actual.enable = true;
+    antigravity-sandbox = {
+      enable = true;
+      allowedTargets = [
+        {
+          address = "100.64.0.6";
+          ports = [ 443 ];
+          hostNames = [
+            "fermium"
+            "fermium.ts.${constants.domain}"
+            "homeassistant.ts.${constants.domain}"
+          ];
+          viaTailscale = true;
+        }
+      ];
+    };
     authentik.enable = true;
     cheaters-swear-jar.enable = true;
     harmonia.enable = true;

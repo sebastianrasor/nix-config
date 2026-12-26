@@ -7,3 +7,9 @@ ControlPersist 10m
 
 Host *.ts.rasor.us
   ForwardAgent yes
+
+Host agy-sandbox
+  HostName 172.30.0.2
+  User antigravity
+  ProxyJump carbon
+  ForwardAgent no
