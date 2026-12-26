@@ -42,6 +42,14 @@ let
       inherit (cfg) mcpServers;
     }
   );
+
+  direnvBashEnvFile = pkgs.writeText "direnv-bash-env" ''
+    if [[ -z "''${DIRENV_DIR:-}" && -z "''${_DIRENV_BASH_ENV_LOADING:-}" ]]; then
+      _DIRENV_BASH_ENV_LOADING=1
+      eval "$(_DIRENV_BASH_ENV_LOADING=1 ${lib.getExe pkgs.direnv} export bash 2>/dev/null)"
+      unset _DIRENV_BASH_ENV_LOADING
+    fi
+  '';
 in
 {
   options.sebastianrasor.antigravity-sandbox = {
@@ -467,21 +475,33 @@ in
             };
           };
 
-          environment.systemPackages = with pkgs; [
-            antigravity-cli
-            curl
-            git
-            jq
-            jujutsu
-            python3
-            ripgrep
-          ]
-          ++ lib.optionals cfg.nix.enable [
-            fd
-            nixfmt
-            statix
-          ]
-          ++ cfg.extraPackages;
+          programs.direnv = lib.mkIf cfg.nix.enable {
+            enable = true;
+            silent = true;
+            nix-direnv.enable = true;
+            settings.whitelist.prefix = [
+              "/var/lib/antigravity/home/workspace"
+            ];
+          };
+
+          environment = {
+            sessionVariables = lib.mkIf cfg.nix.enable {
+              BASH_ENV = "${direnvBashEnvFile}";
+            };
+
+            systemPackages =
+              with pkgs;
+              [
+                antigravity-cli
+                curl
+                git
+                jq
+                jujutsu
+                python3
+                ripgrep
+              ]
+              ++ cfg.extraPackages;
+          };
 
           time.timeZone = config.time.timeZone;
           system.stateVersion = config.system.stateVersion;
