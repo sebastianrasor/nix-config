@@ -57,6 +57,7 @@ class Tier1WatcherTest(unittest.TestCase):
                 context_summary="sleep_state=Asleep",
                 recent_episodes=["[ignore] quiet"],
                 active_alerts=[],
+                recent_clearances=["CT Clamp 4 is normal kitchen cooking."],
             )
             self.assertEqual(verdict.action, "escalate")
             self.assertEqual(verdict.entities_of_interest, ["lock.back_door"])
@@ -64,7 +65,9 @@ class Tier1WatcherTest(unittest.TestCase):
                 captured[0]["url"], "http://172.30.0.1:11435/v1/chat/completions"
             )
             sys_msg = captured[0]["payload"]["messages"][0]["content"]
+            user_msg = captured[0]["payload"]["messages"][1]["content"]
             self.assertIn("Desk cover stays open normally.", sys_msg)
+            self.assertIn("CT Clamp 4 is normal kitchen cooking.", user_msg)
             self.assertEqual(
                 captured[0]["payload"]["chat_template_kwargs"],
                 {"enable_thinking": False},

@@ -6,7 +6,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ha_monitor.alerts import AlertManager, build_notification_actions
+from ha_monitor.alerts import (
+    AlertManager,
+    BenignClearanceTracker,
+    build_notification_actions,
+)
+from ha_monitor.filter import SemanticEvent
 from ha_monitor.tier2 import ProposedAction, Tier2Verdict
 
 
@@ -233,6 +238,78 @@ class AlertManagerTest(unittest.TestCase):
             )
             self.assertEqual(sent[0]["severity"], "info")
             self.assertTrue(sent[0]["notify_info"])
+
+    def test_benign_clearance_tracker_suppresses_non_urgent_repeat_escalations(self) -> None:
+        tracker = BenignClearanceTracker(cooldown_seconds=1800.0, context_ttl_seconds=7200.0)
+        tracker.record(
+            ["sensor.ct_clamp_4", "sensor.ct_clamp_a", "lock.front_door"],
+            "CT Clamp 4 is a normal kitchen cooking appliance.",
+            now=1000.0,
+        )
+        self.assertEqual(
+            tracker.active_notes(1500.0),
+            ["CT Clamp 4 is a normal kitchen cooking appliance."],
+        )
+
+        ct4_ev = SemanticEvent(
+            timestamp=1200.0,
+            entity_id="sensor.ct_clamp_4",
+            friendly_name="CT Clamp 4",
+            kind="state_change",
+            old_state="1800",
+            new_state="10",
+            detail="1800W -> 10W",
+            urgent=False,
+        )
+        # Same non-urgent entity within cooldown is suppressed.
+        self.assertTrue(tracker.is_suppressed([ct4_ev], ["sensor.ct_clamp_4"], now=1200.0))
+
+        # Urgent event is NEVER suppressed.
+        urgent_ev = SemanticEvent(
+            timestamp=1200.0,
+            entity_id="sensor.ct_clamp_4",
+            friendly_name="CT Clamp 4",
+            kind="state_change",
+            old_state="1800",
+            new_state="unavailable",
+            detail="1800W -> unavailable",
+            urgent=True,
+        )
+        self.assertFalse(tracker.is_suppressed([urgent_ev], ["sensor.ct_clamp_4"], now=1200.0))
+
+        # Safety/security domains (e.g. lock) are NEVER suppressed.
+        lock_ev = SemanticEvent(
+            timestamp=1200.0,
+            entity_id="lock.front_door",
+            friendly_name="Front Door",
+            kind="state_change",
+            old_state="locked",
+            new_state="unlocked",
+            detail="locked -> unlocked",
+            urgent=False,
+        )
+        self.assertFalse(tracker.is_suppressed([lock_ev], ["lock.front_door"], now=1200.0))
+
+        # New unrelated entity is NOT suppressed.
+        other_ev = SemanticEvent(
+            timestamp=1200.0,
+            entity_id="sensor.ct_clamp_7",
+            friendly_name="CT Clamp 7",
+            kind="state_change",
+            old_state="0",
+            new_state="1500",
+            detail="0W -> 1500W",
+            urgent=False,
+        )
+        self.assertFalse(
+            tracker.is_suppressed([ct4_ev, other_ev], ["sensor.ct_clamp_4", "sensor.ct_clamp_7"], now=1200.0)
+        )
+
+        # After cooldown expires (now=3000 > 2800), cooldown lifts while context note remains.
+        self.assertFalse(tracker.is_suppressed([ct4_ev], ["sensor.ct_clamp_4"], now=3000.0))
+        self.assertEqual(len(tracker.active_notes(3000.0)), 1)
+        # After context TTL expires (now=9000 > 8200), note expires too.
+        self.assertEqual(tracker.active_notes(9000.0), [])
 
 
 if __name__ == "__main__":

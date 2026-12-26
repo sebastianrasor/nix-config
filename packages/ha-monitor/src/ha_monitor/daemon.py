@@ -10,7 +10,7 @@ import signal
 import time
 from typing import Any
 
-from ha_monitor.alerts import AlertManager
+from ha_monitor.alerts import AlertManager, BenignClearanceTracker
 from ha_monitor.coalescer import EpisodeCoalescer
 from ha_monitor.config import MonitorConfig
 from ha_monitor.filter import SemanticEvent, TelemetryFilter
@@ -62,6 +62,7 @@ async def _process_episode(
     tier1: Tier1Watcher,
     tier2: Tier2Investigator,
     alerts: AlertManager,
+    clearances: BenignClearanceTracker,
     recent_episodes: deque[str],
     now: float,
 ) -> None:
@@ -71,10 +72,11 @@ async def _process_episode(
     context_summary = shadow.build_context_summary(now)
     active = alerts.active_fingerprints(now)
     recent_list = list(recent_episodes)
+    cleared_notes = clearances.active_notes(now)
 
     try:
         t1 = await asyncio.to_thread(
-            tier1.evaluate, events, context_summary, recent_list, active
+            tier1.evaluate, events, context_summary, recent_list, active, cleared_notes
         )
     except Exception as exc:
         logger.warning("Tier-1 evaluation failed (%d events): %s", len(events), exc)
@@ -94,12 +96,31 @@ async def _process_episode(
         len(events),
         t1.reason,
     )
-    recent_episodes.append(f"[{t1.action}] {t1.reason or t1.note}")
 
     if t1.action == "ignore":
+        recent_episodes.append(f"[ignore] {t1.reason or t1.note}")
+        return
+
+    if t1.action == "escalate" and clearances.is_suppressed(
+        events, t1.entities_of_interest, now
+    ):
+        logger.info(
+            "Suppressing repeat Tier-1 escalation covered by recent Tier-2 benign clearance (entities=%s)",
+            ",".join(t1.entities_of_interest or sorted({e.entity_id for e in events})),
+        )
+        recent_episodes.append(f"[suppressed_benign] {t1.reason or t1.note}")
+        alerts.append_journal(
+            {
+                "ts": now,
+                "source": "tier1_suppressed",
+                "reason": t1.reason,
+                "entities": t1.entities_of_interest,
+            }
+        )
         return
 
     if t1.action == "log_watch":
+        recent_episodes.append(f"[log_watch] {t1.reason or t1.note}")
         alerts.append_journal(
             {
                 "ts": now,
@@ -125,6 +146,7 @@ async def _process_episode(
         )
     except Exception as exc:
         logger.error("Tier-2 investigation failed: %s", exc)
+        recent_episodes.append(f"[tier2_error] {t1.reason or t1.note}")
         alerts.append_journal(
             {
                 "ts": now,
@@ -134,6 +156,14 @@ async def _process_episode(
             }
         )
         return
+
+    if not t2.alert:
+        cleared_entities = {e.entity_id for e in events} | set(t1.entities_of_interest)
+        clearance_note = t2.suggested_baseline_note or t2.title or t2.message[:160]
+        clearances.record(cleared_entities, clearance_note, time.time())
+        recent_episodes.append(f"[cleared_benign] {t2.title or clearance_note}")
+    else:
+        recent_episodes.append(f"[alert:{t2.severity}] {t2.title}")
 
     valid_entities = set(shadow.entities.keys())
     notified = await asyncio.to_thread(alerts.dispatch, t2, now, valid_entities)
@@ -214,6 +244,10 @@ async def run_daemon(config: MonitorConfig) -> None:
         urgent_flush_seconds=config.urgent_flush_seconds,
     )
     tier1, tier2, alerts = _build_components(config)
+    clearances = BenignClearanceTracker(
+        cooldown_seconds=config.tier2_benign_cooldown_seconds,
+        context_ttl_seconds=config.tier2_clearance_ttl_seconds,
+    )
     recent_episodes: deque[str] = deque(maxlen=5)
     stop_event = asyncio.Event()
     episode_queue: asyncio.Queue[list[SemanticEvent]] = asyncio.Queue()
@@ -292,6 +326,7 @@ async def run_daemon(config: MonitorConfig) -> None:
                 tier1=tier1,
                 tier2=tier2,
                 alerts=alerts,
+                clearances=clearances,
                 recent_episodes=recent_episodes,
                 now=time.time(),
             )

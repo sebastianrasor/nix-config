@@ -2,14 +2,81 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import json
 import os
 from pathlib import Path
 from typing import Any
 import urllib.request
 
+from ha_monitor.filter import SemanticEvent
 from ha_monitor.tier2 import Tier2Verdict
+
+NEVER_SUPPRESS_DOMAINS = frozenset({"lock", "cover", "alarm_control_panel", "alert"})
+
+
+class BenignClearanceTracker:
+    """Tracks recent Tier-2 benign clearances to feed Tier-1 and stop repeat escalation storms."""
+
+    def __init__(
+        self,
+        cooldown_seconds: float = 1800.0,
+        context_ttl_seconds: float = 21600.0,
+        max_notes: int = 12,
+    ) -> None:
+        self.cooldown_seconds = cooldown_seconds
+        self.context_ttl_seconds = context_ttl_seconds
+        self.max_notes = max_notes
+        self._entity_cooldowns: dict[str, float] = {}
+        self._notes: list[tuple[float, str]] = []
+
+    def _prune(self, now: float) -> None:
+        self._entity_cooldowns = {
+            eid: exp for eid, exp in self._entity_cooldowns.items() if exp > now
+        }
+        self._notes = [(exp, note) for exp, note in self._notes if exp > now]
+
+    def record(self, entities: Iterable[str], note: str, now: float) -> None:
+        self._prune(now)
+        for eid in entities:
+            clean_eid = eid.strip()
+            if "." not in clean_eid:
+                continue
+            domain = clean_eid.split(".", 1)[0]
+            if domain in NEVER_SUPPRESS_DOMAINS:
+                continue
+            self._entity_cooldowns[clean_eid] = now + self.cooldown_seconds
+
+        cleaned_note = " ".join(note.strip().split())
+        if cleaned_note:
+            self._notes = [(exp, n) for exp, n in self._notes if n != cleaned_note]
+            self._notes.append((now + self.context_ttl_seconds, cleaned_note))
+            if len(self._notes) > self.max_notes:
+                self._notes = self._notes[-self.max_notes :]
+
+    def is_suppressed(
+        self,
+        events: list[SemanticEvent],
+        entities_of_interest: list[str],
+        now: float,
+    ) -> bool:
+        self._prune(now)
+        if not events or any(ev.urgent for ev in events):
+            return False
+
+        valid_eoi = {
+            e.strip() for e in entities_of_interest if isinstance(e, str) and "." in e.strip()
+        }
+        targets = valid_eoi or {ev.entity_id for ev in events}
+        if not targets:
+            return False
+        if any(eid.split(".", 1)[0] in NEVER_SUPPRESS_DOMAINS for eid in targets):
+            return False
+        return all(eid in self._entity_cooldowns for eid in targets)
+
+    def active_notes(self, now: float) -> list[str]:
+        self._prune(now)
+        return [note for _, note in self._notes]
 
 SEVERITY_RANK = {
     "none": 0,

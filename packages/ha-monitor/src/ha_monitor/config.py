@@ -24,6 +24,8 @@ class MonitorConfig:
     urgent_flush_seconds: float = 3.0
     watchdog_interval_seconds: float = 300.0
     alert_cooldown_seconds: float = 21600.0
+    tier2_benign_cooldown_seconds: float = 1800.0
+    tier2_clearance_ttl_seconds: float = 21600.0
     tier1_timeout_seconds: float = 45.0
     tier2_timeout_seconds: float = 180.0
     journal_max_bytes: int = 5 * 1024 * 1024
@@ -122,6 +124,12 @@ class MonitorConfig:
                 source.get("WATCHDOG_INTERVAL_SECONDS", "300")
             ),
             alert_cooldown_seconds=float(source.get("ALERT_COOLDOWN_SECONDS", "21600")),
+            tier2_benign_cooldown_seconds=float(
+                source.get("TIER2_BENIGN_COOLDOWN_SECONDS", "1800")
+            ),
+            tier2_clearance_ttl_seconds=float(
+                source.get("TIER2_CLEARANCE_TTL_SECONDS", "21600")
+            ),
             tier1_timeout_seconds=float(source.get("TIER1_TIMEOUT_SECONDS", "45")),
             tier2_timeout_seconds=float(source.get("TIER2_TIMEOUT_SECONDS", "180")),
             journal_max_bytes=int(source.get("JOURNAL_MAX_BYTES", str(5 * 1024 * 1024))),

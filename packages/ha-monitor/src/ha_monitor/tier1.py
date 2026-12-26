@@ -41,8 +41,9 @@ Your job is to inspect every meaningful episode of state changes in context and 
 
 Guidelines:
 - Use common sense about home physics, occupancy, time of day, appliances, and HVAC.
-- Do not escalate things already explained by the home baseline below.
-- Do not escalate routine daytime motion, normal fridge compressor cycles, or brief microwave/cooking spikes while the resident is home and awake.
+- Do not escalate things already explained by the home baseline below or listed under "Recently Cleared by Tier-2".
+- Do not escalate routine daytime motion, normal fridge compressor cycles, or normal kitchen/laundry appliance power spikes, drops, or thermostat cycling (~1000-2000W on/off steps) while the resident is home and awake — use "ignore" or "log_watch" instead.
+- Prefer "log_watch" over "escalate" for mildly unfamiliar non-safety power changes while the resident is home and awake.
 - DO escalate contradictions (e.g., exterior door/garage opening or high power draw while away or asleep), unexpected leaks/faults/unavailable critical devices, stuck/runaway appliances, flatlined sensors, or unexplained multi-room anomalies.
 - Keep `reason` and `note` concise (one sentence each). Return strictly valid JSON matching the schema.
 
@@ -152,6 +153,7 @@ class Tier1Watcher:
         context_summary: str,
         recent_episodes: list[str],
         active_alerts: list[str],
+        recent_clearances: list[str] | None = None,
     ) -> dict[str, Any]:
         system_content = SYSTEM_PROMPT_HEADER + self.load_baseline()
         recent_block = (
@@ -159,10 +161,16 @@ class Tier1Watcher:
             if recent_episodes
             else "(none)"
         )
+        cleared_block = (
+            "\n".join(f"- {item}" for item in recent_clearances)
+            if recent_clearances
+            else "(none)"
+        )
         alerts_block = ", ".join(active_alerts) if active_alerts else "none"
         user_content = (
             f"## Current Home Snapshot\n{context_summary}\n\n"
             f"## Active Alerts\n{alerts_block}\n\n"
+            f"## Recently Cleared by Tier-2 (Do Not Re-Escalate)\n{cleared_block}\n\n"
             f"## Recent Episode Summaries\n{recent_block}\n\n"
             f"## Current Episode ({len(events)} events)\n{format_episode(events)}"
         )
@@ -230,12 +238,14 @@ class Tier1Watcher:
         context_summary: str,
         recent_episodes: list[str],
         active_alerts: list[str],
+        recent_clearances: list[str] | None = None,
     ) -> Tier1Verdict:
         payload = self.build_payload(
             events=events,
             context_summary=context_summary,
             recent_episodes=recent_episodes,
             active_alerts=active_alerts,
+            recent_clearances=recent_clearances,
         )
         body = self._post_fn(self.endpoint, payload, self.timeout_seconds)
         return self.parse_response(body)
