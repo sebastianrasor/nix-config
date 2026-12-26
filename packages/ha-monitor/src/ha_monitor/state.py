@@ -52,6 +52,15 @@ def _as_float(value: Any, fallback: float) -> float:
     return fallback
 
 
+def _short_label(entity_id: str, strip_suffixes: tuple[str, ...] = ()) -> str:
+    """Return a compact, unambiguous area-preserving label derived from entity_id."""
+    obj_id = entity_id.split(".", 1)[1] if "." in entity_id else entity_id
+    for suffix in strip_suffixes:
+        if obj_id.endswith(suffix) and len(obj_id) > len(suffix):
+            return obj_id[: -len(suffix)]
+    return obj_id
+
+
 class ShadowState:
     """Maintains a live mirror of Home Assistant entities from compressed diffs."""
 
@@ -209,7 +218,7 @@ class ShadowState:
                 else:
                     sp = "?"
                 climate_parts.append(
-                    f"{e.friendly_name}={e.state}(cur={cur}, sp={sp}, act={action})"
+                    f"{_short_label(eid)}={e.state}(cur={cur}, sp={sp}, act={action})"
                 )
         if climate_parts:
             lines.append("Climate: " + "; ".join(climate_parts))
@@ -246,23 +255,23 @@ class ShadowState:
                 if dc in ("door", "window", "garage_door") or eid.endswith(
                     ("_fridge_door", "_freezer_door")
                 ):
-                    open_items.append(e.friendly_name)
+                    open_items.append(_short_label(eid))
                 elif dc in ("moisture", "smoke", "gas", "problem", "safety", "tamper"):
-                    active_alerts.append(f"{e.friendly_name}=on")
+                    active_alerts.append(f"{_short_label(eid)}=on")
             elif dom == "cover" and st not in ("closed", "unavailable", "unknown"):
-                open_items.append(f"{e.friendly_name}({st})")
+                open_items.append(f"{_short_label(eid)}({st})")
             elif dom == "lock" and st not in ("locked", "unavailable", "unknown"):
-                unlocked.append(f"{e.friendly_name}({st})")
+                unlocked.append(f"{_short_label(eid)}({st})")
             elif dom == "alert" and st not in ("idle", "off", "unavailable", "unknown"):
-                active_alerts.append(f"{e.friendly_name}={st}")
+                active_alerts.append(f"{_short_label(eid)}={st}")
             elif dom == "vacuum" and st not in ("docked", "unavailable", "unknown"):
-                running.append(f"{e.friendly_name}={st}")
+                running.append(f"{_short_label(eid)}={st}")
             elif dom == "input_boolean" and st == "on" and eid.endswith("_running"):
-                running.append(e.friendly_name)
+                running.append(_short_label(eid))
             elif dom == "fan" and st == "on":
-                running.append(e.friendly_name)
+                running.append(_short_label(eid))
             elif dom == "media_player" and st in ("playing", "on"):
-                running.append(f"{e.friendly_name}={st}")
+                running.append(f"{_short_label(eid)}={st}")
             elif dom == "sensor":
                 if dc == "temperature" and "_battery" not in eid:
                     if not any(
@@ -276,7 +285,9 @@ class ShadowState:
                     ):
                         try:
                             val = float(st)
-                            label = e.friendly_name.replace(" Temp/Hmd Sensor Temperature", "").replace(" Temperature", "")
+                            label = _short_label(
+                                eid, ("_temp_hmd_sensor_temperature", "_temperature")
+                            )
                             temps.append(f"{label}={val:.1f}{e.unit}")
                         except ValueError:
                             pass
@@ -284,7 +295,7 @@ class ShadowState:
                     try:
                         watts = float(st)
                         if watts >= 10.0:
-                            label = e.friendly_name.replace(" Power", "").replace(" (top)", "")
+                            label = _short_label(eid, ("_power_top", "_power"))
                             power_readings.append((watts, f"{label}={watts:.0f}W"))
                     except ValueError:
                         pass

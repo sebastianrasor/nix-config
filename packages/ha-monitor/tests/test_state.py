@@ -93,14 +93,23 @@ class ShadowStateTest(unittest.TestCase):
                         },
                         "lc": 1.0,
                     },
-                    "binary_sensor.back_door": {
+                    "binary_sensor.kitchen_back_door_sensor": {
                         "s": "on",
-                        "a": {"device_class": "door", "friendly_name": "Back Door"},
+                        "a": {"device_class": "door", "friendly_name": "Back Door Sensor"},
                         "lc": 1.0,
                     },
-                    "sensor.closet_outlet_power_top": {
+                    "sensor.bathroom_1_temp_hmd_sensor_temperature": {
+                        "s": "68.1",
+                        "a": {
+                            "device_class": "temperature",
+                            "unit_of_measurement": "°F",
+                            "friendly_name": "Temp/Hmd Sensor Temperature",
+                        },
+                        "lc": 1.0,
+                    },
+                    "sensor.closet_1_outlet_power_top": {
                         "s": "263.3",
-                        "a": {"device_class": "power", "friendly_name": "Closet Outlet Power (top)"},
+                        "a": {"device_class": "power", "friendly_name": "Outlet Power (top)"},
                         "lc": 1.0,
                     },
                 }
@@ -110,8 +119,9 @@ class ShadowStateTest(unittest.TestCase):
         summary = shadow.build_context_summary(1700000000.0)
         self.assertIn("sleep_state=Asleep", summary)
         self.assertIn("alarmo=armed_home", summary)
-        self.assertIn("Back Door", summary)
-        self.assertIn("Closet Outlet=263W", summary)
+        self.assertIn("kitchen_back_door_sensor", summary)
+        self.assertIn("bathroom_1=68.1°F", summary)
+        self.assertIn("closet_1_outlet=263W", summary)
 
 
 if __name__ == "__main__":
