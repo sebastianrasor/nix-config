@@ -17,7 +17,7 @@ class MonitorConfig:
     global_mcp_config_file: Path
     tier2_model: str = "gemini-4-neon-medium"
     audit_model: str = "gemini-4-neon-high"
-    curator_model: str = "flash"
+    curator_model: str = "gemini-4-neon-low"
     agy_bin: str = "agy"
     episode_quiet_seconds: float = 15.0
     episode_max_seconds: float = 45.0
@@ -108,7 +108,7 @@ class MonitorConfig:
             ),
             tier2_model=source.get("TIER2_MODEL", "gemini-4-neon-medium"),
             audit_model=source.get("AUDIT_MODEL", "gemini-4-neon-high"),
-            curator_model=source.get("CURATOR_MODEL", "flash"),
+            curator_model=source.get("CURATOR_MODEL", "gemini-4-neon-low"),
             agy_bin=source.get("AGY_BIN", "agy"),
             episode_quiet_seconds=float(source.get("EPISODE_QUIET_SECONDS", "15")),
             episode_max_seconds=float(source.get("EPISODE_MAX_SECONDS", "45")),

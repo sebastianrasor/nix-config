@@ -298,7 +298,7 @@ class Tier2Investigator:
         baseline_text: str,
         suggested_notes: list[str],
         conversation_id: str | None = None,
-        model: str = "flash",
+        model: str = "gemini-4-neon-low",
     ) -> tuple[str, str]:
         """Post a deduplicated, safety-checked baseline curation proposal into an agy conversation."""
         staged_block = "\n".join(suggested_notes)

@@ -163,7 +163,7 @@ class Tier2Test(unittest.TestCase):
                 baseline_text="# Home Baseline",
                 suggested_notes=["- `fp1`: Fridge cycles every 26m"],
                 conversation_id="stale-id",
-                model="flash",
+                model="gemini-4-neon-low",
             )
             self.assertEqual(conv_id, "new-curator-id")
             self.assertEqual(response, "1. Proposed rule")
