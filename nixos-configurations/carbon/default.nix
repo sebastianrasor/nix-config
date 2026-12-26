@@ -9,6 +9,9 @@ _: {
     actual.enable = true;
     antigravity-sandbox = {
       enable = true;
+      vcpu = 4;
+      mem = 8192;
+      nix.enable = true;
       allowedTargets = [
         {
           address = "100.64.0.6";

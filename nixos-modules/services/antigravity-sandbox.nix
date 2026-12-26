@@ -139,6 +139,22 @@ in
       type = lib.types.listOf lib.types.package;
       default = [ ];
     };
+
+    nix = {
+      enable = lib.mkEnableOption "sandboxed Nix daemon and writable store overlay inside the MicroVM";
+
+      storeVolumeSize = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 16384;
+        description = "Size of the guest writable /nix/store overlay volume in MiB.";
+      };
+
+      varVolumeSize = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 1024;
+        description = "Size of the guest persistent /nix/var/nix volume in MiB.";
+      };
+    };
   };
 
   imports = [
@@ -303,6 +319,8 @@ in
               ;
             balloon = true;
             vsock.cid = cfg.vsockCid;
+            writableStoreOverlay = lib.mkIf cfg.nix.enable "/nix/.rw-store";
+            registerClosure = lib.mkIf cfg.nix.enable false;
 
             shares = [
               {
@@ -318,6 +336,18 @@ in
                 image = "state.img";
                 mountPoint = "/var/lib/antigravity";
                 size = cfg.stateVolumeSize;
+              }
+            ]
+            ++ lib.optionals cfg.nix.enable [
+              {
+                image = "nix-store.img";
+                mountPoint = "/nix/.rw-store";
+                size = cfg.nix.storeVolumeSize;
+              }
+              {
+                image = "nix-var.img";
+                mountPoint = "/nix/var/nix";
+                size = cfg.nix.varVolumeSize;
               }
             ];
 
@@ -353,9 +383,17 @@ in
               };
             };
 
-            services.sshd.unitConfig.RequiresMountsFor = [
-              "/var/lib/antigravity"
-            ];
+            services = {
+              sshd.unitConfig.RequiresMountsFor = [
+                "/var/lib/antigravity"
+              ];
+
+              nix-daemon = lib.mkIf cfg.nix.enable {
+                unitConfig.RequiresMountsFor = [
+                  "/nix/var/nix"
+                ];
+              };
+            };
 
             tmpfiles.rules = [
               "d /var/lib/antigravity/ssh 0700 root root -"
@@ -387,7 +425,28 @@ in
           };
 
           security.sudo.enable = false;
-          nix.enable = false;
+          nix = {
+            enable = cfg.nix.enable;
+          }
+          // lib.optionalAttrs cfg.nix.enable {
+            channel.enable = false;
+            optimise.automatic = false;
+            gc = {
+              automatic = true;
+              dates = "weekly";
+              options = "--delete-older-than 7d";
+            };
+            settings = {
+              auto-optimise-store = false;
+              experimental-features = [
+                "nix-command"
+                "flakes"
+              ];
+              sandbox = true;
+              trusted-users = [ "root" ];
+              warn-dirty = false;
+            };
+          };
 
           users = {
             mutableUsers = false;
@@ -416,6 +475,11 @@ in
             jujutsu
             python3
             ripgrep
+          ]
+          ++ lib.optionals cfg.nix.enable [
+            fd
+            nixfmt
+            statix
           ]
           ++ cfg.extraPackages;
 
