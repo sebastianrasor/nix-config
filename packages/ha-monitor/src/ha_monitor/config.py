@@ -27,6 +27,7 @@ class MonitorConfig:
     tier1_timeout_seconds: float = 45.0
     tier2_timeout_seconds: float = 180.0
     journal_max_bytes: int = 5 * 1024 * 1024
+    max_saved_transcripts: int = 100
 
     @property
     def workspace_dir(self) -> Path:
@@ -67,6 +68,10 @@ class MonitorConfig:
     @property
     def curator_conversation_id_file(self) -> Path:
         return self.data_dir / "curator-conversation-id"
+
+    @property
+    def transcripts_dir(self) -> Path:
+        return self.data_dir / "transcripts"
 
     @property
     def ha_websocket_url(self) -> str:
@@ -120,4 +125,5 @@ class MonitorConfig:
             tier1_timeout_seconds=float(source.get("TIER1_TIMEOUT_SECONDS", "45")),
             tier2_timeout_seconds=float(source.get("TIER2_TIMEOUT_SECONDS", "180")),
             journal_max_bytes=int(source.get("JOURNAL_MAX_BYTES", str(5 * 1024 * 1024))),
+            max_saved_transcripts=int(source.get("MAX_SAVED_TRANSCRIPTS", "100")),
         )

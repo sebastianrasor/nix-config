@@ -16,7 +16,11 @@ from ha_monitor.config import MonitorConfig
 from ha_monitor.filter import SemanticEvent, TelemetryFilter
 from ha_monitor.state import ShadowState
 from ha_monitor.tier1 import Tier1Watcher
-from ha_monitor.tier2 import Tier2Investigator, sync_readonly_mcp_config
+from ha_monitor.tier2 import (
+    Tier2Investigator,
+    archive_and_clean_conversation,
+    sync_readonly_mcp_config,
+)
 from ha_monitor.watchdog import SyntheticWatchdog
 
 logger = logging.getLogger(__name__)
@@ -52,6 +56,7 @@ def _build_components(
 
 
 async def _process_episode(
+    config: MonitorConfig,
     events: list[SemanticEvent],
     shadow: ShadowState,
     tier1: Tier1Watcher,
@@ -132,6 +137,19 @@ async def _process_episode(
 
     valid_entities = set(shadow.entities.keys())
     notified = await asyncio.to_thread(alerts.dispatch, t2, now, valid_entities)
+    saved_transcript: str | None = None
+    if not t2.alert and t2.conversation_id:
+        saved = await asyncio.to_thread(
+            archive_and_clean_conversation,
+            config.agy_bin,
+            t2.conversation_id,
+            t2.fingerprint,
+            config.transcripts_dir,
+            None,
+            config.max_saved_transcripts,
+        )
+        if saved is not None:
+            saved_transcript = str(saved)
     logger.info(
         "Tier-2 verdict: alert=%s severity=%s fingerprint=%s notified=%s actions=%d",
         t2.alert,
@@ -159,6 +177,8 @@ async def _process_episode(
                 }
                 for a in t2.proposed_actions
             ],
+            "conversation_id": t2.conversation_id,
+            "saved_transcript": saved_transcript,
             "notified": notified,
             "suggested_baseline_note": t2.suggested_baseline_note,
         }
@@ -266,6 +286,7 @@ async def run_daemon(config: MonitorConfig) -> None:
             except asyncio.TimeoutError:
                 continue
             await _process_episode(
+                config=config,
                 events=episode,
                 shadow=shadow,
                 tier1=tier1,
@@ -304,6 +325,18 @@ def run_audit(config: MonitorConfig) -> int:
     active = alerts.active_fingerprints(now)
     verdict = tier2.run_deep_audit(journal_excerpt, active)
     notified = alerts.dispatch(verdict, now)
+    saved_transcript: str | None = None
+    if not verdict.alert and verdict.conversation_id:
+        saved = archive_and_clean_conversation(
+            config.agy_bin,
+            verdict.conversation_id,
+            verdict.fingerprint,
+            config.transcripts_dir,
+            None,
+            config.max_saved_transcripts,
+        )
+        if saved is not None:
+            saved_transcript = str(saved)
     alerts.append_journal(
         {
             "ts": now,
@@ -314,6 +347,8 @@ def run_audit(config: MonitorConfig) -> int:
             "title": verdict.title,
             "message": verdict.message,
             "evidence": verdict.evidence,
+            "conversation_id": verdict.conversation_id,
+            "saved_transcript": saved_transcript,
             "notified": notified,
             "suggested_baseline_note": verdict.suggested_baseline_note,
         }

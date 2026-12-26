@@ -15,6 +15,7 @@ from ha_monitor.tier2 import (
     EAGER_MCP_TOOLS,
     READONLY_MCP_TOOLS,
     Tier2Investigator,
+    archive_and_clean_conversation,
     parse_agy_output,
     sync_readonly_mcp_config,
 )
@@ -171,6 +172,51 @@ class Tier2Test(unittest.TestCase):
             self.assertIn("--resume", calls[0])
             self.assertIn("stale-id", calls[0])
             self.assertNotIn("--resume", calls[1])
+
+    def test_archive_and_clean_conversation_copies_prunes_and_cleans(self) -> None:
+        cleaned_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[str]:
+            del cwd, timeout
+            cleaned_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cid = "12345678-aaaa-bbbb-cccc-1234567890ab"
+            brain = root / "brain"
+            log_file = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            log_file.parent.mkdir(parents=True)
+            log_file.write_text('{"step": 0}\n', encoding="utf-8")
+
+            transcripts = root / "transcripts"
+            transcripts.mkdir()
+            old1 = transcripts / "20200101-000000-old1.jsonl"
+            old2 = transcripts / "20200102-000000-old2.jsonl"
+            old1.write_text("old1\n", encoding="utf-8")
+            old2.write_text("old2\n", encoding="utf-8")
+            os.utime(old1, (1000, 1000))
+            os.utime(old2, (2000, 2000))
+
+            saved = archive_and_clean_conversation(
+                agy_bin="agy",
+                conversation_id=cid,
+                fingerprint="ct-clamp-4/test",
+                transcripts_dir=transcripts,
+                brain_dir=brain,
+                max_files=2,
+                run_fn=fake_run,
+            )
+            self.assertIsNotNone(saved)
+            assert saved is not None
+            self.assertTrue(saved.is_file())
+            self.assertEqual(saved.read_text(encoding="utf-8"), '{"step": 0}\n')
+            # Oldest pruned so max_files=2 is respected.
+            self.assertFalse(old1.exists())
+            self.assertTrue(old2.exists())
+            self.assertEqual(
+                cleaned_cmds, [["agy", "conversations", "clean", "--yes", cid]]
+            )
 
 
 if __name__ == "__main__":

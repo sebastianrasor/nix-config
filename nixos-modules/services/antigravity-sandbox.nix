@@ -179,68 +179,6 @@ let
     Document normal household patterns, expected device states, and existing native Home Assistant alerts here so the anomaly monitor avoids false positives.
   '';
 
-  haMonitorAutoArchiveScript = pkgs.writeScript "ha-monitor-auto-archive" ''
-    #!${lib.getExe pkgs.python3}
-    import json
-    import os
-    from pathlib import Path
-    import sys
-    import urllib.request
-
-    data = json.load(sys.stdin)
-    cid = str(data.get("conversationId", "")).strip()
-    last_input = str(data.get("lastUserInput", ""))
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
-    tok = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
-
-    curator_file = Path("${haMonitorDir}/data/curator-conversation-id")
-    curator_id = (
-        curator_file.read_text(encoding="utf-8").strip() if curator_file.is_file() else ""
-    )
-
-    is_curator = (
-        (curator_id and cid == curator_id)
-        or last_input.startswith("Review these newly staged Tier-2 Home Assistant baseline suggestions")
-    )
-
-    if cid and addr and tok and not is_curator:
-        req = urllib.request.Request(
-            f"http://{addr}/product.v1.ConversationService/UpdateConversation",
-            data=json.dumps(
-                {
-                    "conversationId": cid,
-                    "annotations": {"archived": True, "tags": ["ha-monitor-tier2"]},
-                }
-            ).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": tok,
-            },
-            method="POST",
-        )
-        try:
-            urllib.request.urlopen(req, timeout=5).read()
-        except Exception:
-            pass
-
-    print(json.dumps({"decision": "stop"}))
-  '';
-
-  haMonitorHooksFile = pkgs.writeText "ha-monitor-hooks.json" (
-    builtins.toJSON {
-      auto-archive = {
-        Stop = [
-          {
-            type = "command";
-            command = "${haMonitorAutoArchiveScript}";
-            timeout = 10;
-          }
-        ];
-      };
-    }
-  );
-
   haMonitorEnv = {
     HOME = "/var/lib/antigravity/home";
     HA_BASE_URL = cfg.haMonitor.haBaseUrl;
@@ -777,13 +715,14 @@ in
             ++ lib.optionals cfg.haMonitor.enable [
               "d ${haMonitorDir} 0750 antigravity antigravity -"
               "d ${haMonitorDir}/data 0750 antigravity antigravity -"
+              "d ${haMonitorDir}/data/transcripts 0750 antigravity antigravity -"
               "d ${haMonitorDir}/secrets 0700 antigravity antigravity -"
               "d ${haMonitorWorkspace} 0750 antigravity antigravity -"
               "d ${haMonitorWorkspace}/.agents 0750 antigravity antigravity -"
               "d ${haMonitorWorkspace}/.agents/rules 0750 antigravity antigravity -"
+              "r ${haMonitorWorkspace}/.agents/hooks.json - - - -"
               "L+ ${haMonitorWorkspace}/monitor-settings.json - - - - ${haMonitorSettingsFile}"
               "L+ ${haMonitorWorkspace}/verdict-schema.json - - - - ${haMonitorVerdictSchemaFile}"
-              "L+ ${haMonitorWorkspace}/.agents/hooks.json - - - - ${haMonitorHooksFile}"
               "L+ ${haMonitorWorkspace}/.agents/rules/ha-watchdog.md - - - - ${haMonitorRuleFile}"
               "C ${haMonitorWorkspace}/home-baseline.md 0640 antigravity antigravity - ${haMonitorSeedBaselineFile}"
             ];

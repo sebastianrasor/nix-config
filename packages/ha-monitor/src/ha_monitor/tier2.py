@@ -5,14 +5,19 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import time
 from typing import Any
 
 from ha_monitor.filter import SemanticEvent
 from ha_monitor.tier1 import Tier1Verdict, format_episode
+
+logger = logging.getLogger(__name__)
 
 READONLY_MCP_TOOLS = [
     "ha_get_skill_guide",
@@ -61,6 +66,7 @@ class Tier2Verdict:
     suggested_baseline_note: str = ""
     proposed_actions: list[ProposedAction] = field(default_factory=list)
     raw_status: str = ""
+    conversation_id: str = ""
 
 
 def sync_readonly_mcp_config(global_mcp_path: Path, workspace_mcp_path: Path) -> bool:
@@ -174,7 +180,57 @@ def parse_agy_output(raw_stdout: str) -> Tier2Verdict:
         suggested_baseline_note=str(data.get("suggested_baseline_note", "")).strip(),
         proposed_actions=proposed_actions,
         raw_status=status,
+        conversation_id=str(envelope.get("conversation_id", "")).strip(),
     )
+
+
+def archive_and_clean_conversation(
+    agy_bin: str,
+    conversation_id: str,
+    fingerprint: str,
+    transcripts_dir: Path,
+    brain_dir: Path | None = None,
+    max_files: int = 100,
+    run_fn: Callable[[list[str], Path, float], subprocess.CompletedProcess[str]] | None = None,
+) -> Path | None:
+    """Copy a benign Tier-2 transcript to disk, prune old copies, and remove it from agy's sidebar."""
+    if not conversation_id:
+        return None
+    base_brain = brain_dir or (Path.home() / ".gemini" / "antigravity-cli" / "brain")
+    src = base_brain / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+    saved_path: Path | None = None
+    if src.is_file():
+        transcripts_dir.mkdir(parents=True, exist_ok=True)
+        safe_fp = re.sub(r"[^a-zA-Z0-9._-]+", "_", fingerprint).strip("_")[:60] or "tier2"
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        dest = transcripts_dir / f"{stamp}-{safe_fp}-{conversation_id[:8]}.jsonl"
+        shutil.copy2(src, dest)
+        saved_path = dest
+        if max_files > 0:
+            existing = sorted(
+                transcripts_dir.glob("*.jsonl"),
+                key=lambda p: (p.stat().st_mtime, p.name),
+            )
+            for stale in existing[:-max_files]:
+                stale.unlink(missing_ok=True)
+
+    runner = run_fn or _default_run_subprocess
+    try:
+        res = runner(
+            [agy_bin, "conversations", "clean", "--yes", conversation_id],
+            transcripts_dir if transcripts_dir.is_dir() else Path.home(),
+            30.0,
+        )
+        if res.returncode != 0:
+            logger.warning(
+                "Failed to clean benign conversation %s (rc=%d): %s",
+                conversation_id,
+                res.returncode,
+                (res.stderr or res.stdout)[:200],
+            )
+    except Exception as exc:
+        logger.warning("Failed to clean benign conversation %s: %s", conversation_id, exc)
+    return saved_path
 
 
 def _default_run_subprocess(
