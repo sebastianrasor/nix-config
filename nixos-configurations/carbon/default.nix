@@ -12,7 +12,12 @@
       enable = true;
       vcpu = 4;
       mem = 8192;
-      nix.enable = true;
+      stateVolumeSize = 32768;
+      nix = {
+        enable = true;
+        storeVolumeSize = 65536;
+        varVolumeSize = 2048;
+      };
       allowedTargets = [
         {
           address = "100.64.0.6";

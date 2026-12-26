@@ -211,6 +211,84 @@ let
     };
     git.write-change-id-header = false;
   };
+
+  guestVolumes = [
+    {
+      image = "state.img";
+      mountPoint = "/var/lib/antigravity";
+      size = cfg.stateVolumeSize;
+    }
+  ]
+  ++ lib.optionals cfg.nix.enable [
+    {
+      image = "nix-store.img";
+      mountPoint = "/nix/.rw-store";
+      size = cfg.nix.storeVolumeSize;
+      # Default ext4 inode ratio (16 KiB/inode) exhausts inodes before blocks on Nix stores.
+      mkfsExtraArgs = [
+        "-i"
+        "8192"
+      ];
+    }
+    {
+      image = "nix-var.img";
+      mountPoint = "/nix/var/nix";
+      size = cfg.nix.varVolumeSize;
+    }
+  ];
+
+  growGuestVolumesScript = pkgs.writeShellApplication {
+    name = "grow-microvm-volumes-${cfg.vmName}";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.e2fsprogs
+      pkgs.gawk
+    ];
+    text = ''
+      grow_volume() {
+        local image="$1"
+        local target_mib="$2"
+
+        if [ ! -f "$image" ]; then
+          return 0
+        fi
+
+        local target_bytes=$((target_mib * 1024 * 1024))
+        local current_bytes
+        current_bytes="$(stat -c%s "$image")"
+
+        if [ "$current_bytes" -lt "$target_bytes" ]; then
+          truncate -s "''${target_mib}M" "$image"
+          current_bytes="$(stat -c%s "$image")"
+        fi
+
+        local dumpe2fs_out block_count block_size fs_bytes
+        dumpe2fs_out="$(LC_ALL=C dumpe2fs -h "$image" 2>/dev/null)"
+        block_count="$(awk -F: '/^Block count:/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' <<< "$dumpe2fs_out")"
+        block_size="$(awk -F: '/^Block size:/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' <<< "$dumpe2fs_out")"
+
+        if [ -z "$block_count" ] || [ -z "$block_size" ]; then
+          echo "Failed to read ext4 geometry for $image" >&2
+          return 1
+        fi
+
+        fs_bytes=$((block_count * block_size))
+        if [ "$((current_bytes - fs_bytes))" -ge "$block_size" ]; then
+          local fsck_rc=0
+          e2fsck -f -p "$image" || fsck_rc=$?
+          if [ "$fsck_rc" -ge 4 ]; then
+            echo "e2fsck failed on $image with exit code $fsck_rc" >&2
+            return "$fsck_rc"
+          fi
+          resize2fs "$image"
+        fi
+      }
+
+      ${lib.concatMapStringsSep "\n" (
+        volume: "grow_volume ${lib.escapeShellArg volume.image} ${toString volume.size}"
+      ) guestVolumes}
+    '';
+  };
 in
 {
   options.sebastianrasor.antigravity-sandbox = {
@@ -419,27 +497,35 @@ in
           linkConfig.RequiredForOnline = "no";
         };
 
-        # On impermanence hosts, systemd-tmpfiles-resetup can run before var-lib-microvms.mount
-        # is mounted on the first rebuild. Ensure the VM dir exists inside the mount before
-        # microvm.nix services chdir into it.
-        services."microvm-prepare-${cfg.vmName}" = {
-          description = "Prepare persistent state directory for MicroVM '${cfg.vmName}'";
-          before = [
-            "install-microvm-${cfg.vmName}.service"
-            "microvm-set-booted@${cfg.vmName}.service"
-          ];
-          requiredBy = [
-            "install-microvm-${cfg.vmName}.service"
-            "microvm-set-booted@${cfg.vmName}.service"
-          ];
-          unitConfig.RequiresMountsFor = [ "/var/lib/microvms" ];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
+        services = {
+          # On impermanence hosts, systemd-tmpfiles-resetup can run before var-lib-microvms.mount
+          # is mounted on the first rebuild. Ensure the VM dir exists inside the mount before
+          # microvm.nix services chdir into it.
+          "microvm-prepare-${cfg.vmName}" = {
+            description = "Prepare persistent state directory for MicroVM '${cfg.vmName}'";
+            before = [
+              "install-microvm-${cfg.vmName}.service"
+              "microvm-set-booted@${cfg.vmName}.service"
+            ];
+            requiredBy = [
+              "install-microvm-${cfg.vmName}.service"
+              "microvm-set-booted@${cfg.vmName}.service"
+            ];
+            unitConfig.RequiresMountsFor = [ "/var/lib/microvms" ];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+            };
+            script = ''
+              ${lib.getExe' pkgs.coreutils "install"} -d -o microvm -g kvm -m 0775 /var/lib/microvms/${cfg.vmName}
+            '';
           };
-          script = ''
-            ${lib.getExe' pkgs.coreutils "install"} -d -o microvm -g kvm -m 0775 /var/lib/microvms/${cfg.vmName}
-          '';
+
+          # microvm.nix only adds guest system.build.toplevel to restartTriggers, so host-side
+          # runner changes (volume sizes, preStart, vcpu, mem) would not restart the VM on rebuild.
+          "microvm@${cfg.vmName}".restartTriggers = [
+            config.microvm.vms.${cfg.vmName}.config.config.microvm.declaredRunner
+          ];
         };
       };
 
@@ -547,6 +633,7 @@ in
               vcpu
               ;
             balloon = true;
+            preStart = lib.getExe growGuestVolumesScript;
             vsock.cid = cfg.vsockCid;
             writableStoreOverlay = lib.mkIf cfg.nix.enable "/nix/.rw-store";
             registerClosure = lib.mkIf cfg.nix.enable false;
@@ -560,25 +647,7 @@ in
               }
             ];
 
-            volumes = [
-              {
-                image = "state.img";
-                mountPoint = "/var/lib/antigravity";
-                size = cfg.stateVolumeSize;
-              }
-            ]
-            ++ lib.optionals cfg.nix.enable [
-              {
-                image = "nix-store.img";
-                mountPoint = "/nix/.rw-store";
-                size = cfg.nix.storeVolumeSize;
-              }
-              {
-                image = "nix-var.img";
-                mountPoint = "/nix/var/nix";
-                size = cfg.nix.varVolumeSize;
-              }
-            ];
+            volumes = guestVolumes;
 
             interfaces = [
               {
