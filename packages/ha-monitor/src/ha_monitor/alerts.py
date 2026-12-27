@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -165,6 +166,115 @@ def build_notification_actions(
     return actions
 
 
+DEFAULT_AUDIT_JOURNAL_MAX_BYTES = 32_768
+
+
+def _truncate_text(value: Any, max_chars: int = 240) -> str:
+    cleaned = " ".join(str(value or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _format_journal_ts(raw_ts: Any) -> str:
+    try:
+        return datetime.fromtimestamp(float(raw_ts)).astimezone().strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "?"
+
+
+def _format_entity_list(entities: Any, max_items: int = 6) -> str:
+    if not isinstance(entities, list):
+        return ""
+    items = [str(e).strip() for e in entities if isinstance(e, str) and e.strip()]
+    if len(items) <= max_items:
+        return ", ".join(items)
+    return ", ".join(items[:max_items]) + f", +{len(items) - max_items}"
+
+
+def _summarize_journal_line(raw_line: str) -> str:
+    try:
+        entry = json.loads(raw_line)
+    except json.JSONDecodeError:
+        return f"- [raw] {_truncate_text(raw_line, 240)}"
+    if not isinstance(entry, dict):
+        return f"- [raw] {_truncate_text(raw_line, 240)}"
+
+    ts_str = _format_journal_ts(entry.get("ts"))
+    source = str(entry.get("source", "unknown"))
+
+    if source == "tier1_watch":
+        events = entry.get("events")
+        raw_entities = entry.get("entities")
+        watch_entities: list[str] = []
+        if isinstance(raw_entities, list):
+            watch_entities = [str(e).strip() for e in raw_entities if isinstance(e, str) and e.strip()]
+        if not watch_entities and isinstance(events, list):
+            seen: set[str] = set()
+            for ev in events:
+                if isinstance(ev, dict):
+                    eid = ev.get("entity_id")
+                    if isinstance(eid, str) and eid.strip() and eid.strip() not in seen:
+                        seen.add(eid.strip())
+                        watch_entities.append(eid.strip())
+        event_count = len(events) if isinstance(events, list) else "?"
+        parts = [
+            f"- [{ts_str}] tier1_watch entities=[{_format_entity_list(watch_entities)}] events={event_count}"
+        ]
+        reason = _truncate_text(entry.get("reason"), 200)
+        note = _truncate_text(entry.get("note"), 200)
+        if reason:
+            parts.append(f"reason={reason}")
+        if note:
+            parts.append(f"note={note}")
+        return " ".join(parts)
+
+    if source == "tier1_suppressed":
+        tag = " (in_flight)" if entry.get("in_flight") else ""
+        parts = [
+            f"- [{ts_str}] tier1_suppressed{tag} entities=[{_format_entity_list(entry.get('entities'))}]"
+        ]
+        reason = _truncate_text(entry.get("reason"), 200)
+        if reason:
+            parts.append(f"reason={reason}")
+        return " ".join(parts)
+
+    if source == "tier1_error":
+        return (
+            f"- [{ts_str}] tier1_error events={entry.get('event_count', '?')} "
+            f"error={_truncate_text(entry.get('error'), 200)}"
+        )
+
+    if source in ("tier2_escalation", "deep_audit"):
+        return (
+            f"- [{ts_str}] {source} alert={bool(entry.get('alert'))} "
+            f"severity={entry.get('severity', 'none')} notified={bool(entry.get('notified'))} "
+            f"fp={_truncate_text(entry.get('fingerprint'), 80)} "
+            f"title={_truncate_text(entry.get('title'), 120)} "
+            f"msg={_truncate_text(entry.get('message'), 220)}"
+        )
+
+    if source == "tier2_error":
+        return (
+            f"- [{ts_str}] tier2_error error={_truncate_text(entry.get('error'), 200)} "
+            f"tier1_reason={_truncate_text(entry.get('tier1_reason'), 160)}"
+        )
+
+    if source == "baseline_learned":
+        return (
+            f"- [{ts_str}] baseline_learned fp={_truncate_text(entry.get('fingerprint'), 80)} "
+            f"note={_truncate_text(entry.get('note'), 200)}"
+        )
+
+    if source == "baseline_review":
+        return (
+            f"- [{ts_str}] baseline_review notes={entry.get('note_count', '?')} "
+            f"notified={bool(entry.get('notified'))}"
+        )
+
+    return f"- [{ts_str}] {source} {_truncate_text(json.dumps(entry, sort_keys=True), 220)}"
+
+
 def _default_post_webhook(url: str, payload: dict[str, Any], timeout: float) -> int:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -254,6 +364,46 @@ class AlertManager:
                 return ""
             lines = self.journal_file.read_text(encoding="utf-8").splitlines()
             return "\n".join(lines[-max_lines:])
+
+    def read_audit_journal_summary(
+        self,
+        max_lines: int = 100,
+        max_bytes: int = DEFAULT_AUDIT_JOURNAL_MAX_BYTES,
+    ) -> str:
+        with self._lock:
+            if not self.journal_file.is_file() or max_lines <= 0 or max_bytes <= 0:
+                return ""
+            lines = [
+                line
+                for line in self.journal_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        if not lines:
+            return ""
+        summaries = [_summarize_journal_line(line) for line in lines[-max_lines:]]
+        kept_rev: list[str] = []
+        used_bytes = 0
+        for item in reversed(summaries):
+            item_bytes = len(item.encode("utf-8"))
+            sep = 1 if kept_rev else 0
+            if used_bytes + sep + item_bytes > max_bytes:
+                break
+            kept_rev.append(item)
+            used_bytes += sep + item_bytes
+
+        omitted = len(summaries) - len(kept_rev)
+        if omitted == 0:
+            return "\n".join(reversed(kept_rev))
+
+        while True:
+            header = f"... ({omitted} older journal entries omitted to fit budget) ..."
+            candidate = "\n".join([header, *reversed(kept_rev)]) if kept_rev else header
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                return candidate
+            if not kept_rev:
+                return header.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+            kept_rev.pop()
+            omitted += 1
 
     def record_baseline_note(self, note: str, fingerprint: str) -> bool:
         cleaned = " ".join(note.strip().split())

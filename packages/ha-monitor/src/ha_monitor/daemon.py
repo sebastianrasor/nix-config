@@ -485,7 +485,7 @@ def run_audit(config: MonitorConfig) -> int:
     )
     _, tier2, alerts = _build_components(config)
     now = time.time()
-    journal_excerpt = alerts.read_recent_journal(max_lines=100)
+    journal_excerpt = alerts.read_audit_journal_summary(max_lines=100)
     active = alerts.active_fingerprints(now)
     verdict = tier2.run_deep_audit(journal_excerpt, active)
     notified = alerts.dispatch(verdict, now)

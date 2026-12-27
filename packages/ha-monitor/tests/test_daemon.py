@@ -8,10 +8,11 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from ha_monitor.alerts import AlertManager, BenignClearanceTracker
 from ha_monitor.config import MonitorConfig
-from ha_monitor.daemon import _process_episode
+from ha_monitor.daemon import _process_episode, run_audit
 from ha_monitor.filter import SemanticEvent
 from ha_monitor.state import EntityState, ShadowState
 from ha_monitor.tier1 import Tier1Verdict
@@ -248,6 +249,68 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertNotIn("during the night", entry)
             self.assertNotIn("awake", entry)
+
+    def test_run_audit_uses_compact_journal_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_config(root)
+            alerts = AlertManager(
+                state_file=cfg.state_file,
+                journal_file=cfg.journal_file,
+                suggested_notes_file=cfg.suggested_notes_file,
+                webhook_url_file=cfg.notify_webhook_url_file,
+            )
+            alerts.append_journal(
+                {
+                    "ts": 1798380000.0,
+                    "source": "tier1_watch",
+                    "entities": [],
+                    "events": [
+                        {
+                            "entity_id": f"sensor.bulk_{i}",
+                            "kind": "state_change",
+                            "detail": "z" * 100,
+                        }
+                        for i in range(150)
+                    ],
+                    "reason": "Lots of sensor noise",
+                    "note": "Review trend",
+                }
+            )
+            seen_excerpts: list[str] = []
+
+            class _StubAuditTier2:
+                def run_deep_audit(
+                    self, journal_excerpt: str, active_alerts: list[str]
+                ) -> Tier2Verdict:
+                    del active_alerts
+                    seen_excerpts.append(journal_excerpt)
+                    return Tier2Verdict(
+                        alert=False,
+                        severity="none",
+                        fingerprint="audit_clean",
+                        title="Audit clean",
+                        message="All good.",
+                        evidence=[],
+                    )
+
+            with (
+                patch("ha_monitor.daemon.sync_readonly_mcp_config"),
+                patch(
+                    "ha_monitor.daemon._build_components",
+                    return_value=(None, _StubAuditTier2(), alerts),
+                ),
+            ):
+                rc = run_audit(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_excerpts), 1)
+            self.assertNotIn("z" * 20, seen_excerpts[0])
+            self.assertIn("events=150", seen_excerpts[0])
+            self.assertIn("Lots of sensor noise", seen_excerpts[0])
+            journal_raw = alerts.read_recent_journal(max_lines=10)
+            self.assertIn('"source": "deep_audit"', journal_raw)
+            self.assertIn('"fingerprint": "audit_clean"', journal_raw)
 
 
 if __name__ == "__main__":

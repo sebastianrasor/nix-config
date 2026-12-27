@@ -237,6 +237,23 @@ def archive_and_clean_conversation(
     return saved_path
 
 
+# Linux MAX_ARG_STRLEN is 131,072 bytes per single argv string; stay well below it.
+MAX_ARGV_PROMPT_BYTES = 96_000
+
+
+def _clamp_prompt_bytes(prompt: str, max_bytes: int = MAX_ARGV_PROMPT_BYTES) -> str:
+    encoded = prompt.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return prompt
+    notice = "\n\n[... prompt truncated to stay within OS argv size limit ...]"
+    notice_bytes = notice.encode("utf-8")
+    if max_bytes <= len(notice_bytes):
+        return notice_bytes[: max(0, max_bytes)].decode("utf-8", errors="ignore")
+    budget = max_bytes - len(notice_bytes)
+    trimmed = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return trimmed + notice
+
+
 def _default_run_subprocess(
     args: list[str], cwd: Path, timeout_seconds: float
 ) -> subprocess.CompletedProcess[str]:
@@ -274,10 +291,17 @@ class Tier2Investigator:
         self._run_fn = run_fn or _default_run_subprocess
 
     def _invoke(self, prompt: str, model: str) -> Tier2Verdict:
+        safe_prompt = _clamp_prompt_bytes(prompt)
+        if safe_prompt != prompt:
+            logger.warning(
+                "Truncated Tier-2 prompt from %d to %d UTF-8 bytes for argv safety",
+                len(prompt.encode("utf-8")),
+                len(safe_prompt.encode("utf-8")),
+            )
         cmd = [
             self.agy_bin,
             "-p",
-            prompt,
+            safe_prompt,
             "--model",
             model,
             "--settings",
@@ -376,11 +400,19 @@ class Tier2Investigator:
             f"## Staged suggested-baseline-notes.md\n{staged_block}\n"
         )
 
+        safe_prompt = _clamp_prompt_bytes(prompt)
+        if safe_prompt != prompt:
+            logger.warning(
+                "Truncated Tier-2 prompt from %d to %d UTF-8 bytes for argv safety",
+                len(prompt.encode("utf-8")),
+                len(safe_prompt.encode("utf-8")),
+            )
+
         def _run(resume_id: str | None) -> subprocess.CompletedProcess[str]:
             cmd = [
                 self.agy_bin,
                 "-p",
-                prompt,
+                safe_prompt,
                 "--model",
                 model,
                 "--settings",

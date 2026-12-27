@@ -344,6 +344,116 @@ class AlertManagerTest(unittest.TestCase):
         self.assertNotIn("Updated CT11 note", notes)
         self.assertIn("Note 5", notes)
 
+    def test_read_audit_journal_summary_compacts_and_caps_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            journal = root / "journal.jsonl"
+            mgr = AlertManager(
+                state_file=root / "state.json",
+                journal_file=journal,
+                suggested_notes_file=root / "notes.md",
+                webhook_url_file=root / "missing",
+            )
+            big_events = [
+                {
+                    "entity_id": f"sensor.bulk_{i}",
+                    "kind": "state_change",
+                    "detail": "10.0W -> 20.0W " + ("x" * 60),
+                }
+                for i in range(200)
+            ]
+            mgr.append_journal(
+                {
+                    "ts": 1798380000.0,
+                    "source": "tier1_watch",
+                    "entities": [],
+                    "events": big_events,
+                    "reason": "Bulk power fluctuation",
+                    "note": "Check breaker load",
+                }
+            )
+            mgr.append_journal(
+                {
+                    "ts": 1798380060.0,
+                    "source": "tier2_escalation",
+                    "alert": False,
+                    "severity": "none",
+                    "notified": False,
+                    "fingerprint": "fridge_cycle",
+                    "title": "Normal fridge cycle",
+                    "message": "Matches compressor baseline.",
+                    "evidence": ["e" * 500],
+                    "saved_transcript": "/tmp/long/path/transcript.jsonl",
+                }
+            )
+            mgr.append_journal(
+                {
+                    "ts": 1798380120.0,
+                    "source": "tier1_suppressed",
+                    "in_flight": True,
+                    "entities": ["sensor.ct_clamp_4"],
+                    "reason": "Duplicate while running",
+                }
+            )
+            mgr.append_journal(
+                {
+                    "ts": 1798380180.0,
+                    "source": "tier1_error",
+                    "event_count": 3,
+                    "error": "HTTP 503",
+                }
+            )
+            mgr.append_journal(
+                {
+                    "ts": 1798380240.0,
+                    "source": "tier2_error",
+                    "error": "bad json",
+                    "tier1_reason": "Door sensor blip",
+                }
+            )
+            mgr.append_journal(
+                {
+                    "ts": 1798380300.0,
+                    "source": "baseline_learned",
+                    "fingerprint": "ct11_normal",
+                    "note": "CT 11 cycles normally",
+                }
+            )
+            mgr.append_journal(
+                {
+                    "ts": 1798380360.0,
+                    "source": "baseline_review",
+                    "note_count": 2,
+                    "notified": True,
+                }
+            )
+            with journal.open("a", encoding="utf-8") as handle:
+                handle.write("not valid json line\n")
+
+            raw_bytes = len(mgr.read_recent_journal(max_lines=100).encode("utf-8"))
+            summary = mgr.read_audit_journal_summary(max_lines=100)
+            self.assertGreater(raw_bytes, 20_000)
+            self.assertLess(len(summary.encode("utf-8")), 2_000)
+            self.assertIn("events=200", summary)
+            self.assertIn("sensor.bulk_0", summary)
+            self.assertNotIn("x" * 20, summary)
+            self.assertNotIn("e" * 50, summary)
+            self.assertNotIn("transcript.jsonl", summary)
+            self.assertRegex(summary, r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] tier1_watch")
+            self.assertIn("tier2_escalation alert=False severity=none notified=False", summary)
+            self.assertIn("tier1_suppressed (in_flight)", summary)
+            self.assertIn("tier1_error events=3 error=HTTP 503", summary)
+            self.assertIn("tier2_error error=bad json", summary)
+            self.assertIn("baseline_learned fp=ct11_normal", summary)
+            self.assertIn("baseline_review notes=2 notified=True", summary)
+            self.assertIn("- [raw] not valid json line", summary)
+
+            capped = mgr.read_audit_journal_summary(max_lines=100, max_bytes=500)
+            self.assertLessEqual(len(capped.encode("utf-8")), 500)
+            self.assertIn("older journal entries omitted to fit budget", capped)
+            self.assertIn("not valid json line", capped)
+            self.assertNotIn("Bulk power fluctuation", capped)
+
 
 if __name__ == "__main__":
     unittest.main()

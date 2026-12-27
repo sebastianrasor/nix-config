@@ -13,6 +13,7 @@ from ha_monitor.filter import SemanticEvent
 from ha_monitor.tier1 import Tier1Verdict
 from ha_monitor.tier2 import (
     EAGER_MCP_TOOLS,
+    MAX_ARGV_PROMPT_BYTES,
     READONLY_MCP_TOOLS,
     Tier2Investigator,
     archive_and_clean_conversation,
@@ -227,6 +228,63 @@ class Tier2Test(unittest.TestCase):
             self.assertTrue(old2.exists())
             self.assertEqual(
                 cleaned_cmds, [["agy", "conversations", "clean", "--yes", cid]]
+            )
+
+    def test_invoke_and_baseline_review_clamp_oversized_prompts(self) -> None:
+        captured: list[str] = []
+
+        def fake_run(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[str]:
+            del cwd, timeout
+            captured.append(cmd[cmd.index("-p") + 1])
+            if "--json-schema" in cmd:
+                payload = {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "alert": False,
+                        "severity": "none",
+                        "fingerprint": "audit_ok",
+                        "title": "OK",
+                        "message": "No issues.",
+                        "evidence": [],
+                        "suggested_baseline_note": "",
+                        "proposed_actions": [],
+                    },
+                }
+            else:
+                payload = {
+                    "status": "SUCCESS",
+                    "conversation_id": "curator-1",
+                    "response": "Looks good.",
+                }
+            return subprocess.CompletedProcess(
+                cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+            )
+
+        huge = "72.5°F — " * 16_000
+        self.assertGreater(len(huge.encode("utf-8")), 150_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Tier2Investigator(
+                agy_bin="agy",
+                workspace_dir=Path(tmp),
+                settings_file=Path(tmp) / "monitor-settings.json",
+                schema_file=Path(tmp) / "verdict-schema.json",
+                run_fn=fake_run,
+            )
+            inv.run_deep_audit(journal_excerpt=huge, active_alerts=[])
+            inv.run_baseline_review(
+                baseline_text=huge,
+                suggested_notes=["- `fp1`: example"],
+                conversation_id=None,
+            )
+
+        self.assertEqual(len(captured), 2)
+        for prompt_arg in captured:
+            self.assertLessEqual(len(prompt_arg.encode("utf-8")), MAX_ARGV_PROMPT_BYTES)
+            self.assertTrue(
+                prompt_arg.endswith(
+                    "[... prompt truncated to stay within OS argv size limit ...]"
+                )
             )
 
 
