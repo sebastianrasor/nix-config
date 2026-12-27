@@ -21,6 +21,7 @@ use crate::coalescer::EpisodeCoalescer;
 use crate::config::{ConfigError, MonitorConfig};
 use crate::filter::{SemanticEvent, TelemetryFilter};
 use crate::state::{ShadowState, format_local_time};
+use crate::storage::{MonitorStore, StorageError};
 use crate::tier1::{Tier1Action, Tier1Error, Tier1Evaluator, Tier1Verdict, Tier1Watcher};
 use crate::tier2::{
     Tier2Error, Tier2Investigator, Tier2Runner, Tier2Verdict, archive_and_clean_conversation,
@@ -47,6 +48,8 @@ pub enum DaemonError {
     Tier2(#[from] Tier2Error),
     #[error("Alert error: {0}")]
     Alert(#[from] AlertError),
+    #[error("Storage error: {0}")]
+    Storage(#[from] StorageError),
 }
 
 /// Shared mutable runtime state accessed briefly without holding locks across `.await`.
@@ -105,6 +108,11 @@ impl Drop for InFlightGuard {
 fn build_components(
     config: &MonitorConfig,
 ) -> Result<(Tier1Watcher, Tier2Investigator, AlertManager), DaemonError> {
+    let store = MonitorStore::open_with_legacy_migration(
+        config.db_file(),
+        Some(&config.state_file()),
+        Some(&config.journal_file()),
+    )?;
     let tier1 = Tier1Watcher::new(
         &config.llama_url,
         config.baseline_file(),
@@ -112,13 +120,12 @@ fn build_components(
     )?;
     let tier2 = Tier2Investigator::from_config(config);
     let alerts = AlertManager::new(
-        config.state_file(),
-        config.journal_file(),
+        store,
         config.suggested_notes_file(),
         config.notify_webhook_url_file.clone(),
         Some(config.baseline_file()),
         config.alert_cooldown_seconds,
-        config.journal_max_bytes,
+        config.journal_max_rows,
     );
     Ok((tier1, tier2, alerts))
 }
@@ -498,7 +505,8 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
         config.tier2_benign_cooldown_seconds,
         config.tier2_clearance_ttl_seconds,
         6,
-    );
+    )
+    .with_store(alerts.store().clone(), now_unix_secs());
     let shared = Arc::new(Mutex::new(SharedEpisodeState::new(
         ShadowState::new(),
         clearances,
@@ -618,10 +626,11 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
     // Scheduler task running watchdog scans and flushing episodes.
     let sched_shared = Arc::clone(&shared);
     let sched_coalescer = Arc::clone(&coalescer);
+    let sched_store = alerts.store().clone();
     let mut sched_stop_rx = stop_rx.clone();
     let watchdog_interval = config.watchdog_interval_seconds;
     let sched_task = tokio::spawn(async move {
-        let mut watchdog = SyntheticWatchdog::new();
+        let mut watchdog = SyntheticWatchdog::new().with_store(sched_store);
         let mut last_watchdog = now_unix_secs();
         while !*sched_stop_rx.borrow() {
             let now = now_unix_secs();

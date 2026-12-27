@@ -3,9 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
+use tracing::warn;
 
 use crate::filter::{EventKind, SemanticEvent};
 use crate::state::{EntityState, ShadowState};
+use crate::storage::{MonitorStore, WatchdogSnapshot};
 
 pub const SKIP_FLATLINE_SUBSTRINGS: &[&str] = &[
     "_battery",
@@ -30,6 +32,7 @@ pub struct SyntheticWatchdog {
     pub repeat_cooldown_seconds: f64,
     high_humidity_since: HashMap<String, f64>,
     last_emitted: HashMap<(EventKind, String), f64>,
+    store: Option<MonitorStore>,
 }
 
 impl Default for SyntheticWatchdog {
@@ -45,6 +48,7 @@ impl Default for SyntheticWatchdog {
             repeat_cooldown_seconds: 43_200.0,
             high_humidity_since: HashMap::new(),
             last_emitted: HashMap::new(),
+            store: None,
         }
     }
 }
@@ -55,7 +59,30 @@ impl SyntheticWatchdog {
         Self::default()
     }
 
+    /// Attach a SQLite store, restoring persisted dwell/flatline cooldowns across restarts.
+    #[must_use]
+    pub fn with_store(mut self, store: MonitorStore) -> Self {
+        match store.load_watchdog_state() {
+            Ok(snapshot) => {
+                self.last_emitted = snapshot.last_emitted;
+                self.high_humidity_since = snapshot.high_humidity_since;
+            }
+            Err(err) => warn!("Failed to load persisted watchdog state: {err}"),
+        }
+        self.store = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> WatchdogSnapshot {
+        WatchdogSnapshot {
+            last_emitted: self.last_emitted.clone(),
+            high_humidity_since: self.high_humidity_since.clone(),
+        }
+    }
+
     pub fn scan(&mut self, shadow: &ShadowState, now: f64) -> Vec<SemanticEvent> {
+        let prev_snapshot = self.store.is_some().then(|| self.snapshot());
         let hvac_active = shadow.entities.values().any(|e| {
             e.domain() == "climate"
                 && e.attributes
@@ -84,6 +111,14 @@ impl SyntheticWatchdog {
         // Clear cooldowns for conditions that have resolved so future occurrences fire promptly.
         self.last_emitted
             .retain(|key, _| ctx.active_keys.contains(key));
+        if let (Some(store), Some(prev)) = (&self.store, prev_snapshot) {
+            let current = self.snapshot();
+            if current != prev
+                && let Err(err) = store.save_watchdog_state(&current)
+            {
+                warn!("Failed to persist watchdog state: {err}");
+            }
+        }
         ctx.events
     }
 

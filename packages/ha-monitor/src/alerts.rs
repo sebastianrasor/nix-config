@@ -1,21 +1,22 @@
 //! Alert cooldown tracking, journal persistence, baseline suggestions, and webhook delivery.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tracing::warn;
 
 use crate::filter::SemanticEvent;
 use crate::state::{format_local_time, is_truthy, py_value_to_str};
+use crate::storage::{ActiveAlertRecord, BenignClearanceSnapshot, MonitorStore, StorageError};
 use crate::tier2::Tier2Verdict;
 use crate::{
     entity_domain, lock_unpoisoned, normalize_whitespace, sort_json_value, truncate_chars,
-    truncate_utf8_bytes, truncate_with_ellipsis, write_atomic,
+    truncate_utf8_bytes, truncate_with_ellipsis,
 };
 
 pub const NEVER_SUPPRESS_DOMAINS: &[&str] = &["lock", "cover", "alarm_control_panel", "alert"];
@@ -44,30 +45,8 @@ pub enum AlertError {
     Transport(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-}
-
-// Fields are kept in alphabetical order so pretty JSON matches Python's `sort_keys=True`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct AlertState {
-    active_alerts: BTreeMap<String, ActiveAlert>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_reviewed_notes_hash: Option<String>,
-    #[serde(default)]
-    pending_baseline_notes: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ActiveAlert {
-    #[serde(default)]
-    last_sent_ts: f64,
-    #[serde(default)]
-    severity: String,
-    #[serde(default)]
-    suggested_baseline_note: String,
-    #[serde(default)]
-    summary: String,
-    #[serde(default)]
-    title: String,
+    #[error("Storage error: {0}")]
+    Storage(#[from] StorageError),
 }
 
 pub(crate) fn is_never_suppress_domain(entity_id: &str) -> bool {
@@ -92,6 +71,7 @@ pub struct BenignClearanceTracker {
     pub max_notes: usize,
     entity_cooldowns: HashMap<String, f64>,
     notes: Vec<(f64, BTreeSet<String>, String)>,
+    store: Option<MonitorStore>,
 }
 
 impl Default for BenignClearanceTracker {
@@ -109,6 +89,41 @@ impl BenignClearanceTracker {
             max_notes,
             entity_cooldowns: HashMap::new(),
             notes: Vec::new(),
+            store: None,
+        }
+    }
+
+    /// Attach a SQLite store, loading non-expired clearances from disk so state survives restarts.
+    #[must_use]
+    pub fn with_store(mut self, store: MonitorStore, now: f64) -> Self {
+        match store.load_benign_clearances(now) {
+            Ok(snapshot) => {
+                self.entity_cooldowns = snapshot.entity_cooldowns;
+                self.notes = snapshot.notes;
+                if self.notes.len() > self.max_notes {
+                    let drop_count = self.notes.len() - self.max_notes;
+                    self.notes.drain(0..drop_count);
+                }
+            }
+            Err(err) => warn!("Failed to load persisted benign clearances: {err}"),
+        }
+        self.store = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> BenignClearanceSnapshot {
+        BenignClearanceSnapshot {
+            entity_cooldowns: self.entity_cooldowns.clone(),
+            notes: self.notes.clone(),
+        }
+    }
+
+    fn persist(&self) {
+        if let Some(store) = &self.store
+            && let Err(err) = store.save_benign_clearances(&self.snapshot())
+        {
+            warn!("Failed to persist benign clearances: {err}");
         }
     }
 
@@ -150,6 +165,7 @@ impl BenignClearanceTracker {
                 self.notes.drain(0..drop_count);
             }
         }
+        self.persist();
     }
 
     pub fn is_suppressed(
@@ -431,28 +447,27 @@ fn summarize_journal_line(raw_line: &str) -> String {
 /// Injectable webhook delivery callback returning HTTP status code.
 pub type WebhookPostFn = Arc<dyn Fn(&str, &Value, f64) -> Result<u16, AlertError> + Send + Sync>;
 
-/// Manages `state.json` cooldowns, `journal.jsonl` rotation, baseline notes, and webhook delivery.
+/// Manages SQLite-backed alert cooldowns, journal persistence, baseline notes, and webhook delivery.
 pub struct AlertManager {
-    pub state_file: PathBuf,
-    pub journal_file: PathBuf,
+    store: MonitorStore,
     pub suggested_notes_file: PathBuf,
     pub webhook_url_file: PathBuf,
     pub baseline_file: Option<PathBuf>,
     pub cooldown_seconds: f64,
     pub action_ttl_seconds: f64,
-    pub journal_max_bytes: u64,
+    pub max_journal_rows: usize,
     pub webhook_timeout_seconds: f64,
     client: reqwest::Client,
     post_fn: Option<WebhookPostFn>,
-    state: Mutex<AlertState>,
+    file_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for AlertManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AlertManager")
-            .field("state_file", &self.state_file)
-            .field("journal_file", &self.journal_file)
+            .field("suggested_notes_file", &self.suggested_notes_file)
             .field("cooldown_seconds", &self.cooldown_seconds)
+            .field("max_journal_rows", &self.max_journal_rows)
             .finish_non_exhaustive()
     }
 }
@@ -460,30 +475,31 @@ impl std::fmt::Debug for AlertManager {
 impl AlertManager {
     #[must_use]
     pub fn new(
-        state_file: impl Into<PathBuf>,
-        journal_file: impl Into<PathBuf>,
+        store: MonitorStore,
         suggested_notes_file: impl Into<PathBuf>,
         webhook_url_file: impl Into<PathBuf>,
         baseline_file: Option<PathBuf>,
         cooldown_seconds: f64,
-        journal_max_bytes: u64,
+        max_journal_rows: usize,
     ) -> Self {
-        let state_path = state_file.into();
-        let initial_state = load_state(&state_path);
         Self {
-            state_file: state_path,
-            journal_file: journal_file.into(),
+            store,
             suggested_notes_file: suggested_notes_file.into(),
             webhook_url_file: webhook_url_file.into(),
             baseline_file,
             cooldown_seconds,
             action_ttl_seconds: 1_800.0,
-            journal_max_bytes,
+            max_journal_rows,
             webhook_timeout_seconds: 15.0,
             client: reqwest::Client::new(),
             post_fn: None,
-            state: Mutex::new(initial_state),
+            file_lock: Mutex::new(()),
         }
+    }
+
+    #[must_use]
+    pub const fn store(&self) -> &MonitorStore {
+        &self.store
     }
 
     #[must_use]
@@ -498,78 +514,56 @@ impl AlertManager {
         self
     }
 
-    fn save_state(&self, state: &AlertState) {
-        if let Ok(json_text) = serde_json::to_string_pretty(state) {
-            let _ = write_atomic(&self.state_file, format!("{json_text}\n").as_bytes(), None);
-        }
-    }
-
     #[must_use]
     pub fn active_fingerprints(&self, now: f64) -> Vec<String> {
-        lock_unpoisoned(&self.state)
-            .active_alerts
-            .iter()
-            .filter(|(_, entry)| now - entry.last_sent_ts < self.cooldown_seconds)
-            .map(|(fp, _)| fp.clone())
-            .collect()
+        self.store
+            .active_fingerprints(now, self.cooldown_seconds)
+            .unwrap_or_else(|err| {
+                warn!("Failed to read active fingerprints from store: {err}");
+                Vec::new()
+            })
     }
 
     pub fn append_journal(&self, entry: &Value) {
-        let _guard = lock_unpoisoned(&self.state);
-        if let Some(parent) = self.journal_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(meta) = fs::metadata(&self.journal_file)
-            && meta.is_file()
-            && meta.len() >= self.journal_max_bytes
+        let ts = entry.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+        let source = entry
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let payload = sort_json_value(entry).to_string();
+        if let Err(err) = self
+            .store
+            .append_journal(ts, source, &payload, self.max_journal_rows)
         {
-            let _ = fs::rename(
-                &self.journal_file,
-                self.journal_file.with_extension("jsonl.1"),
-            );
-        }
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.journal_file)
-        {
-            let _ = writeln!(file, "{}", sort_json_value(entry));
+            warn!("Failed to append journal row: {err}");
         }
     }
 
     #[must_use]
     pub fn read_recent_journal(&self, max_lines: usize) -> String {
-        let _guard = lock_unpoisoned(&self.state);
-        if !self.journal_file.is_file() || max_lines == 0 {
-            return String::new();
-        }
-        let Ok(text) = fs::read_to_string(&self.journal_file) else {
-            return String::new();
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        lines[lines.len().saturating_sub(max_lines)..].join("\n")
+        self.store.read_recent_journal(max_lines).map_or_else(
+            |err| {
+                warn!("Failed to read recent journal: {err}");
+                String::new()
+            },
+            |rows| rows.join("\n"),
+        )
     }
 
     #[must_use]
     pub fn read_audit_journal_summary(&self, max_lines: usize, max_bytes: usize) -> String {
-        let lines: Vec<String> = {
-            let _guard = lock_unpoisoned(&self.state);
-            if !self.journal_file.is_file() || max_lines == 0 || max_bytes == 0 {
-                return String::new();
-            }
-            let Ok(text) = fs::read_to_string(&self.journal_file) else {
-                return String::new();
-            };
-            text.lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_owned)
-                .collect()
+        if max_lines == 0 || max_bytes == 0 {
+            return String::new();
+        }
+        let Ok(lines) = self.store.read_recent_journal(max_lines) else {
+            return String::new();
         };
         if lines.is_empty() {
             return String::new();
         }
-        let summaries: Vec<String> = lines[lines.len().saturating_sub(max_lines)..]
+        let summaries: Vec<String> = lines
             .iter()
+            .filter(|line| !line.trim().is_empty())
             .map(|line| summarize_journal_line(line))
             .collect();
         let mut kept_rev: Vec<&str> = Vec::new();
@@ -616,7 +610,7 @@ impl AlertManager {
         if cleaned.is_empty() {
             return false;
         }
-        let _guard = lock_unpoisoned(&self.state);
+        let _guard = lock_unpoisoned(&self.file_lock);
         if let Some(parent) = self.suggested_notes_file.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -640,7 +634,7 @@ impl AlertManager {
 
     #[must_use]
     pub fn read_suggested_notes(&self) -> Vec<String> {
-        let _guard = lock_unpoisoned(&self.state);
+        let _guard = lock_unpoisoned(&self.file_lock);
         fs::read_to_string(&self.suggested_notes_file)
             .map(|text| {
                 text.lines()
@@ -654,32 +648,37 @@ impl AlertManager {
 
     #[must_use]
     pub fn last_reviewed_notes_hash(&self) -> String {
-        lock_unpoisoned(&self.state)
-            .last_reviewed_notes_hash
-            .clone()
+        self.store
+            .get_meta("last_reviewed_notes_hash")
+            .ok()
+            .flatten()
             .unwrap_or_default()
     }
 
-    #[allow(clippy::significant_drop_tightening)]
     pub fn record_reviewed_notes_hash(&self, digest: &str) {
-        let mut guard = lock_unpoisoned(&self.state);
-        guard.last_reviewed_notes_hash = Some(digest.to_owned());
-        // Keep lock held across save_state to serialize state.json renames.
-        self.save_state(&guard);
+        if let Err(err) = self.store.set_meta("last_reviewed_notes_hash", digest) {
+            warn!("Failed to persist reviewed notes hash: {err}");
+        }
     }
 
     #[must_use]
     pub fn should_notify(&self, verdict: &Tier2Verdict, now: f64) -> bool {
-        should_notify_unlocked(
-            &lock_unpoisoned(&self.state),
-            verdict,
-            now,
-            self.cooldown_seconds,
-        )
+        let new_rank = severity_rank(&verdict.severity);
+        if !verdict.alert || new_rank == 0 {
+            return false;
+        }
+        let existing = self
+            .store
+            .get_active_alert(&verdict.fingerprint)
+            .ok()
+            .flatten();
+        existing.is_none_or(|entry| {
+            new_rank > severity_rank(&entry.severity)
+                || now - entry.last_sent_ts >= self.cooldown_seconds
+        })
     }
 
     /// Promote a fingerprint's saved baseline note into `home-baseline.md`.
-    #[allow(clippy::significant_drop_tightening)]
     pub fn apply_learned_baseline(&self, fingerprint: &str) -> Option<String> {
         let baseline_path = self.baseline_file.as_ref()?;
         let safe_fp = sanitize_token_segment(fingerprint, 80);
@@ -687,36 +686,17 @@ impl AlertManager {
             return None;
         }
 
-        let mut guard = lock_unpoisoned(&self.state);
-        let note = guard
-            .pending_baseline_notes
-            .get(&safe_fp)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let entry = guard
-                    .active_alerts
-                    .get(&safe_fp)
-                    .or_else(|| guard.active_alerts.get(fingerprint))?;
-                let suggested = entry.suggested_baseline_note.trim();
-                if !suggested.is_empty() {
-                    return Some(suggested.to_owned());
-                }
-                let title = entry.title.trim();
-                let summary = entry.summary.trim();
-                Some(match (title.is_empty(), summary.is_empty()) {
-                    (false, false) => format!("{title}: {summary}"),
-                    (false, true) => title.to_owned(),
-                    (true, _) => summary.to_owned(),
-                })
-            })
-            .unwrap_or_default();
-
+        let note = self
+            .store
+            .take_learned_baseline_note(fingerprint, &safe_fp)
+            .ok()
+            .flatten()?;
         let cleaned = normalize_whitespace(&note);
         if cleaned.is_empty() {
             return None;
         }
 
+        let _guard = lock_unpoisoned(&self.file_lock);
         if let Some(parent) = baseline_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -735,11 +715,6 @@ impl AlertManager {
             }
             let _ = writeln!(file, "- `{safe_fp}`: {cleaned}");
         }
-
-        guard.active_alerts.remove(&safe_fp);
-        guard.active_alerts.remove(fingerprint);
-        guard.pending_baseline_notes.remove(&safe_fp);
-        self.save_state(&guard);
         Some(cleaned)
     }
 
@@ -789,7 +764,6 @@ impl AlertManager {
     /// # Errors
     ///
     /// Returns [`AlertError`] if the HTTP webhook request fails.
-    #[allow(clippy::significant_drop_tightening)]
     pub async fn dispatch(
         &self,
         verdict: &Tier2Verdict,
@@ -831,49 +805,24 @@ impl AlertManager {
         } else {
             verdict.suggested_baseline_note.trim().to_owned()
         };
-        let mut guard = lock_unpoisoned(&self.state);
-        guard.active_alerts.insert(
-            verdict.fingerprint.clone(),
-            ActiveAlert {
-                last_sent_ts: now,
-                severity: verdict.severity.clone(),
-                suggested_baseline_note: learned_note.clone(),
-                summary: truncate_chars(&verdict.message, 240).to_owned(),
-                title: verdict.title.clone(),
-            },
-        );
-        if !safe_fp.is_empty() && !learned_note.is_empty() {
-            guard.pending_baseline_notes.insert(safe_fp, learned_note);
-        }
-        self.save_state(&guard);
+        let record = ActiveAlertRecord {
+            last_sent_ts: now,
+            severity: verdict.severity.clone(),
+            suggested_baseline_note: learned_note.clone(),
+            summary: truncate_chars(&verdict.message, 240).to_owned(),
+            title: verdict.title.clone(),
+        };
+        self.store.upsert_active_alert(
+            &verdict.fingerprint,
+            &record,
+            (!safe_fp.is_empty()).then_some(safe_fp.as_str()),
+            (!learned_note.is_empty()).then_some(learned_note.as_str()),
+        )?;
         Ok(true)
     }
-}
-
-fn load_state(path: &Path) -> AlertState {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
 }
 
 fn read_webhook_url(path: &Path) -> Option<String> {
     let url = fs::read_to_string(path).ok()?.trim().to_owned();
     (!url.is_empty()).then_some(url)
-}
-
-fn should_notify_unlocked(
-    state: &AlertState,
-    verdict: &Tier2Verdict,
-    now: f64,
-    cooldown_seconds: f64,
-) -> bool {
-    let new_rank = severity_rank(&verdict.severity);
-    if !verdict.alert || new_rank == 0 {
-        return false;
-    }
-    let Some(existing) = state.active_alerts.get(&verdict.fingerprint) else {
-        return true;
-    };
-    new_rank > severity_rank(&existing.severity) || now - existing.last_sent_ts >= cooldown_seconds
 }

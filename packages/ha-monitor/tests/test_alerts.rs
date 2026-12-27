@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use ha_monitor::alerts::{
@@ -10,6 +9,7 @@ use ha_monitor::alerts::{
     build_notification_actions,
 };
 use ha_monitor::filter::{EventKind, SemanticEvent};
+use ha_monitor::storage::MonitorStore;
 use ha_monitor::tier2::{ProposedAction, Tier2Verdict};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -49,22 +49,15 @@ async fn cooldown_escalation_and_baseline_note_dedup() {
 
     let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let sent_clone = Arc::clone(&sent);
-    let mgr = AlertManager::new(
-        root.join("state.json"),
-        root.join("journal.jsonl"),
-        root.join("notes.md"),
-        &webhook,
-        None,
-        3600.0,
-        5 * 1024 * 1024,
-    )
-    .with_post_fn(Arc::new(move |url, payload, _timeout| {
-        sent_clone
-            .lock()
-            .unwrap()
-            .push((url.to_owned(), payload.clone()));
-        Ok(200)
-    }));
+    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
+    let mgr = AlertManager::new(store, root.join("notes.md"), &webhook, None, 3600.0, 10_000)
+        .with_post_fn(Arc::new(move |url, payload, _timeout| {
+            sent_clone
+                .lock()
+                .unwrap()
+                .push((url.to_owned(), payload.clone()));
+            Ok(200)
+        }));
 
     let warn = make_verdict(
         true,
@@ -108,22 +101,25 @@ async fn cooldown_escalation_and_baseline_note_dedup() {
 }
 
 #[test]
-fn journal_rotation() {
+fn journal_retention_prunes_oldest_rows() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
+    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
     let mgr = AlertManager::new(
-        root.join("state.json"),
-        root.join("journal.jsonl"),
+        store,
         root.join("notes.md"),
         root.join("missing"),
         None,
         21_600.0,
-        50,
+        2,
     );
-    mgr.append_journal(&json!({"msg": "x".repeat(60)}));
-    mgr.append_journal(&json!({"msg": "y"}));
-    assert!(root.join("journal.jsonl.1").is_file());
-    assert!(mgr.read_recent_journal(80).contains("\"y\""));
+    mgr.append_journal(&json!({"ts": 1.0, "source": "tier1_watch", "msg": "first"}));
+    mgr.append_journal(&json!({"ts": 2.0, "source": "tier1_watch", "msg": "second"}));
+    mgr.append_journal(&json!({"ts": 3.0, "source": "tier1_watch", "msg": "third"}));
+    let recent = mgr.read_recent_journal(10);
+    assert!(!recent.contains("\"first\""));
+    assert!(recent.contains("\"second\""));
+    assert!(recent.contains("\"third\""));
 }
 
 #[tokio::test]
@@ -137,14 +133,14 @@ async fn dynamic_actions_validation_and_learn_baseline() {
 
     let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let sent_clone = Arc::clone(&sent);
+    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
     let mgr = AlertManager::new(
-        root.join("state.json"),
-        root.join("journal.jsonl"),
+        store,
         root.join("notes.md"),
         &webhook,
         Some(baseline.clone()),
         21_600.0,
-        5 * 1024 * 1024,
+        10_000,
     )
     .with_action_ttl(1800.0)
     .with_post_fn(Arc::new(move |_url, payload, _timeout| {
@@ -273,14 +269,14 @@ async fn suggested_notes_reading_hash_and_info_nudge() {
     let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let sent_clone = Arc::clone(&sent);
 
+    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
     let mgr = AlertManager::new(
-        root.join("state.json"),
-        root.join("journal.jsonl"),
+        store,
         root.join("notes.md"),
         &webhook,
         None,
         21_600.0,
-        5 * 1024 * 1024,
+        10_000,
     )
     .with_post_fn(Arc::new(move |_url, payload, _timeout| {
         sent_clone.lock().unwrap().push(payload.clone());
@@ -428,15 +424,14 @@ fn benign_clearance_ignores_hallucinated_eoi_and_dedups_by_entity_set() {
 fn read_audit_journal_summary_compacts_and_caps_bytes() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let journal = root.join("journal.jsonl");
+    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
     let mgr = AlertManager::new(
-        root.join("state.json"),
-        &journal,
+        store.clone(),
         root.join("notes.md"),
         root.join("missing"),
         None,
         21_600.0,
-        5 * 1024 * 1024,
+        10_000,
     );
 
     let big_events: Vec<Value> = (0..200)
@@ -499,8 +494,9 @@ fn read_audit_journal_summary_compacts_and_caps_bytes() {
         "note_count": 2,
         "notified": true,
     }));
-    let mut file = fs::OpenOptions::new().append(true).open(&journal).unwrap();
-    writeln!(file, "not valid json line").unwrap();
+    store
+        .append_journal(1_798_380_400.0, "raw", "not valid json line", 10_000)
+        .unwrap();
 
     let raw_bytes = mgr.read_recent_journal(100).len();
     let summary = mgr.read_audit_journal_summary(100, DEFAULT_AUDIT_JOURNAL_MAX_BYTES);
@@ -526,4 +522,192 @@ fn read_audit_journal_summary_compacts_and_caps_bytes() {
     assert!(capped.contains("older journal entries omitted to fit budget"));
     assert!(capped.contains("not valid json line"));
     assert!(!capped.contains("Bulk power fluctuation"));
+}
+
+#[tokio::test]
+async fn cross_process_wal_store_shares_state_without_clobbering() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let db_path = root.join("ha-monitor.db");
+    let webhook = root.join("notify-webhook-url");
+    fs::write(&webhook, "https://ha.invalid/api/webhook/test\n").unwrap();
+
+    // Two independent connections simulating `ha-monitor run` and `ha-monitor audit` / `review-notes`.
+    let daemon_store = MonitorStore::open(&db_path).unwrap();
+    let audit_store = MonitorStore::open(&db_path).unwrap();
+
+    let daemon_mgr = AlertManager::new(
+        daemon_store,
+        root.join("notes.md"),
+        &webhook,
+        None,
+        3600.0,
+        10_000,
+    )
+    .with_post_fn(Arc::new(|_, _, _| Ok(200)));
+
+    let audit_mgr = AlertManager::new(
+        audit_store,
+        root.join("notes.md"),
+        &webhook,
+        None,
+        3600.0,
+        10_000,
+    )
+    .with_post_fn(Arc::new(|_, _, _| Ok(200)));
+
+    // Audit process dispatches an alert and review-notes stores a hash.
+    let audit_verdict = make_verdict(
+        true,
+        "warning",
+        "stale_hold",
+        "Stale hold",
+        "Bypass active for 4h",
+        vec![],
+        "",
+        vec![],
+    );
+    assert!(
+        audit_mgr
+            .dispatch(&audit_verdict, 1000.0, None)
+            .await
+            .unwrap()
+    );
+    audit_mgr.record_reviewed_notes_hash("hash-from-review-process");
+
+    // Daemon process immediately sees the active alert and hash without reloading.
+    assert_eq!(daemon_mgr.active_fingerprints(1100.0), vec!["stale_hold"]);
+    assert!(!daemon_mgr.should_notify(&audit_verdict, 1100.0));
+    assert_eq!(
+        daemon_mgr.last_reviewed_notes_hash(),
+        "hash-from-review-process"
+    );
+
+    // Daemon dispatches an unrelated alert; audit's state and hash remain intact.
+    let other_verdict = make_verdict(
+        true,
+        "warning",
+        "garage_open",
+        "Garage open",
+        "Open 15m",
+        vec![],
+        "",
+        vec![],
+    );
+    assert!(
+        daemon_mgr
+            .dispatch(&other_verdict, 1200.0, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        audit_mgr.active_fingerprints(1300.0),
+        vec!["garage_open", "stale_hold"]
+    );
+    assert_eq!(
+        audit_mgr.last_reviewed_notes_hash(),
+        "hash-from-review-process"
+    );
+}
+
+#[test]
+fn legacy_state_and_journal_migrate_once_into_sqlite() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let legacy_state = root.join("state.json");
+    let legacy_journal = root.join("journal.jsonl");
+    let db_path = root.join("ha-monitor.db");
+
+    fs::write(
+        &legacy_state,
+        json!({
+            "active_alerts": {
+                "legacy_fp": {
+                    "last_sent_ts": 5000.0,
+                    "severity": "warning",
+                    "suggested_baseline_note": "Legacy note",
+                    "summary": "Legacy summary",
+                    "title": "Legacy title",
+                }
+            },
+            "last_reviewed_notes_hash": "legacy-hash",
+            "pending_baseline_notes": {
+                "legacy_fp": "Legacy pending note"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &legacy_journal,
+        format!(
+            "{}\n{}\n",
+            json!({"ts": 5000.0, "source": "tier1_watch", "reason": "Legacy watch"}),
+            "raw corrupted line"
+        ),
+    )
+    .unwrap();
+
+    let store = MonitorStore::open_with_legacy_migration(
+        &db_path,
+        Some(&legacy_state),
+        Some(&legacy_journal),
+    )
+    .unwrap();
+    let mgr = AlertManager::new(
+        store,
+        root.join("notes.md"),
+        root.join("missing"),
+        Some(root.join("home-baseline.md")),
+        3600.0,
+        10_000,
+    );
+    assert_eq!(mgr.active_fingerprints(5100.0), vec!["legacy_fp"]);
+    assert_eq!(mgr.last_reviewed_notes_hash(), "legacy-hash");
+    let journal = mgr.read_recent_journal(10);
+    assert!(journal.contains("Legacy watch"));
+    assert!(journal.contains("raw corrupted line"));
+
+    // Re-opening does not duplicate migrated journal rows.
+    let store2 = MonitorStore::open_with_legacy_migration(
+        &db_path,
+        Some(&legacy_state),
+        Some(&legacy_journal),
+    )
+    .unwrap();
+    assert_eq!(store2.read_recent_journal(10).unwrap().len(), 2);
+}
+
+#[test]
+fn benign_clearance_tracker_persists_across_restarts() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("ha-monitor.db");
+
+    let store1 = MonitorStore::open(&db_path).unwrap();
+    let mut tracker1 = BenignClearanceTracker::new(7200.0, 21_600.0, 6).with_store(store1, 1000.0);
+    tracker1.record(
+        ["sensor.ct_clamp_4"],
+        "CT 4 fridge compressor cycle is normal.",
+        1000.0,
+    );
+
+    // Simulate process restart with a fresh store connection and tracker instance.
+    let store2 = MonitorStore::open(&db_path).unwrap();
+    let mut tracker2 = BenignClearanceTracker::new(7200.0, 21_600.0, 6).with_store(store2, 2000.0);
+    assert_eq!(
+        tracker2.active_notes(2000.0),
+        vec!["CT 4 fridge compressor cycle is normal.".to_owned()]
+    );
+    let ev = SemanticEvent {
+        timestamp: 2000.0,
+        entity_id: "sensor.ct_clamp_4".to_owned(),
+        friendly_name: "CT Clamp 4".to_owned(),
+        kind: EventKind::StateChange,
+        old_state: Some("10".to_owned()),
+        new_state: "180".to_owned(),
+        detail: "10W -> 180W".to_owned(),
+        urgent: false,
+        aliases: vec![],
+    };
+    assert!(tracker2.is_suppressed(&[ev], &[], 2000.0));
 }

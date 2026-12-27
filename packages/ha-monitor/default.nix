@@ -1,20 +1,25 @@
 {
   cargo,
   craneLib,
+  pkg-config,
   rustc,
+  sqlite,
   writeShellApplication,
 }:
 let
   src = craneLib.cleanCargoSource ./.;
 
-  cargoArtifacts = craneLib.buildDepsOnly {
+  commonArgs = {
     inherit src;
     strictDeps = true;
+    nativeBuildInputs = [ pkg-config ];
+    buildInputs = [ sqlite ];
   };
 
-  packageArgs = {
-    inherit src cargoArtifacts;
-    strictDeps = true;
+  cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+  packageArgs = commonArgs // {
+    inherit cargoArtifacts;
   };
 
   updateScript = writeShellApplication {

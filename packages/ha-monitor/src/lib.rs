@@ -6,6 +6,7 @@ pub mod config;
 pub mod daemon;
 pub mod filter;
 pub mod state;
+pub mod storage;
 pub mod tier1;
 pub mod tier2;
 pub mod watchdog;

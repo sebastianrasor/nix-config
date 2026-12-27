@@ -4,8 +4,10 @@ use std::collections::HashSet;
 
 use ha_monitor::filter::EventKind;
 use ha_monitor::state::{EntityState, ShadowState};
+use ha_monitor::storage::MonitorStore;
 use ha_monitor::watchdog::SyntheticWatchdog;
 use serde_json::{Map, Value};
+use tempfile::tempdir;
 
 fn make_entity(
     entity_id: &str,
@@ -211,4 +213,52 @@ fn window_open_while_hvac_active() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, EventKind::DwellExceeded);
     assert_eq!(events[0].entity_id, "binary_sensor.bedroom_1_window_sensor");
+}
+
+#[test]
+fn watchdog_cooldowns_and_humidity_dwell_survive_restarts() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("ha-monitor.db");
+
+    let mut shadow = ShadowState::new();
+    let now = 200_000.0;
+    shadow.entities.insert(
+        "vacuum.laundry_room_vacuum_robot".to_owned(),
+        make_entity(
+            "vacuum.laundry_room_vacuum_robot",
+            "error",
+            &[("friendly_name", "Vacuum Robot")],
+            now - 12_000.0,
+            now - 12_000.0,
+        ),
+    );
+    shadow.entities.insert(
+        "sensor.bathroom_1_temp_hmd_sensor_humidity".to_owned(),
+        make_entity(
+            "sensor.bathroom_1_temp_hmd_sensor_humidity",
+            "80.0",
+            &[("device_class", "humidity"), ("unit_of_measurement", "%")],
+            now,
+            now,
+        ),
+    );
+
+    let store1 = MonitorStore::open(&db_path).unwrap();
+    let mut wd1 = SyntheticWatchdog::new().with_store(store1);
+    let first = wd1.scan(&shadow, now);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].entity_id, "vacuum.laundry_room_vacuum_robot");
+
+    // Simulate process restart 300s later: vacuum cooldown suppresses re-emission,
+    // while bathroom humidity preserves its original start time and fires after dwell.
+    let store2 = MonitorStore::open(&db_path).unwrap();
+    let mut wd2 = SyntheticWatchdog::new().with_store(store2);
+    assert_eq!(wd2.scan(&shadow, now + 300.0), []);
+
+    let after_dwell = wd2.scan(&shadow, now + 2_800.0);
+    assert_eq!(after_dwell.len(), 1);
+    assert_eq!(
+        after_dwell[0].entity_id,
+        "sensor.bathroom_1_temp_hmd_sensor_humidity"
+    );
 }

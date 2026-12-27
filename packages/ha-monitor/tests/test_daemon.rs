@@ -8,6 +8,7 @@ use ha_monitor::config::MonitorConfig;
 use ha_monitor::daemon::{SharedEpisodeState, process_episode, run_audit_with};
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::state::{EntityState, ShadowState};
+use ha_monitor::storage::MonitorStore;
 use ha_monitor::tier1::{Tier1Action, Tier1Error, Tier1Evaluator, Tier1Verdict};
 use ha_monitor::tier2::{Tier2Error, Tier2Runner, Tier2Verdict};
 use regex::Regex;
@@ -145,14 +146,14 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
         release: AsyncGate::new(),
         calls: Mutex::new(Vec::new()),
     });
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
     let alerts = Arc::new(AlertManager::new(
-        cfg.state_file(),
-        cfg.journal_file(),
+        store,
         cfg.suggested_notes_file(),
         cfg.notify_webhook_url_file.clone(),
         Some(cfg.baseline_file()),
         cfg.alert_cooldown_seconds,
-        cfg.journal_max_bytes,
+        cfg.journal_max_rows,
     ));
     let shared = Arc::new(Mutex::new(SharedEpisodeState::new(
         shadow,
@@ -282,14 +283,14 @@ async fn ignore_records_compact_factual_summary_not_tier1_prose() {
         release: AsyncGate::new(),
         calls: Mutex::new(Vec::new()),
     });
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
     let alerts = Arc::new(AlertManager::new(
-        cfg.state_file(),
-        cfg.journal_file(),
+        store,
         cfg.suggested_notes_file(),
         cfg.notify_webhook_url_file.clone(),
         Some(cfg.baseline_file()),
         cfg.alert_cooldown_seconds,
-        cfg.journal_max_bytes,
+        cfg.journal_max_rows,
     ));
     let shared = Arc::new(Mutex::new(SharedEpisodeState::new(
         ShadowState::new(),
@@ -388,14 +389,14 @@ impl Tier2Runner for StubAuditTier2 {
 async fn run_audit_uses_compact_journal_summary() {
     let tmp = tempdir().unwrap();
     let cfg = MonitorConfig::with_defaults("https://ha.invalid", tmp.path());
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
     let alerts = AlertManager::new(
-        cfg.state_file(),
-        cfg.journal_file(),
+        store,
         cfg.suggested_notes_file(),
         cfg.notify_webhook_url_file.clone(),
         Some(cfg.baseline_file()),
         cfg.alert_cooldown_seconds,
-        cfg.journal_max_bytes,
+        cfg.journal_max_rows,
     );
     let bulk_events: Vec<_> = (0..150)
         .map(|i| {

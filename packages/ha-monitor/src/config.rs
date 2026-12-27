@@ -40,6 +40,7 @@ pub struct MonitorConfig {
     pub tier2_timeout_seconds: f64,
     pub audit_timeout_seconds: f64,
     pub journal_max_bytes: u64,
+    pub journal_max_rows: usize,
     pub max_saved_transcripts: usize,
 }
 
@@ -73,6 +74,7 @@ impl MonitorConfig {
             tier2_timeout_seconds: 180.0,
             audit_timeout_seconds: 600.0,
             journal_max_bytes: 5 * 1024 * 1024,
+            journal_max_rows: 10_000,
             max_saved_transcripts: 100,
         }
     }
@@ -173,6 +175,7 @@ impl MonitorConfig {
             tier2_timeout_seconds: parse_env(&get, "TIER2_TIMEOUT_SECONDS", 180.0, invalid_float)?,
             audit_timeout_seconds: parse_env(&get, "AUDIT_TIMEOUT_SECONDS", 600.0, invalid_float)?,
             journal_max_bytes: parse_env(&get, "JOURNAL_MAX_BYTES", 5 * 1024 * 1024, invalid_int)?,
+            journal_max_rows: parse_env(&get, "JOURNAL_MAX_ROWS", 10_000, invalid_int)?,
             max_saved_transcripts: parse_env(&get, "MAX_SAVED_TRANSCRIPTS", 100, invalid_int)?,
         })
     }
@@ -205,6 +208,11 @@ impl MonitorConfig {
     #[must_use]
     pub fn workspace_mcp_config_file(&self) -> PathBuf {
         self.workspace_dir().join(".agents").join("mcp_config.json")
+    }
+
+    #[must_use]
+    pub fn db_file(&self) -> PathBuf {
+        self.data_dir().join("ha-monitor.db")
     }
 
     #[must_use]
