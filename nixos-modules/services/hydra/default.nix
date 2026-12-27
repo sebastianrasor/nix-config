@@ -443,6 +443,13 @@ in
         "github/personalAccessTokens/hydra" = { };
         "github/webhookSecrets/hydra" = { };
         "oidc/clientSecrets/hydra".owner = "hydra-www";
+      }
+      // lib.optionalAttrs cfg.autoMerge.enable {
+        "github/apps/merger/privateKey" = {
+          owner = "hydra";
+          group = "hydra";
+          mode = "0400";
+        };
       };
       templates = {
         "hydra/github-headers" = {
