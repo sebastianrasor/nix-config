@@ -7,6 +7,7 @@ _:
 }:
 let
   cfg = config.sebastianrasor.llama-cpp;
+  proxyHost = if cfg.host == "0.0.0.0" || cfg.host == "::" then "127.0.0.1" else cfg.host;
 in
 {
   options.sebastianrasor.llama-cpp = {
@@ -69,7 +70,7 @@ in
     };
 
     sebastianrasor.reverse-proxy.proxies."llama" = {
-      target = "http://${cfg.host}:${toString cfg.port}";
+      target = "http://${proxyHost}:${toString cfg.port}";
       proxyBuffering = false;
       timeout = "300s";
     };

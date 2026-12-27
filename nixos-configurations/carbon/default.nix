@@ -51,7 +51,7 @@
     jellyfin.enable = true;
     llama-cpp = {
       enable = true;
-      host = config.sebastianrasor.antigravity-sandbox.hostAddress;
+      host = "0.0.0.0";
     };
     paperless.enable = true;
     persistence.enable = true;
