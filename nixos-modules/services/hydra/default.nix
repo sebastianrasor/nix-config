@@ -9,6 +9,7 @@ let
   cfg = config.sebastianrasor.hydra;
   natsUrl = "nats://127.0.0.1:${toString config.services.nats.port}";
   hydraApi = "http://${config.services.hydra.listenHost}:${toString config.services.hydra.port}";
+  deployLogsUrl = "https://deploy-logs.${config.sebastianrasor.reverse-proxy.baseDomainName}";
 
   allowedSignersFile = pkgs.writeText "hydra-allowed-signers" (
     lib.concatMapStringsSep "\n" (
@@ -110,6 +111,12 @@ in
         type = lib.types.ints.positive;
         default = 900;
         description = "Seconds to wait for a queued host deployment before marking it inactive (offline/asleep).";
+      };
+
+      logServerPort = lib.mkOption {
+        type = lib.types.port;
+        default = 9142;
+        description = "Local port for hydra-deploy status to serve private deploy switch logs behind the Tailscale reverse proxy.";
       };
     };
 
@@ -249,6 +256,10 @@ in
                 natsUrl
                 "--queued-timeout"
                 (toString cfg.deploy.queuedTimeoutSeconds)
+                "--log-server-listen"
+                "127.0.0.1:${toString cfg.deploy.logServerPort}"
+                "--deploy-logs-url"
+                deployLogsUrl
               ]
               ++ githubAppArgs
             );
@@ -303,6 +314,7 @@ in
 
       reverse-proxy.proxies = {
         "hydra" = hydraApi;
+        "deploy-logs" = "http://127.0.0.1:${toString cfg.deploy.logServerPort}";
         "hydra-webhook.${constants.domain}".public = true;
       };
     };

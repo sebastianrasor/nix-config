@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import os
 import re
@@ -12,10 +13,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,13 +28,14 @@ DEFAULT_REPO = "sebastianrasor/nix-config"
 DEFAULT_QUEUED_TIMEOUT_SECONDS = 900
 TIMEOUT_CHECK_INTERVAL_SECONDS = 30
 MAX_CHECK_OUTPUT_TEXT_CHARS = 60000
-MAX_DIFF_SECTION_CHARS = 20000
-MAX_LOG_SECTION_CHARS = 38000
+MAX_DIFF_SECTION_CHARS = 58000
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
 SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 FLAKE_REV_RE = re.compile(r"(?P<rev>[0-9a-f]{40})")
 HOST_META_KEY_RE = re.compile(r"^host_[A-Za-z0-9._-]+$")
+SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SAFE_DEP_ID_RE = re.compile(r"^[0-9]+$")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 TRANSIENT_HTTP_STATUSES = {500, 502, 503, 504}
 
@@ -38,6 +43,19 @@ TRANSIENT_HTTP_STATUSES = {500, 502, 503, 504}
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences from command output."""
     return ANSI_RE.sub("", text)
+
+
+def markdown_code_block(content: str, lang: str = "text") -> str:
+    """Wrap content in a Markdown fenced code block safe against embedded backticks."""
+    longest = max((len(match) for match in re.findall(r"`+", content)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}{lang}\n{content}\n{fence}"
+
+
+def _safe_http_url(url: Any) -> str | None:
+    if isinstance(url, str) and url.startswith(("https://", "http://")):
+        return url
+    return None
 
 
 def truncate_description(text: str, limit: int = 140) -> str:
@@ -705,7 +723,11 @@ def format_status_description(
     return truncate_description(text)
 
 
-def _format_links_markdown(meta: dict[str, Any]) -> list[str]:
+def _format_links_markdown(
+    meta: dict[str, Any],
+    *,
+    switch_log_url: str | None = None,
+) -> list[str]:
     links: list[str] = []
     env_url = meta.get("environment_url")
     log_url = meta.get("log_url")
@@ -713,6 +735,8 @@ def _format_links_markdown(meta: dict[str, Any]) -> list[str]:
         links.append(f"[Hydra Build]({env_url})")
     if isinstance(log_url, str) and log_url:
         links.append(f"[Hydra RunCommand Log]({log_url})")
+    if isinstance(switch_log_url, str) and switch_log_url:
+        links.append(f"[Deploy Switch Log (Tailscale)]({switch_log_url})")
     return links
 
 
@@ -741,8 +765,9 @@ def format_check_output(
     gh_state: str,
     log_data: dict[str, Any] | None,
     resumed_from_timeout: bool = False,
+    switch_log_url: str | None = None,
 ) -> dict[str, str]:
-    """Format rich Markdown Check Run output with closure diff and switch log."""
+    """Format Markdown Check Run output with closure diff (never raw switch logs)."""
     host = str(meta.get("host") or "")
     store_path = str((log_data or {}).get("store_path") or meta.get("store_path") or "")
     prev_path = str((log_data or {}).get("previous_path") or "")
@@ -781,7 +806,7 @@ def format_check_output(
         summary_lines.append(f"- **Store path:** `{store_path}`")
     if prev_path:
         summary_lines.append(f"- **Previous path:** `{prev_path}`")
-    links = _format_links_markdown(meta)
+    links = _format_links_markdown(meta, switch_log_url=switch_log_url)
     if links:
         summary_lines.append(f"- **Links:** {' · '.join(links)}")
     if resumed_from_timeout:
@@ -789,27 +814,35 @@ def format_check_output(
             "\n> Resumed and reported status after an earlier offline timeout."
         )
 
+    note = (
+        f"\n\n_Full deploy switch logs are available privately on Tailscale: "
+        f"[Deploy Switch Log]({switch_log_url})._"
+        if switch_log_url
+        else ""
+    )
+
     raw_diff = (log_data or {}).get("diff")
-    raw_log = (log_data or {}).get("log")
     if isinstance(raw_diff, str):
         clean_diff = tail_chars(strip_ansi(raw_diff).strip(), MAX_DIFF_SECTION_CHARS)
-        diff_block = f"```text\n{clean_diff}\n```" if clean_diff else "_No package changes._"
+        diff_block = (
+            markdown_code_block(clean_diff, "text")
+            if clean_diff
+            else "_No package changes._"
+        )
     else:
         diff_block = "_Unavailable._"
 
-    if isinstance(raw_log, str):
-        clean_log = tail_chars(strip_ansi(raw_log).strip(), MAX_LOG_SECTION_CHARS)
-        log_block = f"```text\n{clean_log}\n```" if clean_log else "_No log output captured._"
-    else:
-        log_block = "_Unavailable._"
-
-    text = f"### Closure diff\n\n{diff_block}\n\n### Deploy switch log\n\n{log_block}"
-    if len(text) > MAX_CHECK_OUTPUT_TEXT_CHARS:
-        overhead = len(f"### Closure diff\n\n{diff_block}\n\n### Deploy switch log\n\n```text\n\n```")
-        allowed_log = max(0, MAX_CHECK_OUTPUT_TEXT_CHARS - overhead)
-        trimmed_log = tail_chars(strip_ansi(raw_log or "").strip(), allowed_log)
-        log_block = f"```text\n{trimmed_log}\n```" if trimmed_log else "_Truncated._"
-        text = f"### Closure diff\n\n{diff_block}\n\n### Deploy switch log\n\n{log_block}"
+    text = f"### Closure diff\n\n{diff_block}{note}"
+    if len(text) > MAX_CHECK_OUTPUT_TEXT_CHARS and isinstance(raw_diff, str):
+        overhead = len(f"### Closure diff\n\n{note}\n\n````text\n\n````")
+        allowed_diff = max(0, MAX_CHECK_OUTPUT_TEXT_CHARS - overhead)
+        trimmed_diff = tail_chars(strip_ansi(raw_diff).strip(), allowed_diff)
+        diff_block = (
+            markdown_code_block(trimmed_diff, "text")
+            if trimmed_diff
+            else "_Truncated._"
+        )
+        text = f"### Closure diff\n\n{diff_block}{note}"
         if len(text) > MAX_CHECK_OUTPUT_TEXT_CHARS:
             text = tail_chars(text, MAX_CHECK_OUTPUT_TEXT_CHARS)
 
@@ -1164,6 +1197,7 @@ def handle_status_line(
     repo: str,
     hydra_url: str,
     reported: dict[int, tuple[str, str, str]],
+    deploy_logs_url: str | None = None,
     now_fn: Callable[[], float] = time.time,
     log: Callable[[str], None] = _default_log,
 ) -> bool:
@@ -1222,6 +1256,15 @@ def handle_status_line(
     if env_url is None and meta is not None and build_id is not None:
         env_url = f"{hydra_web_base}/build/{build_id}"
 
+    # Use original deployment_id so the URL matches the NATS deploy_logs key
+    # even after an HTTP 422 replacement deployment.
+    switch_log_url: str | None = (
+        f"{deploy_logs_url.rstrip('/')}/{host}/{deployment_id}"
+        if deploy_logs_url and host and log_data is not None
+        else None
+    )
+    effective_log_url = switch_log_url or log_url
+
     active_dep_id = (
         _parse_int(meta.get("active_deployment_id")) or deployment_id
         if meta is not None
@@ -1240,7 +1283,7 @@ def handle_status_line(
                     active_dep_id,
                     state=gh_state,
                     description=description,
-                    log_url=log_url,
+                    log_url=effective_log_url,
                     environment_url=env_url,
                 )
             except GitHubAPIError as exc:
@@ -1269,7 +1312,7 @@ def handle_status_line(
                         new_dep_id,
                         state=gh_state,
                         description=description,
-                        log_url=log_url,
+                        log_url=effective_log_url,
                         environment_url=env_url,
                     )
                 else:
@@ -1287,6 +1330,7 @@ def handle_status_line(
                 gh_state=gh_state,
                 log_data=log_data,
                 resumed_from_timeout=was_timed_out,
+                switch_log_url=switch_log_url,
             )
             check_status = "in_progress" if gh_state == "in_progress" else "completed"
             conclusion = (
@@ -1306,7 +1350,7 @@ def handle_status_line(
                         existing_check_id,
                         status=check_status,
                         conclusion=conclusion,
-                        details_url=log_url,
+                        details_url=effective_log_url,
                         completed_at=completed_at,
                         output=output,
                     )
@@ -1319,7 +1363,7 @@ def handle_status_line(
                         head_sha=meta["rev"],
                         status=check_status,
                         conclusion=conclusion,
-                        details_url=log_url,
+                        details_url=effective_log_url,
                         external_id=str(active_dep_id),
                         started_at=utc_now_iso(started_at) if started_at is not None else now_iso,
                         completed_at=completed_at,
@@ -1472,6 +1516,330 @@ def check_queued_timeouts(
     return timed_out_count
 
 
+def _log_duration_seconds(log_data: dict[str, Any] | None) -> int | None:
+    started_at = _parse_int((log_data or {}).get("started_at"))
+    finished_at = _parse_int((log_data or {}).get("finished_at"))
+    if started_at is not None and finished_at is not None and finished_at >= started_at:
+        return finished_at - started_at
+    return None
+
+
+def render_deploy_log_text(
+    host: str,
+    deployment_id: int,
+    log_data: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+) -> str:
+    """Render a deploy log entry as plain text."""
+    phase = str(log_data.get("phase") or "unknown")
+    duration = format_duration(_log_duration_seconds(log_data))
+    store_path = str(log_data.get("store_path") or (meta or {}).get("store_path") or "")
+    prev_path = str(log_data.get("previous_path") or "")
+    rev = str((meta or {}).get("rev") or "")
+
+    header = [
+        f"Host: {host}",
+        f"Deployment: {deployment_id}",
+        f"Phase: {phase}",
+    ]
+    if duration:
+        header.append(f"Duration: {duration}")
+    if rev:
+        header.append(f"Revision: {rev}")
+    if store_path:
+        header.append(f"Store path: {store_path}")
+    if prev_path:
+        header.append(f"Previous path: {prev_path}")
+
+    raw_diff = log_data.get("diff")
+    diff_text = (
+        strip_ansi(raw_diff).strip() if isinstance(raw_diff, str) else ""
+    ) or "(no package changes)"
+    raw_log = log_data.get("log")
+    log_text = (
+        strip_ansi(raw_log).strip() if isinstance(raw_log, str) else ""
+    ) or "(no log output captured)"
+
+    return (
+        "\n".join(header)
+        + "\n\n=== Closure diff ===\n"
+        + diff_text
+        + "\n\n=== Deploy switch log ===\n"
+        + log_text
+        + "\n"
+    )
+
+
+def render_deploy_log_html(
+    host: str,
+    deployment_id: int,
+    log_data: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+) -> str:
+    """Render a deploy log entry as a minimal, escaped HTML5 document."""
+    esc = lambda value: html.escape(str(value), quote=True)
+    phase = str(log_data.get("phase") or "unknown")
+    duration = format_duration(_log_duration_seconds(log_data))
+    store_path = str(log_data.get("store_path") or (meta or {}).get("store_path") or "")
+    prev_path = str(log_data.get("previous_path") or "")
+    rev = str((meta or {}).get("rev") or "")
+
+    links = [
+        '<a href="/">← All hosts</a>',
+        f'<a href="/{esc(host)}/{deployment_id}.txt">Raw text</a>',
+    ]
+    env_url = _safe_http_url((meta or {}).get("environment_url"))
+    runlog_url = _safe_http_url((meta or {}).get("log_url"))
+    if env_url:
+        links.append(f'<a href="{esc(env_url)}">Hydra Build</a>')
+    if runlog_url:
+        links.append(f'<a href="{esc(runlog_url)}">Hydra RunCommand Log</a>')
+
+    rows = [
+        f"<dt>Host</dt><dd><code>{esc(host)}</code></dd>",
+        f"<dt>Deployment</dt><dd><code>{deployment_id}</code></dd>",
+        f"<dt>Phase</dt><dd><code>{esc(phase)}</code></dd>",
+    ]
+    if duration:
+        rows.append(f"<dt>Duration</dt><dd>{esc(duration)}</dd>")
+    if rev:
+        rows.append(f"<dt>Revision</dt><dd><code>{esc(rev)}</code></dd>")
+    if store_path:
+        rows.append(f"<dt>Store path</dt><dd><code>{esc(store_path)}</code></dd>")
+    if prev_path:
+        rows.append(f"<dt>Previous path</dt><dd><code>{esc(prev_path)}</code></dd>")
+
+    raw_diff = log_data.get("diff")
+    diff_text = (
+        strip_ansi(raw_diff).strip() if isinstance(raw_diff, str) else ""
+    ) or "(no package changes)"
+    raw_log = log_data.get("log")
+    log_text = (
+        strip_ansi(raw_log).strip() if isinstance(raw_log, str) else ""
+    ) or "(no log output captured)"
+
+    return (
+        "<!doctype html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        f"<title>deploy/{esc(host)} #{deployment_id}</title>\n"
+        "<style>\n"
+        ":root{color-scheme:light dark;font-family:system-ui,sans-serif;line-height:1.45}\n"
+        "body{max-width:72rem;margin:2rem auto;padding:0 1rem}\n"
+        "nav{display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:1.25rem;font-size:.95rem}\n"
+        "dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem;margin:0 0 1.5rem}\n"
+        "dt{font-weight:600}\n"
+        "dd{margin:0;overflow-wrap:anywhere}\n"
+        "pre{padding:1rem;border:1px solid rgba(128,128,128,.35);border-radius:6px;"
+        "overflow-x:auto;font-size:.875rem;white-space:pre-wrap;word-break:break-word}\n"
+        "</style>\n</head>\n<body>\n"
+        f"<h1>deploy/{esc(host)} #{deployment_id}</h1>\n"
+        f"<nav>{' '.join(links)}</nav>\n"
+        f"<dl>{''.join(rows)}</dl>\n"
+        f"<h2>Closure diff</h2>\n<pre>{esc(diff_text)}</pre>\n"
+        f"<h2>Deploy switch log</h2>\n<pre>{esc(log_text)}</pre>\n"
+        "</body>\n</html>\n"
+    )
+
+
+def render_index_html(nats: NatsKV) -> str:
+    """Render an HTML index listing the latest deployment per host."""
+    esc = lambda value: html.escape(str(value), quote=True)
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for key in nats.list_host_meta_keys():
+        meta = nats.get_json("deploy_meta", key)
+        if not meta:
+            continue
+        host = meta.get("host")
+        if isinstance(host, str) and SAFE_HOST_RE.match(host) and host not in (".", ".."):
+            entries.append((host, meta))
+    entries.sort(key=lambda item: item[0])
+
+    body_rows: list[str] = []
+    for host, meta in entries:
+        dep_id = _parse_int(meta.get("deployment_id"))
+        store_path = str(meta.get("store_path") or "")
+        short_hash = short_store_hash(store_path) if store_path else ""
+        if dep_id is not None and SAFE_DEP_ID_RE.match(str(dep_id)):
+            log_data = nats.get_json("deploy_logs", f"{host}_{dep_id}")
+            if log_data and isinstance(log_data.get("phase"), str):
+                state = log_data["phase"]
+            elif meta.get("timed_out"):
+                state = "timed_out"
+            else:
+                state = str(meta.get("last_check_key") or "queued")
+            link_cell = (
+                f'<a href="/{esc(host)}/{dep_id}">#{dep_id}</a>'
+                if log_data is not None
+                else f"#{dep_id} (no switch log yet)"
+            )
+        else:
+            state = "unknown"
+            link_cell = "—"
+        body_rows.append(
+            "<tr>"
+            f"<td><code>{esc(host)}</code></td>"
+            f"<td>{link_cell}</td>"
+            f"<td><code>{esc(short_hash)}</code></td>"
+            f"<td><code>{esc(state)}</code></td>"
+            "</tr>"
+        )
+
+    table = (
+        "<table><thead><tr><th>Host</th><th>Latest deployment</th>"
+        "<th>Store hash</th><th>State</th></tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody></table>"
+        if body_rows
+        else "<p>No deployments recorded yet.</p>"
+    )
+    return (
+        "<!doctype html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        "<title>Deploy Switch Logs</title>\n"
+        "<style>\n"
+        ":root{color-scheme:light dark;font-family:system-ui,sans-serif;line-height:1.45}\n"
+        "body{max-width:60rem;margin:2rem auto;padding:0 1rem}\n"
+        "table{border-collapse:collapse;width:100%}\n"
+        "th,td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid rgba(128,128,128,.35)}\n"
+        "</style>\n</head>\n<body>\n"
+        "<h1>Deploy Switch Logs</h1>\n"
+        f"{table}\n"
+        "</body>\n</html>\n"
+    )
+
+
+def make_log_handler(nats: NatsKV) -> type[BaseHTTPRequestHandler]:
+    """Build a read-only HTTP request handler backed by NATS deploy_logs."""
+
+    class DeployLogHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_bytes(
+            self,
+            status: int,
+            payload: bytes,
+            content_type: str,
+            *,
+            is_html: bool = False,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if is_html:
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; style-src 'unsafe-inline'",
+                )
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _method_not_allowed(self) -> None:
+            self._send_bytes(
+                405,
+                b"Method not allowed.\n",
+                "text/plain; charset=utf-8",
+            )
+
+        do_POST = _method_not_allowed
+        do_PUT = _method_not_allowed
+        do_DELETE = _method_not_allowed
+        do_PATCH = _method_not_allowed
+
+        def do_GET(self) -> None:
+            if self.path.startswith("//"):
+                self._send_bytes(404, b"Not found.\n", "text/plain; charset=utf-8")
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.netloc:
+                self._send_bytes(404, b"Not found.\n", "text/plain; charset=utf-8")
+                return
+            path = parsed.path
+            if path == "/healthz":
+                self._send_bytes(200, b"ok\n", "text/plain; charset=utf-8")
+                return
+            if path == "/":
+                body = render_index_html(nats).encode("utf-8")
+                self._send_bytes(200, body, "text/html; charset=utf-8", is_html=True)
+                return
+
+            parts = path.lstrip("/").split("/")
+            if len(parts) != 2:
+                self._send_bytes(404, b"Not found.\n", "text/plain; charset=utf-8")
+                return
+
+            host, raw_dep = parts
+            qs = urllib.parse.parse_qs(parsed.query)
+            raw = raw_dep.endswith(".txt") or "1" in qs.get("raw", [])
+            dep_str = raw_dep[:-4] if raw_dep.endswith(".txt") else raw_dep
+            if (
+                not SAFE_HOST_RE.match(host)
+                or host in (".", "..")
+                or not SAFE_DEP_ID_RE.match(dep_str)
+            ):
+                self._send_bytes(404, b"Not found.\n", "text/plain; charset=utf-8")
+                return
+
+            deployment_id = int(dep_str)
+            log_data = nats.get_json("deploy_logs", f"{host}_{deployment_id}")
+            if log_data is None:
+                self._send_bytes(
+                    404,
+                    b"Deploy log not found.\n",
+                    "text/plain; charset=utf-8",
+                )
+                return
+            meta = nats.get_json("deploy_meta", f"dep_{deployment_id}")
+            if raw:
+                body = render_deploy_log_text(host, deployment_id, log_data, meta).encode(
+                    "utf-8"
+                )
+                self._send_bytes(200, body, "text/plain; charset=utf-8")
+                return
+            body = render_deploy_log_html(host, deployment_id, log_data, meta).encode(
+                "utf-8"
+            )
+            self._send_bytes(200, body, "text/html; charset=utf-8", is_html=True)
+
+    return DeployLogHandler
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def parse_listen_addr(spec: str) -> tuple[str, int]:
+    """Parse a host:port listen specification (supports bracketed IPv6)."""
+    if ":" not in spec:
+        raise ValueError(f"Invalid listen address {spec!r}; expected host:port")
+    host, port_raw = spec.rsplit(":", 1)
+    host = host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    port = int(port_raw)
+    if not (0 <= port <= 65535):
+        raise ValueError(f"Invalid port {port} in listen address {spec!r}")
+    return host, port
+
+
+def start_log_server(
+    listen: str,
+    nats: NatsKV,
+) -> tuple[ThreadingHTTPServer, threading.Thread]:
+    """Start the embedded read-only deploy log HTTP server in a daemon thread."""
+    host, port = parse_listen_addr(listen)
+    server = _ReusableThreadingHTTPServer((host, port), make_log_handler(nats))
+    thread = threading.Thread(
+        target=server.serve_forever,
+        name="hydra-deploy-log-server",
+        daemon=True,
+    )
+    thread.start()
+    return server, thread
+
+
 def run_status_daemon(
     *,
     nats_url: str,
@@ -1480,6 +1848,8 @@ def run_status_daemon(
     repo: str,
     hydra_url: str,
     queued_timeout: int,
+    deploy_logs_url: str | None = None,
+    log_server_listen: str | None = None,
     log: Callable[[str], None] = _default_log,
 ) -> int:
     """Subscribe to NATS status updates and monitor queued deployment timeouts."""
@@ -1494,83 +1864,98 @@ def run_status_daemon(
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
+    log_server: ThreadingHTTPServer | None = None
+    log_thread: threading.Thread | None = None
+    if log_server_listen:
+        log_server, log_thread = start_log_server(log_server_listen, nats)
+        bound_host, bound_port = log_server.server_address[:2]
+        log(f"Listening for private deploy logs on http://{bound_host}:{bound_port}")
+
     last_timeout_check = 0.0
-    while not stopping:
-        proc = subprocess.Popen(
-            [
-                "nats",
-                f"--server={nats_url}",
-                "sub",
-                "$KV.status.*",
-                "--stream=KV_status",
-                "--last-per-subject",
-                "--wait=5m",
-                "--raw",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        )
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        buf = b""
-        try:
-            while not stopping:
-                now = time.monotonic()
-                elapsed = now - last_timeout_check
-                if elapsed >= TIMEOUT_CHECK_INTERVAL_SECONDS:
-                    try:
-                        check_queued_timeouts(
-                            gh=gh,
-                            nats=nats,
-                            repo=repo,
-                            queued_timeout=queued_timeout,
-                            reported=reported,
-                            log=log,
-                        )
-                    except Exception as exc:
-                        log(f"Warning: timeout sweep failed: {exc}")
-                    last_timeout_check = time.monotonic()
-                    wait_seconds = float(TIMEOUT_CHECK_INTERVAL_SECONDS)
-                else:
-                    wait_seconds = max(0.1, TIMEOUT_CHECK_INTERVAL_SECONDS - elapsed)
+    try:
+        while not stopping:
+            proc = subprocess.Popen(
+                [
+                    "nats",
+                    f"--server={nats_url}",
+                    "sub",
+                    "$KV.status.*",
+                    "--stream=KV_status",
+                    "--last-per-subject",
+                    "--wait=5m",
+                    "--raw",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            buf = b""
+            try:
+                while not stopping:
+                    now = time.monotonic()
+                    elapsed = now - last_timeout_check
+                    if elapsed >= TIMEOUT_CHECK_INTERVAL_SECONDS:
+                        try:
+                            check_queued_timeouts(
+                                gh=gh,
+                                nats=nats,
+                                repo=repo,
+                                queued_timeout=queued_timeout,
+                                reported=reported,
+                                log=log,
+                            )
+                        except Exception as exc:
+                            log(f"Warning: timeout sweep failed: {exc}")
+                        last_timeout_check = time.monotonic()
+                        wait_seconds = float(TIMEOUT_CHECK_INTERVAL_SECONDS)
+                    else:
+                        wait_seconds = max(0.1, TIMEOUT_CHECK_INTERVAL_SECONDS - elapsed)
 
-                ready, _, _ = select.select([fd], [], [], wait_seconds)
-                if not ready:
-                    continue
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf:
-                    raw_line, buf = buf.split(b"\n", 1)
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
+                    ready, _, _ = select.select([fd], [], [], wait_seconds)
+                    if not ready:
                         continue
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw_line, buf = buf.split(b"\n", 1)
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            handle_status_line(
+                                line,
+                                gh=gh,
+                                nats=nats,
+                                repo=repo,
+                                hydra_url=hydra_url,
+                                reported=reported,
+                                deploy_logs_url=deploy_logs_url,
+                                log=log,
+                            )
+                        except Exception as exc:
+                            log(f"Warning: failed to handle status line {line!r}: {exc}")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
                     try:
-                        handle_status_line(
-                            line,
-                            gh=gh,
-                            nats=nats,
-                            repo=repo,
-                            hydra_url=hydra_url,
-                            reported=reported,
-                            log=log,
-                        )
-                    except Exception as exc:
-                        log(f"Warning: failed to handle status line {line!r}: {exc}")
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-            proc.stdout.close()
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                proc.stdout.close()
 
-        if not stopping:
-            time.sleep(2.0)
+            if not stopping:
+                time.sleep(2.0)
+    finally:
+        if log_server is not None:
+            log_server.shutdown()
+            log_server.server_close()
+        if log_thread is not None:
+            log_thread.join(timeout=5)
 
     return 0
 
@@ -1610,6 +1995,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_QUEUED_TIMEOUT_SECONDS,
     )
+    status_p.add_argument("--deploy-logs-url")
+    status_p.add_argument("--log-server-listen")
     return parser
 
 
@@ -1648,6 +2035,8 @@ def main(argv: list[str] | None = None) -> int:
         repo=args.repo,
         hydra_url=args.hydra_url,
         queued_timeout=args.queued_timeout,
+        deploy_logs_url=args.deploy_logs_url,
+        log_server_listen=args.log_server_listen,
     )
 
 

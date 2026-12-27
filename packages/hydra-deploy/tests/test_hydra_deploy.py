@@ -4,6 +4,8 @@ import json
 import subprocess
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -15,6 +17,7 @@ SHA_B = "b" * 40
 SAMPLE_UUID = "123e4567-e89b-12d3-a456-426614174000"
 HYDRA_URL = "https://hydra.ts.rasor.us"
 HYDRA_API = "http://127.0.0.1:3000"
+DEPLOY_LOGS_URL = "https://deploy-logs.ts.rasor.us"
 REPO = "sebastianrasor/nix-config"
 
 
@@ -307,19 +310,42 @@ class TestHelpers(unittest.TestCase):
             "phase": "succeeded",
             "started_at": 1000,
             "finished_at": 1017,
-            "diff": "\x1b[32m[U+]\x1b[0m " + ("pkg-a 1 -> 2\n" * 4000),
-            "log": "\x1b[31mwarn\x1b[0m " + ("activating unit...\n" * 5000),
+            "diff": "\x1b[32m[U+]\x1b[0m ```breakout```\n" + ("pkg-a 1 -> 2\n" * 6000),
+            "log": "\x1b[31mSENSITIVE_JOURNAL_LINE\x1b[0m " + ("activating unit...\n" * 5000),
         }
+        switch_log_url = f"{DEPLOY_LOGS_URL}/azalea/100"
         output = cli.format_check_output(
             meta=meta,
             gh_state="success",
             log_data=log_data,
+            switch_log_url=switch_log_url,
         )
         self.assertNotIn("\x1b[", output["text"])
+        self.assertNotIn("SENSITIVE_JOURNAL_LINE", output["text"])
+        self.assertNotIn("Deploy switch log", output["text"])
+        self.assertNotIn("activating unit", output["text"])
         self.assertLessEqual(len(output["text"]), 65535)
         self.assertIn("17s", output["title"])
         self.assertIn(meta["log_url"], output["summary"])
         self.assertIn(meta["environment_url"], output["summary"])
+        self.assertIn(switch_log_url, output["summary"])
+        self.assertIn(switch_log_url, output["text"])
+
+        # Triple backticks inside diff must be fenced with a longer backtick run.
+        fenced_output = cli.format_check_output(
+            meta=meta,
+            gh_state="success",
+            log_data={
+                "phase": "succeeded",
+                "started_at": 1000,
+                "finished_at": 1002,
+                "diff": "line 1\n```\nline 2",
+                "log": "SECRET_LOG_DATA",
+            },
+            switch_log_url=switch_log_url,
+        )
+        self.assertIn("````text\nline 1\n```\nline 2\n````", fenced_output["text"])
+        self.assertNotIn("SECRET_LOG_DATA", fenced_output["text"])
 
     def test_token_refresh_on_401(self) -> None:
         tokens = iter(["expired-token", "fresh-token"])
@@ -726,6 +752,22 @@ class TestStatusAndTimeouts(unittest.TestCase):
         )
         reported: dict[int, tuple[str, str, str]] = {}
 
+        # Without deploy_logs data, log_url/details_url fall back to Hydra RunCommand log.
+        cli.handle_status_line(
+            f"in_progress {store_path} {dep_id} 901",
+            gh=gh,
+            nats=nats,
+            repo=REPO,
+            hydra_url=HYDRA_URL,
+            reported=reported,
+            deploy_logs_url=DEPLOY_LOGS_URL,
+            now_fn=lambda: 1005.0,
+            log=lambda _: None,
+        )
+        hydra_runlog = f"{HYDRA_URL}/build/900/runcommandlog/{SAMPLE_UUID}"
+        self.assertEqual(gh.statuses[dep_id][-1]["log_url"], hydra_runlog)
+        self.assertEqual(gh.check_runs[check_id]["details_url"], hydra_runlog)
+
         phases = [
             ("waiting_for_peers", "in_progress", "Waiting for peers"),
             ("realising", "in_progress", "Realising closure on carbon"),
@@ -743,7 +785,7 @@ class TestStatusAndTimeouts(unittest.TestCase):
                     "started_at": 1000,
                     "finished_at": None,
                     "diff": "",
-                    "log": f"phase {phase}\n",
+                    "log": f"PRIVATE_LOG_{phase}\n",
                 },
             )
             ok = cli.handle_status_line(
@@ -753,6 +795,7 @@ class TestStatusAndTimeouts(unittest.TestCase):
                 repo=REPO,
                 hydra_url=HYDRA_URL,
                 reported=reported,
+                deploy_logs_url=DEPLOY_LOGS_URL,
                 now_fn=lambda: 1010.0,
                 log=lambda _: None,
             )
@@ -771,7 +814,7 @@ class TestStatusAndTimeouts(unittest.TestCase):
                 "started_at": 1000,
                 "finished_at": 1025,
                 "diff": "[U+] foo 1.0 -> 2.0\n",
-                "log": "done\n",
+                "log": "SECRET_SWITCH_OUTPUT\n",
             },
         )
         cli.handle_status_line(
@@ -781,14 +824,24 @@ class TestStatusAndTimeouts(unittest.TestCase):
             repo=REPO,
             hydra_url=HYDRA_URL,
             reported=reported,
+            deploy_logs_url=DEPLOY_LOGS_URL,
             now_fn=lambda: 1025.0,
             log=lambda _: None,
         )
+        expected_switch_url = f"{DEPLOY_LOGS_URL}/carbon/{dep_id}"
         self.assertEqual(gh.statuses[dep_id][-1]["state"], "success")
+        self.assertEqual(gh.statuses[dep_id][-1]["log_url"], expected_switch_url)
         self.assertIn("25s", gh.statuses[dep_id][-1]["description"])
         self.assertEqual(gh.check_runs[check_id]["status"], "completed")
         self.assertEqual(gh.check_runs[check_id]["conclusion"], "success")
+        self.assertEqual(gh.check_runs[check_id]["details_url"], expected_switch_url)
         self.assertIn("foo 1.0 -> 2.0", gh.check_runs[check_id]["output"]["text"])
+        self.assertNotIn(
+            "SECRET_SWITCH_OUTPUT", gh.check_runs[check_id]["output"]["text"]
+        )
+        self.assertIn(expected_switch_url, gh.check_runs[check_id]["output"]["summary"])
+        self.assertIn(expected_switch_url, gh.check_runs[check_id]["output"]["text"])
+        self.assertIn(hydra_runlog, gh.check_runs[check_id]["output"]["summary"])
 
         # Also test failed_realise and failed_switch descriptions.
         self.assertEqual(
@@ -935,6 +988,20 @@ class TestStatusAndTimeouts(unittest.TestCase):
         cli.check_queued_timeouts(
             gh=gh, nats=nats, repo=REPO, queued_timeout=900, reported=reported, now=2000.0, log=lambda _: None
         )
+        nats.put_json(
+            "deploy_logs",
+            f"azalea_{dep_id}",
+            {
+                "host": "azalea",
+                "store_path": store_path,
+                "previous_path": "/nix/store/old-azalea",
+                "phase": "switching",
+                "started_at": 5000,
+                "finished_at": None,
+                "diff": "",
+                "log": "switching\n",
+            },
+        )
         cli.handle_status_line(
             f"in_progress {store_path} {dep_id} 901",
             gh=gh,
@@ -942,6 +1009,7 @@ class TestStatusAndTimeouts(unittest.TestCase):
             repo=REPO,
             hydra_url=HYDRA_URL,
             reported=reported,
+            deploy_logs_url=DEPLOY_LOGS_URL,
             now_fn=lambda: 5005.0,
             log=lambda _: None,
         )
@@ -949,7 +1017,10 @@ class TestStatusAndTimeouts(unittest.TestCase):
         assert meta_after is not None
         replacement_id = meta_after["active_deployment_id"]
         self.assertNotEqual(replacement_id, dep_id)
+        # Log URL must still reference the original deployment_id matching deploy_logs.
+        expected_switch_url = f"{DEPLOY_LOGS_URL}/azalea/{dep_id}"
         self.assertEqual(gh.statuses[replacement_id][-1]["state"], "in_progress")
+        self.assertEqual(gh.statuses[replacement_id][-1]["log_url"], expected_switch_url)
 
         cli.handle_status_line(
             f"succeeded {store_path} {dep_id} 901",
@@ -958,10 +1029,12 @@ class TestStatusAndTimeouts(unittest.TestCase):
             repo=REPO,
             hydra_url=HYDRA_URL,
             reported=reported,
+            deploy_logs_url=DEPLOY_LOGS_URL,
             now_fn=lambda: 5015.0,
             log=lambda _: None,
         )
         self.assertEqual(gh.statuses[replacement_id][-1]["state"], "success")
+        self.assertEqual(gh.statuses[replacement_id][-1]["log_url"], expected_switch_url)
         self.assertEqual(len(gh.deployments), 2)
 
     def test_legacy_status_without_meta_and_dedup(self) -> None:
@@ -998,6 +1071,110 @@ class TestStatusAndTimeouts(unittest.TestCase):
             )
         )
         self.assertEqual(len(gh.calls), calls_before)
+
+
+class TestLogServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.nats = FakeNatsKV()
+        meta = {
+            "host": "carbon",
+            "rev": SHA_A,
+            "store_path": "/nix/store/cccccccc11111111-nixos-system-carbon",
+            "deployment_id": 100,
+            "active_deployment_id": 100,
+            "log_url": f"{HYDRA_URL}/build/900/runcommandlog/{SAMPLE_UUID}",
+            "environment_url": f"{HYDRA_URL}/build/902",
+            "last_check_key": "success:succeeded:1025",
+            "timed_out": False,
+        }
+        self.nats.put_json("deploy_meta", "dep_100", meta)
+        self.nats.put_json("deploy_meta", "host_carbon", meta)
+        self.nats.put_json(
+            "deploy_logs",
+            "carbon_100",
+            {
+                "host": "carbon",
+                "store_path": "/nix/store/cccccccc11111111-nixos-system-carbon",
+                "previous_path": "/nix/store/old00000-nixos-system-carbon",
+                "phase": "succeeded",
+                "started_at": 1000,
+                "finished_at": 1025,
+                "diff": "\x1b[32m[U+]\x1b[0m foo 1.0 -> 2.0\n",
+                "log": "\x1b[31m<script>alert(1)</script>\x1b[0m\nswitch done\n",
+            },
+        )
+        self.server, self.thread = cli.start_log_server("127.0.0.1:0", self.nats)
+        host, port = self.server.server_address[:2]
+        self.base_url = f"http://{host}:{port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def _get(self, path: str, *, method: str = "GET") -> tuple[int, dict[str, str], str]:
+        req = urllib.request.Request(f"{self.base_url}{path}", method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            headers = dict(exc.headers.items())
+            exc.close()
+            return exc.code, headers, body
+
+    def test_healthz_and_index(self) -> None:
+        status, headers, body = self._get("/healthz")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, "ok\n")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+
+        status, headers, body = self._get("/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertIn(
+            "default-src 'none'; style-src 'unsafe-inline'",
+            headers["Content-Security-Policy"],
+        )
+        self.assertIn('href="/carbon/100"', body)
+        self.assertIn("succeeded", body)
+
+    def test_html_and_raw_deploy_log(self) -> None:
+        status, headers, body = self._get("/carbon/100")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn(
+            "default-src 'none'; style-src 'unsafe-inline'",
+            headers["Content-Security-Policy"],
+        )
+        self.assertNotIn("<script>alert(1)</script>", body)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
+        self.assertNotIn("\x1b[", body)
+        self.assertIn("foo 1.0 -&gt; 2.0", body)
+        self.assertIn("switch done", body)
+        self.assertIn(f"{HYDRA_URL}/build/902", body)
+        self.assertIn(f"{HYDRA_URL}/build/900/runcommandlog/{SAMPLE_UUID}", body)
+        self.assertIn('href="/carbon/100.txt"', body)
+
+        for raw_path in ("/carbon/100.txt", "/carbon/100?raw=1"):
+            status, headers, body = self._get(raw_path)
+            self.assertEqual(status, 200)
+            self.assertIn("text/plain", headers["Content-Type"])
+            self.assertNotIn("\x1b[", body)
+            self.assertIn("foo 1.0 -> 2.0", body)
+            self.assertIn("<script>alert(1)</script>", body)
+            self.assertIn("switch done", body)
+
+    def test_not_found_and_method_not_allowed(self) -> None:
+        for bad_path in ("/carbon/999", "/../etc/passwd", "/carbon/abc", "/a/b/c", "/carbon//100"):
+            status, _, _ = self._get(bad_path)
+            self.assertEqual(status, 404, bad_path)
+
+        status, _, _ = self._get("/carbon/100", method="POST")
+        self.assertEqual(status, 405)
 
 
 if __name__ == "__main__":
