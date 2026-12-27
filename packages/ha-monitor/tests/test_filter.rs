@@ -2,9 +2,26 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use ha_monitor::filter::TelemetryFilter;
+use ha_monitor::filter::{SemanticEvent, TelemetryFilter};
 use ha_monitor::state::{EntityState, HouseholdContext, StateChange};
 use serde_json::{Map, Value};
+
+struct FilterHarness(TelemetryFilter);
+
+impl FilterHarness {
+    fn new() -> Self {
+        Self(TelemetryFilter::new())
+    }
+
+    fn process(
+        &mut self,
+        pair: &(StateChange, EntityState),
+        household_ctx: &HouseholdContext,
+        known: impl Fn(&str) -> bool,
+    ) -> Option<SemanticEvent> {
+        self.0.process(&pair.0, &pair.1, household_ctx, known)
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn change(
@@ -16,7 +33,7 @@ fn change(
     added: bool,
     attribute: &str,
     aliases: &[&str],
-) -> StateChange {
+) -> (StateChange, EntityState) {
     let mut attrs = Map::new();
     attrs.insert(
         "friendly_name".to_owned(),
@@ -42,15 +59,15 @@ fn change(
         last_updated: 100.0,
         aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
     };
-    StateChange {
+    let ch = StateChange {
         entity_id: entity_id.to_owned(),
         old_state: old_state.map(str::to_owned),
         new_state: new_state.to_owned(),
-        entity,
         added,
         timestamp: 100.0,
         attribute: attribute.to_owned(),
-    }
+    };
+    (ch, entity)
 }
 
 fn ctx(person: &str, sleep: &str, alarm: &str) -> HouseholdContext {
@@ -68,7 +85,7 @@ fn ctx(person: &str, sleep: &str, alarm: &str) -> HouseholdContext {
 
 #[test]
 fn ignores_config_domains_and_noisy_substrings() {
-    let mut f = TelemetryFilter::new();
+    let mut f = FilterHarness::new();
     let awake_home = ctx("home", "Awake", "armed_home");
     for eid in [
         "select.kitchen_dimmer_led_mode",
@@ -112,7 +129,7 @@ fn ignores_config_domains_and_noisy_substrings() {
 
 #[test]
 fn keeps_emporia_phase_voltage_with_deadband() {
-    let mut f = TelemetryFilter::new();
+    let mut f = FilterHarness::new();
     let awake_home = ctx("home", "Awake", "armed_home");
     let eid = "sensor.garage_power_monitor_phase_a_voltage";
     assert!(
@@ -144,7 +161,7 @@ fn keeps_emporia_phase_voltage_with_deadband() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn power_deadband_and_active_boundary_crossing() {
-    let mut f = TelemetryFilter::new();
+    let mut f = FilterHarness::new();
     let awake_home = ctx("home", "Awake", "armed_home");
     let eid = "sensor.kitchen_microwave_plug_power";
     f.process(
@@ -181,7 +198,7 @@ fn power_deadband_and_active_boundary_crossing() {
     );
     assert!(ev2.is_some());
 
-    let mut f_total = TelemetryFilter::new();
+    let mut f_total = FilterHarness::new();
     let total_eid = "sensor.garage_power_monitor_total_power";
     f_total.process(
         &change(total_eid, None, "10.0", "power", "W", true, "", &[]),
@@ -260,7 +277,7 @@ fn power_deadband_and_active_boundary_crossing() {
         .unwrap();
     assert_eq!(main_ev2.detail, "650W -> 750W");
 
-    let mut f_phase = TelemetryFilter::new();
+    let mut f_phase = FilterHarness::new();
     let phase_a = "sensor.garage_power_monitor_phase_a_power";
     f_phase.process(
         &change(phase_a, None, "70.0", "power", "W", true, "", &[]),
@@ -423,7 +440,7 @@ fn power_deadband_and_active_boundary_crossing() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn motion_dedup_deadbands_and_hvac_attribute_detail() {
-    let mut f = TelemetryFilter::new();
+    let mut f = FilterHarness::new();
     let awake_home = ctx("home", "Awake", "armed_home");
     let asleep_home = ctx("home", "Asleep", "armed_home");
     let known: HashSet<&str> = [
@@ -611,7 +628,7 @@ fn motion_dedup_deadbands_and_hvac_attribute_detail() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn fault_transitions_always_pass_and_urgency_rules() {
-    let mut f = TelemetryFilter::new();
+    let mut f = FilterHarness::new();
     let awake_home = ctx("home", "Awake", "armed_home");
     let asleep_home = ctx("home", "Asleep", "armed_home");
     let away = ctx("not_home", "Awake", "armed_away");
@@ -641,7 +658,7 @@ fn fault_transitions_always_pass_and_urgency_rules() {
     assert!(ev.urgent);
 
     for (idx, c) in [&asleep_home, &away].into_iter().enumerate() {
-        let mut fc = TelemetryFilter::new();
+        let mut fc = FilterHarness::new();
         let target = format!("{}.0", 950 + idx * 10);
         let p_ev = fc
             .process(

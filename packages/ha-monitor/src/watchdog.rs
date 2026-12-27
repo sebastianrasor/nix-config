@@ -81,6 +81,11 @@ impl SyntheticWatchdog {
         }
     }
 
+    #[must_use]
+    pub fn active_cooldown_count(&self) -> usize {
+        self.last_emitted.len()
+    }
+
     pub fn scan(&mut self, shadow: &ShadowState, now: f64) -> Vec<SemanticEvent> {
         let prev_snapshot = self.store.is_some().then(|| self.snapshot());
         let hvac_active = shadow.entities.values().any(|e| {

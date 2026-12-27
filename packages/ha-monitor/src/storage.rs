@@ -12,7 +12,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::filter::EventKind;
-use crate::lock_unpoisoned;
+use crate::{Severity, lock_unpoisoned};
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS active_alerts (
@@ -84,7 +84,7 @@ pub enum StorageError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveAlertRecord {
     pub last_sent_ts: f64,
-    pub severity: String,
+    pub severity: Severity,
     pub suggested_baseline_note: String,
     pub summary: String,
     pub title: String,
@@ -371,9 +371,10 @@ impl MonitorStore {
                      FROM active_alerts WHERE fingerprint = ?1",
                     params![fingerprint],
                     |row| {
+                        let sev_raw: String = row.get(1)?;
                         Ok(ActiveAlertRecord {
                             last_sent_ts: row.get(0)?,
-                            severity: row.get(1)?,
+                            severity: Severity::parse_lossy(&sev_raw, false),
                             suggested_baseline_note: row.get(2)?,
                             summary: row.get(3)?,
                             title: row.get(4)?,
@@ -405,7 +406,7 @@ impl MonitorStore {
                 params![
                     fingerprint,
                     record.last_sent_ts,
-                    record.severity,
+                    record.severity.as_str(),
                     record.suggested_baseline_note,
                     record.summary,
                     record.title,

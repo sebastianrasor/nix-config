@@ -17,9 +17,12 @@ use tracing::warn;
 
 use crate::config::MonitorConfig;
 use crate::filter::SemanticEvent;
+use crate::ops::LiveAuditContext;
 use crate::state::{is_truthy, py_value_to_str};
 use crate::tier1::{Tier1Verdict, extract_json_object, format_episode};
-use crate::{format_bullets, format_str_list, truncate_chars, truncate_utf8_bytes, write_atomic};
+use crate::{
+    Severity, format_bullets, format_str_list, truncate_chars, truncate_utf8_bytes, write_atomic,
+};
 
 pub const READONLY_MCP_TOOLS: &[&str] = &[
     "ha_get_skill_guide",
@@ -101,7 +104,7 @@ pub struct ProposedAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tier2Verdict {
     pub alert: bool,
-    pub severity: String,
+    pub severity: Severity,
     pub fingerprint: String,
     pub title: String,
     pub message: String,
@@ -122,7 +125,7 @@ pub struct CommandOutput {
 
 /// Injectable command execution function matching Python's `run_fn`.
 pub type CommandRunFn =
-    Arc<dyn Fn(&[String], &Path, f64) -> Result<CommandOutput, Tier2Error> + Send + Sync>;
+    Arc<dyn Fn(&[String], &Path, Duration) -> Result<CommandOutput, Tier2Error> + Send + Sync>;
 
 /// Trait abstracting Tier-2 invocations so daemon logic can be tested with async stubs.
 pub trait Tier2Runner: Send + Sync {
@@ -148,6 +151,7 @@ pub trait Tier2Runner: Send + Sync {
         &self,
         journal_excerpt: &str,
         active_alerts: &[String],
+        live_context: Option<&LiveAuditContext>,
     ) -> impl Future<Output = Result<Tier2Verdict, Tier2Error>> + Send;
 
     /// Curate staged baseline notes in a dedicated Antigravity conversation.
@@ -306,10 +310,7 @@ pub fn parse_agy_output(raw_stdout: &str) -> Result<Tier2Verdict, Tier2Error> {
         .ok_or(Tier2Error::MissingStructuredJson)?;
 
     let alert = data_map.get("alert").is_some_and(is_truthy);
-    let mut severity = field_trimmed(&data_map, "severity", "none").to_ascii_lowercase();
-    if !VALID_SEVERITIES.contains(&severity.as_str()) {
-        (if alert { "info" } else { "none" }).clone_into(&mut severity);
-    }
+    let severity = Severity::parse_lossy(&field_trimmed(&data_map, "severity", "none"), alert);
 
     Ok(Tier2Verdict {
         alert,
@@ -394,9 +395,10 @@ pub async fn archive_and_clean_conversation(
         .into_iter()
         .map(str::to_owned)
         .collect();
+    let clean_timeout = Duration::from_secs(30);
     let result = match run_fn {
-        Some(runner) => runner(&args, &cwd, 30.0),
-        None => default_run_subprocess(&args, &cwd, 30.0).await,
+        Some(runner) => runner(&args, &cwd, clean_timeout),
+        None => default_run_subprocess(&args, &cwd, clean_timeout).await,
     };
     match result {
         Ok(res) if res.returncode != 0 => warn!(
@@ -471,11 +473,11 @@ fn clamp_prompt_with_warn(prompt: &str) -> String {
 /// # Errors
 ///
 /// Returns [`Tier2Error::Io`] if spawning fails or [`Tier2Error::Timeout`] if the child exceeds
-/// `timeout_seconds`.
+/// `timeout`.
 pub async fn default_run_subprocess(
     args: &[String],
     cwd: &Path,
-    timeout_seconds: f64,
+    timeout: Duration,
 ) -> Result<CommandOutput, Tier2Error> {
     let Some((program, rest)) = args.split_first() else {
         return Err(Tier2Error::AgyFailed("Empty command invocation".to_owned()));
@@ -491,7 +493,7 @@ pub async fn default_run_subprocess(
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let timeout = Duration::from_secs_f64(timeout_seconds.max(0.001));
+    let effective_timeout = timeout.max(Duration::from_millis(1));
 
     let read_stdout = async {
         let mut buf = Vec::new();
@@ -514,10 +516,10 @@ pub async fn default_run_subprocess(
         Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
     };
 
-    let Ok(res) = tokio::time::timeout(timeout, run_fut).await else {
+    let Ok(res) = tokio::time::timeout(effective_timeout, run_fut).await else {
         let _ = child.kill().await;
         let _ = child.wait().await;
-        return Err(Tier2Error::Timeout(timeout_seconds));
+        return Err(Tier2Error::Timeout(timeout.as_secs_f64()));
     };
     let (status, stdout_bytes, stderr_bytes) = res?;
     Ok(CommandOutput {
@@ -535,8 +537,8 @@ pub struct Tier2Investigator {
     pub schema_file: PathBuf,
     pub tier2_model: String,
     pub audit_model: String,
-    pub timeout_seconds: f64,
-    pub audit_timeout_seconds: f64,
+    pub timeout: Duration,
+    pub audit_timeout: Duration,
     run_fn: Option<CommandRunFn>,
 }
 
@@ -566,8 +568,8 @@ impl Tier2Investigator {
             schema_file: schema_file.into(),
             tier2_model: "gemini-4-neon-medium".to_owned(),
             audit_model: "gemini-4-neon-high".to_owned(),
-            timeout_seconds: 180.0,
-            audit_timeout_seconds: 600.0,
+            timeout: Duration::from_secs(180),
+            audit_timeout: Duration::from_secs(600),
             run_fn: None,
         }
     }
@@ -581,7 +583,7 @@ impl Tier2Investigator {
             config.verdict_schema_file(),
         )
         .with_models(&config.tier2_model, &config.audit_model)
-        .with_timeouts(config.tier2_timeout_seconds, config.audit_timeout_seconds)
+        .with_timeouts(config.tier2_timeout, config.audit_timeout)
     }
 
     #[must_use]
@@ -596,9 +598,9 @@ impl Tier2Investigator {
     }
 
     #[must_use]
-    pub const fn with_timeouts(mut self, timeout_seconds: f64, audit_timeout_seconds: f64) -> Self {
-        self.timeout_seconds = timeout_seconds;
-        self.audit_timeout_seconds = audit_timeout_seconds;
+    pub const fn with_timeouts(mut self, timeout: Duration, audit_timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self.audit_timeout = audit_timeout;
         self
     }
 
@@ -608,16 +610,14 @@ impl Tier2Investigator {
         self
     }
 
-    async fn exec(&self, cmd: &[String], timeout: f64) -> Result<CommandOutput, Tier2Error> {
+    async fn exec(&self, cmd: &[String], timeout: Duration) -> Result<CommandOutput, Tier2Error> {
         match self.run_fn.as_ref() {
             Some(runner) => runner(cmd, &self.workspace_dir, timeout),
             None => default_run_subprocess(cmd, &self.workspace_dir, timeout).await,
         }
     }
 
-    fn build_agy_cmd(&self, prompt: &str, model: &str, timeout_seconds: f64) -> Vec<String> {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let timeout_secs_int = timeout_seconds as u64;
+    fn build_agy_cmd(&self, prompt: &str, model: &str, timeout: Duration) -> Vec<String> {
         vec![
             self.agy_bin.clone(),
             "-p".to_owned(),
@@ -629,7 +629,7 @@ impl Tier2Investigator {
             "--output-format".to_owned(),
             "json".to_owned(),
             "--print-timeout".to_owned(),
-            format!("{timeout_secs_int}s"),
+            format!("{}s", timeout.as_secs()),
         ]
     }
 
@@ -637,16 +637,18 @@ impl Tier2Investigator {
         &self,
         prompt: &str,
         model: &str,
-        timeout_seconds: Option<f64>,
+        timeout: Option<Duration>,
     ) -> Result<Tier2Verdict, Tier2Error> {
-        let effective_timeout = timeout_seconds.unwrap_or(self.timeout_seconds);
+        let effective_timeout = timeout.unwrap_or(self.timeout);
         let safe_prompt = clamp_prompt_with_warn(prompt);
         let mut cmd = self.build_agy_cmd(&safe_prompt, model, effective_timeout);
         cmd.extend([
             "--json-schema".to_owned(),
             self.schema_file.to_string_lossy().into_owned(),
         ]);
-        let result = self.exec(&cmd, effective_timeout + 30.0).await?;
+        let result = self
+            .exec(&cmd, effective_timeout + Duration::from_secs(30))
+            .await?;
         if result.returncode != 0 {
             return Err(Tier2Error::AgyFailed(format!(
                 "agy failed (rc={}): {}",
@@ -710,12 +712,26 @@ taps 'Normal (Learn)'.\n\n\
         &self,
         journal_excerpt: &str,
         active_alerts: &[String],
+        live_context: Option<&LiveAuditContext>,
     ) -> Result<Tier2Verdict, Tier2Error> {
         let excerpt = if journal_excerpt.is_empty() {
             "(empty)"
         } else {
             journal_excerpt
         };
+        let live_section = live_context
+            .filter(|ctx| !ctx.context_summary.is_empty())
+            .map(|ctx| {
+                format!(
+                    "\n## Live Daemon Snapshot (ws_connected={}, entities={})\n{}\n\n\
+                     ## Active Tier-2 Benign Clearances\n{}\n",
+                    ctx.ws_connected,
+                    ctx.entity_count,
+                    ctx.context_summary,
+                    format_bullets(&ctx.active_clearances),
+                )
+            })
+            .unwrap_or_default();
         let prompt = format!(
             "Run the scheduled deep audit of the Home Assistant installation.\n\
 Read `home-baseline.md`, inspect `ha_get_logs(source='system')`, \
@@ -729,11 +745,11 @@ Set alert=true (severity='info' for digest/recommendations, 'warning' for real i
 only if there is something actionable to surface. Include `proposed_actions` (max 2, safe-direction \
 services only: cover.close_cover, lock.lock, light.turn_off, switch.turn_off, fan.turn_off, \
 media_player.turn_off, climate.turn_off, vacuum.return_to_base) only if immediately helpful, else [].\n\n\
-## Active Monitor Alerts\n{}\n\n\
+## Active Monitor Alerts\n{}{live_section}\n\n\
 ## Recent Watch Journal\n{excerpt}\n",
             format_str_list(active_alerts, "none"),
         );
-        self.invoke(&prompt, &self.audit_model, Some(self.audit_timeout_seconds))
+        self.invoke(&prompt, &self.audit_model, Some(self.audit_timeout))
             .await
     }
 
@@ -770,14 +786,15 @@ can reply with which numbers to approve/merge (e.g., `approve 1, 2; drop 3`) or 
         );
         let safe_prompt = clamp_prompt_with_warn(&prompt);
 
-        let mut cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout_seconds);
+        let mut cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout);
         if let Some(id) = conversation_id {
             cmd.extend(["--resume".to_owned(), id.to_owned()]);
         }
-        let mut result = self.exec(&cmd, self.timeout_seconds + 30.0).await?;
+        let exec_timeout = self.timeout + Duration::from_secs(30);
+        let mut result = self.exec(&cmd, exec_timeout).await?;
         if result.returncode != 0 && conversation_id.is_some() {
-            let fresh_cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout_seconds);
-            result = self.exec(&fresh_cmd, self.timeout_seconds + 30.0).await?;
+            let fresh_cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout);
+            result = self.exec(&fresh_cmd, exec_timeout).await?;
         }
         if result.returncode != 0 {
             return Err(Tier2Error::AgyFailed(format!(
@@ -819,8 +836,9 @@ impl Tier2Runner for Tier2Investigator {
         &self,
         journal_excerpt: &str,
         active_alerts: &[String],
+        live_context: Option<&LiveAuditContext>,
     ) -> Result<Tier2Verdict, Tier2Error> {
-        Self::run_deep_audit(self, journal_excerpt, active_alerts).await
+        Self::run_deep_audit(self, journal_excerpt, active_alerts, live_context).await
     }
 
     async fn run_baseline_review(

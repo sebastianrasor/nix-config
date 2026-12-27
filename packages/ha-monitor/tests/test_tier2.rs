@@ -7,8 +7,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use ha_monitor::Severity;
 use ha_monitor::config::{ConfigError, MonitorConfig};
 use ha_monitor::filter::{EventKind, SemanticEvent};
+use ha_monitor::ops::LiveAuditContext;
 use ha_monitor::tier1::{Tier1Action, Tier1Verdict};
 use ha_monitor::tier2::{
     CommandOutput, CommandRunFn, EAGER_MCP_TOOLS, MAX_ARGV_PROMPT_BYTES, READONLY_MCP_TOOLS,
@@ -125,7 +127,7 @@ async fn parse_agy_output_and_investigate_command() {
 
     let verdict = parse_agy_output(&envelope).unwrap();
     assert!(verdict.alert);
-    assert_eq!(verdict.severity, "warning");
+    assert_eq!(verdict.severity, Severity::Warning);
     assert_eq!(verdict.fingerprint, "back_door_night");
     assert_eq!(verdict.proposed_actions.len(), 1);
     assert_eq!(verdict.proposed_actions[0].service, "lock.lock");
@@ -353,7 +355,7 @@ async fn invoke_and_baseline_review_clamp_oversized_prompts() {
         tmp.path().join("verdict-schema.json"),
     )
     .with_run_fn(run_fn);
-    inv.run_deep_audit(&huge, &[]).await.unwrap();
+    inv.run_deep_audit(&huge, &[], None).await.unwrap();
     inv.run_baseline_review(
         &huge,
         &["- `fp1`: example".to_owned()],
@@ -377,7 +379,7 @@ async fn invoke_and_baseline_review_clamp_oversized_prompts() {
 #[tokio::test]
 async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
     let seen_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_timeouts: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
     let cmds_clone = Arc::clone(&seen_cmds);
     let to_clone = Arc::clone(&seen_timeouts);
     let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, timeout| {
@@ -411,21 +413,34 @@ async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
         tmp.path().join("verdict-schema.json"),
     )
     .with_run_fn(run_fn);
-    inv.run_deep_audit("sample", &[]).await.unwrap();
+    let live_ctx = LiveAuditContext {
+        ws_connected: true,
+        entity_count: 42,
+        context_summary: "Household: sebastian=home".to_owned(),
+        active_clearances: vec!["CT 4 fridge cycle normal".to_owned()],
+    };
+    inv.run_deep_audit("sample", &[], Some(&live_ctx))
+        .await
+        .unwrap();
 
     let cmds = seen_cmds.lock().unwrap();
     assert_eq!(cmds.len(), 1);
     let t_idx = cmds[0].iter().position(|a| a == "--print-timeout").unwrap();
     assert_eq!(cmds[0][t_idx + 1], "600s");
-    assert_eq!(*seen_timeouts.lock().unwrap(), vec![630.0]);
+    assert_eq!(
+        *seen_timeouts.lock().unwrap(),
+        vec![Duration::from_secs(630)]
+    );
     let p_idx = cmds[0].iter().position(|a| a == "-p").unwrap();
     assert!(cmds[0][p_idx + 1].contains("human-recognizable alias or load name"));
+    assert!(cmds[0][p_idx + 1].contains("Live Daemon Snapshot"));
+    assert!(cmds[0][p_idx + 1].contains("CT 4 fridge cycle normal"));
     drop(cmds);
 
     let mut base_env = HashMap::new();
     base_env.insert("HA_BASE_URL".to_owned(), "https://ha.invalid/".to_owned());
     let default_cfg = MonitorConfig::from_env_map(&base_env).unwrap();
-    assert_eq!(default_cfg.audit_timeout_seconds, 600.0);
+    assert_eq!(default_cfg.audit_timeout, Duration::from_secs(600));
     assert_eq!(default_cfg.ha_base_url, "https://ha.invalid");
     assert_eq!(
         default_cfg.ha_websocket_url().unwrap(),
@@ -436,7 +451,7 @@ async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
     base_env.insert("JOURNAL_MAX_BYTES".to_owned(), "1024".to_owned());
     base_env.insert("MAX_SAVED_TRANSCRIPTS".to_owned(), "42".to_owned());
     let custom_cfg = MonitorConfig::from_env_map(&base_env).unwrap();
-    assert_eq!(custom_cfg.audit_timeout_seconds, 720.0);
+    assert_eq!(custom_cfg.audit_timeout, Duration::from_mins(12));
     assert_eq!(custom_cfg.journal_max_bytes, 1024);
     assert_eq!(custom_cfg.max_saved_transcripts, 42);
 
@@ -462,7 +477,7 @@ async fn default_run_subprocess_times_out_and_kills_on_abort() {
         "-c".to_owned(),
         "echo hello; echo err >&2".to_owned(),
     ];
-    let out = default_run_subprocess(&args, tmp.path(), 5.0)
+    let out = default_run_subprocess(&args, tmp.path(), Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(out.returncode, 0);
@@ -475,7 +490,7 @@ async fn default_run_subprocess_times_out_and_kills_on_abort() {
         "-c".to_owned(),
         "exec sleep 30".to_owned(),
     ];
-    let err = default_run_subprocess(&slow_args, tmp.path(), 0.1)
+    let err = default_run_subprocess(&slow_args, tmp.path(), Duration::from_millis(100))
         .await
         .unwrap_err();
     assert!(matches!(err, Tier2Error::Timeout(_)));
@@ -488,7 +503,9 @@ async fn default_run_subprocess_times_out_and_kills_on_abort() {
         format!("echo $$ > {}; exec sleep 30", pid_file.display()),
     ];
     let dir = tmp.path().to_path_buf();
-    let handle = tokio::spawn(async move { default_run_subprocess(&abort_args, &dir, 30.0).await });
+    let handle = tokio::spawn(async move {
+        default_run_subprocess(&abort_args, &dir, Duration::from_secs(30)).await
+    });
     for _ in 0..50 {
         if pid_file.is_file() {
             break;

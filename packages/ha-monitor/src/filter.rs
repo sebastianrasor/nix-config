@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::state::{HouseholdContext, StateChange};
+use crate::state::{EntityState, HouseholdContext, StateChange};
 
 pub const IGNORED_DOMAINS: &[&str] = &[
     "select",
@@ -210,18 +210,18 @@ impl TelemetryFilter {
         Self::default()
     }
 
-    /// Filter a single [`StateChange`] using the current household context and optional
-    /// lookup predicate for checking whether sibling entities (such as `_filtered` twins) exist.
+    /// Filter a single [`StateChange`] borrowing its [`EntityState`] to avoid cloning filtered-out entities.
     pub fn process(
         &mut self,
         change: &StateChange,
+        entity: &EntityState,
         household_ctx: &HouseholdContext,
         known_entity: impl Fn(&str) -> bool,
     ) -> Option<SemanticEvent> {
         if change.added {
             // Seed baseline numeric value without generating startup noise.
             if change.attribute.is_empty()
-                && change.entity.domain() == "sensor"
+                && entity.domain() == "sensor"
                 && let Some(val) = parse_float(Some(&change.new_state))
             {
                 self.last_emitted_numeric
@@ -230,7 +230,6 @@ impl TelemetryFilter {
             return None;
         }
 
-        let entity = &change.entity;
         let eid = change.entity_id.as_str();
         let dom = entity.domain();
         let dc = entity.device_class();
@@ -264,7 +263,12 @@ impl TelemetryFilter {
         }
 
         if KEPT_DISCRETE_DOMAINS.contains(&dom) {
-            return Some(make_event(change, household_ctx, is_fault_transition));
+            return Some(make_event(
+                change,
+                entity,
+                household_ctx,
+                is_fault_transition,
+            ));
         }
 
         if dom == "sensor" {
@@ -273,7 +277,7 @@ impl TelemetryFilter {
                 "temperature" | "humidity" | "power" | "voltage"
             ) {
                 return is_fault_transition
-                    .then(|| make_event(change, household_ctx, is_fault_transition));
+                    .then(|| make_event(change, entity, household_ctx, is_fault_transition));
             }
             if dc == "voltage" && !is_power_monitor_phase_voltage(eid) {
                 return None;
@@ -284,7 +288,12 @@ impl TelemetryFilter {
                 } else {
                     self.last_emitted_numeric.remove(eid);
                 }
-                return Some(make_event(change, household_ctx, is_fault_transition));
+                return Some(make_event(
+                    change,
+                    entity,
+                    household_ctx,
+                    is_fault_transition,
+                ));
             }
 
             let new_num = parse_float(Some(&change.new_state))?;
@@ -303,7 +312,7 @@ impl TelemetryFilter {
                 return None;
             }
             self.last_emitted_numeric.insert(eid.to_owned(), new_num);
-            return Some(make_event(change, household_ctx, false));
+            return Some(make_event(change, entity, household_ctx, false));
         }
 
         None
@@ -345,10 +354,10 @@ impl TelemetryFilter {
 
 fn make_event(
     change: &StateChange,
+    entity: &EntityState,
     household_ctx: &HouseholdContext,
     is_fault_transition: bool,
 ) -> SemanticEvent {
-    let entity = &change.entity;
     let dom = entity.domain();
     let dc = entity.device_class();
     let anyone_home =

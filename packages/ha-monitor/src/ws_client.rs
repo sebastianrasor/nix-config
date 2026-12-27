@@ -549,14 +549,19 @@ impl<S: WsStream> WsSession for TungsteniteSession<S> {
 
 /// Connect to Home Assistant WebSocket, authenticate, subscribe to entities, and reconnect with
 /// exponential backoff (`initial_backoff` up to `max_backoff`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "WebSocket reconnection loop accepts explicit callbacks and backoff bounds"
+)]
 pub async fn run_websocket_loop<FE, FA>(
     ws_url: &str,
     token: &str,
     mut on_event: FE,
     stop_rx: &mut watch::Receiver<bool>,
     mut on_aliases: Option<FA>,
-    initial_backoff: f64,
-    max_backoff: f64,
+    connected_tx: Option<&watch::Sender<bool>>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
 ) where
     FE: FnMut(Value, bool) + Send,
     FA: FnMut(HashMap<String, Vec<String>>) + Send,
@@ -571,6 +576,9 @@ pub async fn run_websocket_loop<FE, FA>(
         match connect_result {
             Ok(Ok((ws_stream, _))) => {
                 info!("Connected to {ws_url}");
+                if let Some(tx) = connected_tx {
+                    let _ = tx.send(true);
+                }
                 let mut session = TungsteniteSession::new(ws_stream);
                 let alias_ref: Option<AliasCallback<'_>> =
                     on_aliases.as_mut().map(|f| f as AliasCallback<'_>);
@@ -585,13 +593,23 @@ pub async fn run_websocket_loop<FE, FA>(
                 .await
                 {
                     Ok(()) => backoff = initial_backoff,
-                    Err(err) => warn!("WebSocket loop error ({err}); retrying in {backoff:.0}s"),
+                    Err(err) => warn!(
+                        "WebSocket loop error ({err}); retrying in {}s",
+                        backoff.as_secs()
+                    ),
+                }
+                if let Some(tx) = connected_tx {
+                    let _ = tx.send(false);
                 }
             }
-            Ok(Err(err)) => warn!("WebSocket loop error ({err}); retrying in {backoff:.0}s"),
+            Ok(Err(err)) => warn!(
+                "WebSocket loop error ({err}); retrying in {}s",
+                backoff.as_secs()
+            ),
             Err(_) => warn!(
-                "WebSocket connect timed out after {}s; retrying in {backoff:.0}s",
-                DEFAULT_CONNECT_TIMEOUT.as_secs()
+                "WebSocket connect timed out after {}s; retrying in {}s",
+                DEFAULT_CONNECT_TIMEOUT.as_secs(),
+                backoff.as_secs()
             ),
         }
 
@@ -600,9 +618,9 @@ pub async fn run_websocket_loop<FE, FA>(
         }
         tokio::select! {
             _ = stop_rx.changed() => break,
-            () = tokio::time::sleep(Duration::from_secs_f64(backoff.max(0.05))) => {}
+            () = tokio::time::sleep(backoff.max(Duration::from_millis(50))) => {}
         }
-        backoff = (backoff * 2.0).min(max_backoff);
+        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
 }
 

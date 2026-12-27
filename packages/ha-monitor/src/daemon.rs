@@ -1,25 +1,34 @@
 //! Orchestration loop for the two-tier HA anomaly monitor daemon.
+//!
+//! Uses a single-owner Tokio state-engine actor for `ShadowState`, `TelemetryFilter`,
+//! `EpisodeCoalescer`, `SyntheticWatchdog`, and `BenignClearanceTracker` (no hot-path mutexes
+//! and no 500 ms polling loop), fed by bounded channels with explicit backpressure.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::alerts::{
     AlertError, AlertManager, BenignClearanceTracker, DEFAULT_AUDIT_JOURNAL_MAX_BYTES,
-    is_never_suppress_domain,
+    JournalEntry, JournalEventRef, is_never_suppress_domain,
 };
 use crate::coalescer::EpisodeCoalescer;
 use crate::config::{ConfigError, MonitorConfig};
 use crate::filter::{SemanticEvent, TelemetryFilter};
+use crate::ops::{
+    DaemonStatus, LiveAuditContext, StatusRequest, Tier1Counts, query_live_audit_context,
+    sd_notify_async, sd_watchdog_interval, serve_status_socket,
+};
 use crate::state::{ShadowState, format_local_time};
 use crate::storage::{MonitorStore, StorageError};
 use crate::tier1::{Tier1Action, Tier1Error, Tier1Evaluator, Tier1Verdict, Tier1Watcher};
@@ -29,7 +38,11 @@ use crate::tier2::{
 };
 use crate::watchdog::SyntheticWatchdog;
 use crate::ws_client::run_websocket_loop;
-use crate::{entity_object_id, lock_unpoisoned, now_unix_secs, truncate_chars};
+use crate::{Severity, entity_object_id, now_unix_secs, truncate_chars};
+
+const ENGINE_CHANNEL_CAPACITY: usize = 256;
+const EPISODE_CHANNEL_CAPACITY: usize = 32;
+const MAX_BACKPRESSURE_EVENTS: usize = 200;
 
 /// Errors raised while starting or executing daemon commands.
 #[derive(Debug, thiserror::Error)]
@@ -52,28 +65,372 @@ pub enum DaemonError {
     Storage(#[from] StorageError),
 }
 
-/// Shared mutable runtime state accessed briefly without holding locks across `.await`.
-pub struct SharedEpisodeState {
-    pub shadow: ShadowState,
-    pub clearances: BenignClearanceTracker,
-    pub recent_episodes: VecDeque<String>,
-    pub in_flight_entities: HashMap<String, usize>,
-    pub recent_cap: usize,
+/// Flushed episode batch emitted by the state-engine actor to the Tier-1/Tier-2 worker.
+#[derive(Debug, Clone)]
+pub struct FlushedEpisode {
+    pub events: Vec<SemanticEvent>,
+    pub context_summary: String,
+    pub flush_ts: f64,
 }
 
-impl SharedEpisodeState {
-    #[must_use]
-    pub fn new(shadow: ShadowState, clearances: BenignClearanceTracker, recent_cap: usize) -> Self {
-        Self {
-            shadow,
-            clearances,
-            recent_episodes: VecDeque::with_capacity(recent_cap),
-            in_flight_entities: HashMap::new(),
-            recent_cap,
+/// Snapshot of recent context requested by the worker immediately before Tier-1 evaluation.
+#[derive(Debug, Clone)]
+pub struct Tier1Context {
+    pub recent_episodes: Vec<String>,
+    pub cleared_notes: Vec<String>,
+}
+
+/// Atomic escalation admission result from the state-engine actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EscalationAdmission {
+    SuppressedBenign { entities: Vec<String> },
+    SuppressedInFlight { entities: Vec<String> },
+    Admitted { tracked_entities: Vec<String> },
+}
+
+/// Strongly typed Tier-2 verdict outcome recorded in the state-engine actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tier2Outcome {
+    Alert {
+        severity: Severity,
+        title: String,
+    },
+    Benign {
+        event_entities: Vec<String>,
+        entities_of_interest: Vec<String>,
+        title: String,
+        message: String,
+        suggested_baseline_note: String,
+    },
+}
+
+/// Messages processed sequentially by the single-owner [`StateEngine`] actor.
+#[derive(Debug)]
+pub enum EngineMsg {
+    AliasesLoaded(HashMap<String, Vec<String>>),
+    WsEvent {
+        event: Value,
+        is_initial: bool,
+    },
+    GetTier1Context {
+        now: f64,
+        reply: oneshot::Sender<Tier1Context>,
+    },
+    RecordTier1Error,
+    RecordIgnore {
+        summary: String,
+    },
+    RecordWatch {
+        label: String,
+    },
+    AdmitEscalation {
+        has_urgent: bool,
+        event_entities: Vec<String>,
+        label: String,
+        now: f64,
+        reply: oneshot::Sender<EscalationAdmission>,
+    },
+    RecordTier2Error {
+        label: String,
+    },
+    RecordTier2Verdict {
+        outcome: Tier2Outcome,
+        now: f64,
+        reply: oneshot::Sender<HashSet<String>>,
+    },
+    Status(StatusRequest),
+}
+
+/// Cheaply cloneable handle for communicating with the single-owner [`StateEngine`] actor.
+#[derive(Debug, Clone)]
+pub struct EngineHandle {
+    tx: mpsc::Sender<EngineMsg>,
+    release_tx: mpsc::UnboundedSender<Vec<String>>,
+}
+
+impl EngineHandle {
+    /// Send a WebSocket event to the actor, dropping only if the actor has shut down.
+    pub fn try_send_ws_event(&self, event: Value, is_initial: bool) {
+        if self
+            .tx
+            .try_send(EngineMsg::WsEvent { event, is_initial })
+            .is_err()
+        {
+            warn!("State engine queue full or closed; dropping WebSocket event");
         }
     }
 
-    pub fn push_recent(&mut self, entry: String) {
+    /// Send updated entity registry aliases to the actor.
+    pub fn try_send_aliases(&self, aliases: HashMap<String, Vec<String>>) {
+        if self.tx.try_send(EngineMsg::AliasesLoaded(aliases)).is_err() {
+            warn!("State engine queue full or closed; dropping alias update");
+        }
+    }
+
+    pub async fn tier1_context(&self, now: f64) -> Option<Tier1Context> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineMsg::GetTier1Context { now, reply })
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
+    pub async fn record_tier1_error(&self) {
+        let _ = self.tx.send(EngineMsg::RecordTier1Error).await;
+    }
+
+    pub async fn record_ignore(&self, summary: String) {
+        let _ = self.tx.send(EngineMsg::RecordIgnore { summary }).await;
+    }
+
+    pub async fn record_watch(&self, label: String) {
+        let _ = self.tx.send(EngineMsg::RecordWatch { label }).await;
+    }
+
+    pub async fn admit_escalation(
+        &self,
+        has_urgent: bool,
+        event_entities: Vec<String>,
+        label: String,
+        now: f64,
+    ) -> Option<EscalationAdmission> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineMsg::AdmitEscalation {
+                has_urgent,
+                event_entities,
+                label,
+                now,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
+    pub async fn record_tier2_error(&self, label: String) {
+        let _ = self.tx.send(EngineMsg::RecordTier2Error { label }).await;
+    }
+
+    pub async fn record_tier2_verdict(&self, outcome: Tier2Outcome, now: f64) -> HashSet<String> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(EngineMsg::RecordTier2Verdict {
+                outcome,
+                now,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return HashSet::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    pub async fn daemon_status(&self) -> Option<DaemonStatus> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineMsg::Status(StatusRequest::Status(reply)))
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
+    fn release_guard(&self, tracked: Vec<String>) -> InFlightGuard {
+        InFlightGuard {
+            release_tx: self.release_tx.clone(),
+            tracked,
+        }
+    }
+}
+
+struct InFlightGuard {
+    release_tx: mpsc::UnboundedSender<Vec<String>>,
+    tracked: Vec<String>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.tracked.is_empty() {
+            let entities = std::mem::take(&mut self.tracked);
+            let _ = self.release_tx.send(entities);
+        }
+    }
+}
+
+/// Single-owner actor holding all live entity, filter, coalescer, watchdog, and clearance state.
+pub struct StateEngine {
+    pub shadow: ShadowState,
+    pub filter: TelemetryFilter,
+    pub coalescer: EpisodeCoalescer,
+    pub watchdog: SyntheticWatchdog,
+    pub clearances: BenignClearanceTracker,
+    pub recent_episodes: VecDeque<String>,
+    pub in_flight_entities: HashMap<String, usize>,
+    pub tier1_counts: Tier1Counts,
+    pub recent_cap: usize,
+    started_at: Instant,
+    alerts: Arc<AlertManager>,
+    ws_connected_rx: watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for StateEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateEngine")
+            .field("entity_count", &self.shadow.entities.len())
+            .field("alias_count", &self.shadow.entity_aliases.len())
+            .field("queued_events", &self.coalescer.len())
+            .field("in_flight_entities", &self.in_flight_entities)
+            .field("tier1_counts", &self.tier1_counts)
+            .field("recent_cap", &self.recent_cap)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StateEngine {
+    #[must_use]
+    pub fn new(alerts: Arc<AlertManager>, ws_connected_rx: watch::Receiver<bool>) -> Self {
+        let recent_cap = 5;
+        Self {
+            shadow: ShadowState::new(),
+            filter: TelemetryFilter::new(),
+            coalescer: EpisodeCoalescer::default(),
+            watchdog: SyntheticWatchdog::new(),
+            clearances: BenignClearanceTracker::default(),
+            recent_episodes: VecDeque::with_capacity(recent_cap),
+            in_flight_entities: HashMap::new(),
+            tier1_counts: Tier1Counts::default(),
+            recent_cap,
+            started_at: Instant::now(),
+            alerts,
+            ws_connected_rx,
+        }
+    }
+
+    #[must_use]
+    pub fn with_shadow(mut self, shadow: ShadowState) -> Self {
+        self.shadow = shadow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_filter(mut self, filter: TelemetryFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    #[must_use]
+    pub fn with_coalescer(mut self, coalescer: EpisodeCoalescer) -> Self {
+        self.coalescer = coalescer;
+        self
+    }
+
+    #[must_use]
+    pub fn with_watchdog(mut self, watchdog: SyntheticWatchdog) -> Self {
+        self.watchdog = watchdog;
+        self
+    }
+
+    #[must_use]
+    pub fn with_clearances(mut self, clearances: BenignClearanceTracker) -> Self {
+        self.clearances = clearances;
+        self
+    }
+
+    #[must_use]
+    pub fn with_recent_cap(mut self, recent_cap: usize) -> Self {
+        self.recent_cap = recent_cap;
+        self.recent_episodes.truncate(recent_cap);
+        self
+    }
+
+    /// Spawn the actor onto the Tokio runtime and return its handle, flushed-episode receiver,
+    /// and join handle.
+    #[must_use]
+    pub fn spawn(
+        mut self,
+        watchdog_interval: Duration,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> (
+        EngineHandle,
+        mpsc::Receiver<FlushedEpisode>,
+        tokio::task::JoinHandle<Self>,
+    ) {
+        let (tx, mut rx) = mpsc::channel(ENGINE_CHANNEL_CAPACITY);
+        let (release_tx, mut release_rx) = mpsc::unbounded_channel::<Vec<String>>();
+        let (episode_tx, episode_rx) = mpsc::channel(EPISODE_CHANNEL_CAPACITY);
+        let handle = EngineHandle { tx, release_tx };
+
+        let task = tokio::spawn(async move {
+            let mut watchdog_tick =
+                tokio::time::interval(watchdog_interval.max(Duration::from_secs(1)));
+            watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            watchdog_tick.reset();
+
+            let mut sd_watchdog = sd_watchdog_interval().map(|interval| {
+                let mut tick = tokio::time::interval(interval);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick
+            });
+
+            loop {
+                let flush_sleep = async {
+                    match self.coalescer.next_deadline() {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let sd_tick = async {
+                    match sd_watchdog.as_mut() {
+                        Some(tick) => {
+                            tick.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    Some(released) = release_rx.recv() => {
+                        self.release_in_flight(&released);
+                    }
+                    msg = rx.recv() => {
+                        let Some(msg) = msg else {
+                            break;
+                        };
+                        self.handle_message(msg).await;
+                    }
+                    () = flush_sleep => {
+                        self.flush_to_worker(&episode_tx);
+                    }
+                    _ = watchdog_tick.tick() => {
+                        let now_wall = now_unix_secs();
+                        let now_mono = Instant::now();
+                        for ev in self.watchdog.scan(&self.shadow, now_wall) {
+                            self.coalescer.add(ev, now_mono);
+                        }
+                    }
+                    () = sd_tick => {
+                        let status_line = self.systemd_status_line();
+                        sd_notify_async(&format!("WATCHDOG=1\nSTATUS={status_line}")).await;
+                    }
+                }
+            }
+            self
+        });
+
+        (handle, episode_rx, task)
+    }
+
+    fn push_recent(&mut self, entry: String) {
         if self.recent_cap == 0 {
             return;
         }
@@ -82,26 +439,296 @@ impl SharedEpisodeState {
         }
         self.recent_episodes.push_back(entry);
     }
-}
 
-struct InFlightGuard {
-    shared: Arc<Mutex<SharedEpisodeState>>,
-    tracked: Vec<String>,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        let mut guard = lock_unpoisoned(&self.shared);
-        for eid in &self.tracked {
-            if let Some(count) = guard.in_flight_entities.get_mut(eid) {
+    fn release_in_flight(&mut self, entities: &[String]) {
+        for eid in entities {
+            if let Some(count) = self.in_flight_entities.get_mut(eid) {
                 if *count <= 1 {
-                    guard.in_flight_entities.remove(eid);
+                    self.in_flight_entities.remove(eid);
                 } else {
                     *count -= 1;
                 }
             }
         }
-        drop(guard);
+    }
+
+    fn systemd_status_line(&self) -> String {
+        let conn = if *self.ws_connected_rx.borrow() {
+            "Connected"
+        } else {
+            "Disconnected"
+        };
+        let in_flight: usize = self.in_flight_entities.values().sum();
+        format!(
+            "{conn} ({} entities) | Tier-1: {} ignore / {} watch / {} escalate | Tier-2 in flight: {in_flight}",
+            self.shadow.entities.len(),
+            self.tier1_counts.ignore,
+            self.tier1_counts.log_watch,
+            self.tier1_counts.escalate,
+        )
+    }
+
+    fn flush_to_worker(&mut self, episode_tx: &mpsc::Sender<FlushedEpisode>) {
+        let now_mono = Instant::now();
+        if !self.coalescer.should_flush(now_mono) {
+            return;
+        }
+        let events = self.coalescer.flush();
+        if events.is_empty() {
+            return;
+        }
+        let now_wall = now_unix_secs();
+        let context_summary = self.shadow.build_context_summary(now_wall);
+        let batch = FlushedEpisode {
+            events,
+            context_summary,
+            flush_ts: now_wall,
+        };
+        if let Err(err) = episode_tx.try_send(batch) {
+            match err {
+                mpsc::error::TrySendError::Full(returned) => {
+                    warn!(
+                        "Episode channel full (Tier-1 backed up); requeuing {} events with cap {MAX_BACKPRESSURE_EVENTS}",
+                        returned.events.len()
+                    );
+                    self.coalescer.requeue_bounded(
+                        returned.events,
+                        now_mono,
+                        MAX_BACKPRESSURE_EVENTS,
+                    );
+                }
+                mpsc::error::TrySendError::Closed(_) => {}
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "central single-owner actor message dispatch"
+    )]
+    async fn handle_message(&mut self, msg: EngineMsg) {
+        match msg {
+            EngineMsg::AliasesLoaded(aliases) => {
+                let count = aliases.len();
+                self.shadow.set_aliases(aliases);
+                info!("Loaded entity registry aliases for {count} entities");
+            }
+            EngineMsg::WsEvent { event, is_initial } => {
+                self.handle_ws_event(&event, is_initial).await;
+            }
+            EngineMsg::GetTier1Context { now, reply } => {
+                let ctx = Tier1Context {
+                    recent_episodes: self.recent_episodes.iter().cloned().collect(),
+                    cleared_notes: self.clearances.active_notes(now),
+                };
+                let _ = reply.send(ctx);
+            }
+            EngineMsg::RecordTier1Error => {
+                self.tier1_counts.errors += 1;
+            }
+            EngineMsg::RecordIgnore { summary } => {
+                self.tier1_counts.ignore += 1;
+                self.push_recent(summary);
+            }
+            EngineMsg::RecordWatch { label } => {
+                self.tier1_counts.log_watch += 1;
+                self.push_recent(format!("[log_watch] {label}"));
+            }
+            EngineMsg::AdmitEscalation {
+                has_urgent,
+                event_entities,
+                label,
+                now,
+                reply,
+            } => {
+                let decision = self.admit_escalation(has_urgent, event_entities, &label, now);
+                let _ = reply.send(decision);
+            }
+            EngineMsg::RecordTier2Error { label } => {
+                self.push_recent(format!("[tier2_error] {label}"));
+            }
+            EngineMsg::RecordTier2Verdict {
+                outcome,
+                now,
+                reply,
+            } => {
+                let valid: HashSet<String> = self.shadow.entities.keys().cloned().collect();
+                match outcome {
+                    Tier2Outcome::Alert { severity, title } => {
+                        self.push_recent(format!("[alert:{severity}] {title}"));
+                    }
+                    Tier2Outcome::Benign {
+                        event_entities,
+                        entities_of_interest,
+                        title,
+                        message,
+                        suggested_baseline_note,
+                    } => {
+                        let mut cleared: HashSet<String> = event_entities.into_iter().collect();
+                        for eid in entities_of_interest {
+                            if valid.contains(&eid) {
+                                cleared.insert(eid);
+                            }
+                        }
+                        let clearance_note = if !suggested_baseline_note.is_empty() {
+                            suggested_baseline_note
+                        } else if !title.is_empty() {
+                            title.clone()
+                        } else {
+                            truncate_chars(&message, 160).to_owned()
+                        };
+                        self.clearances.record(cleared, &clearance_note, now);
+                        let label = if title.is_empty() {
+                            clearance_note
+                        } else {
+                            title
+                        };
+                        self.push_recent(format!("[cleared_benign] {label}"));
+                    }
+                }
+                let _ = reply.send(valid);
+            }
+            EngineMsg::Status(req) => {
+                let now = now_unix_secs();
+                match req {
+                    StatusRequest::Status(reply) => {
+                        let status = DaemonStatus {
+                            uptime_seconds: self.started_at.elapsed().as_secs(),
+                            ws_connected: *self.ws_connected_rx.borrow(),
+                            entity_count: self.shadow.entities.len(),
+                            alias_count: self.shadow.entity_aliases.len(),
+                            in_flight_tier2: self.in_flight_entities.values().sum(),
+                            queued_episode_events: self.coalescer.len(),
+                            tier1_counts: self.tier1_counts.clone(),
+                            active_alerts: self.alerts.active_fingerprints(now),
+                            active_clearances: self.clearances.active_notes(now),
+                            watchdog_active_cooldowns: self.watchdog.active_cooldown_count(),
+                        };
+                        let _ = reply.send(status);
+                    }
+                    StatusRequest::AuditContext(reply) => {
+                        let ctx = LiveAuditContext {
+                            ws_connected: *self.ws_connected_rx.borrow(),
+                            entity_count: self.shadow.entities.len(),
+                            context_summary: self.shadow.build_context_summary(now),
+                            active_clearances: self.clearances.active_notes(now),
+                        };
+                        let _ = reply.send(ctx);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_ws_event(&mut self, event: &Value, is_initial: bool) {
+        let now_wall = now_unix_secs();
+        let now_mono = Instant::now();
+        if is_initial {
+            self.shadow.reset();
+        }
+        let changes = self.shadow.apply_event(event, Some(now_wall));
+        let ctx = self.shadow.household_context();
+        if is_initial {
+            for ch in &changes {
+                if let Some(entity) = self.shadow.entities.get(&ch.entity_id) {
+                    let _ = self
+                        .filter
+                        .process(ch, entity, &ctx, |id| self.shadow.entities.contains_key(id));
+                }
+            }
+            let entity_count = self.shadow.entities.len();
+            info!("Initial entity sync complete ({entity_count} entities)");
+            let status_line = self.systemd_status_line();
+            sd_notify_async(&format!("STATUS={status_line}")).await;
+            return;
+        }
+
+        let mut feedback_fps = Vec::new();
+        for ch in &changes {
+            if ch.entity_id == "input_text.ha_monitor_feedback"
+                && !ch.new_state.is_empty()
+                && ch.old_state.as_deref() != Some(ch.new_state.as_str())
+                && !matches!(ch.new_state.as_str(), "unknown" | "unavailable")
+            {
+                let fp = ch
+                    .new_state
+                    .split_once('|')
+                    .map_or(ch.new_state.as_str(), |(p, _)| p)
+                    .trim();
+                if !fp.is_empty() {
+                    feedback_fps.push(fp.to_owned());
+                }
+                continue;
+            }
+            if let Some(entity) = self.shadow.entities.get(&ch.entity_id)
+                && let Some(semantic) = self
+                    .filter
+                    .process(ch, entity, &ctx, |id| self.shadow.entities.contains_key(id))
+            {
+                self.coalescer.add(semantic, now_mono);
+            }
+        }
+
+        if !feedback_fps.is_empty() {
+            let alerts = Arc::clone(&self.alerts);
+            tokio::spawn(async move {
+                for fp in feedback_fps {
+                    if let Some(learned) = alerts.apply_learned_baseline(&fp) {
+                        info!("Learned baseline pattern for fingerprint={fp} from feedback");
+                        alerts.append_journal_entry(&JournalEntry::BaselineLearned {
+                            ts: now_wall,
+                            fingerprint: &fp,
+                            note: &learned,
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn admit_escalation(
+        &mut self,
+        has_urgent: bool,
+        event_entities: Vec<String>,
+        label: &str,
+        now: f64,
+    ) -> EscalationAdmission {
+        if self
+            .clearances
+            .is_suppressed_entities(has_urgent, &event_entities, now)
+        {
+            self.tier1_counts.suppressed_benign += 1;
+            self.push_recent(format!("[suppressed_benign] {label}"));
+            return EscalationAdmission::SuppressedBenign {
+                entities: event_entities,
+            };
+        }
+
+        let can_dedup = !has_urgent
+            && !event_entities.is_empty()
+            && !event_entities
+                .iter()
+                .any(|eid| is_never_suppress_domain(eid));
+
+        if can_dedup
+            && event_entities
+                .iter()
+                .all(|eid| self.in_flight_entities.get(eid).copied().unwrap_or(0) > 0)
+        {
+            self.tier1_counts.suppressed_inflight += 1;
+            self.push_recent(format!("[suppressed_inflight] {label}"));
+            return EscalationAdmission::SuppressedInFlight {
+                entities: event_entities,
+            };
+        }
+
+        self.tier1_counts.escalate += 1;
+        for eid in &event_entities {
+            *self.in_flight_entities.entry(eid.clone()).or_insert(0) += 1;
+        }
+        EscalationAdmission::Admitted {
+            tracked_entities: event_entities,
+        }
     }
 }
 
@@ -116,7 +743,7 @@ fn build_components(
     let tier1 = Tier1Watcher::new(
         &config.llama_url,
         config.baseline_file(),
-        config.tier1_timeout_seconds,
+        config.tier1_timeout,
     )?;
     let tier2 = Tier2Investigator::from_config(config);
     let alerts = AlertManager::new(
@@ -124,7 +751,7 @@ fn build_components(
         config.suggested_notes_file(),
         config.notify_webhook_url_file.clone(),
         Some(config.baseline_file()),
-        config.alert_cooldown_seconds,
+        config.alert_cooldown,
         config.journal_max_rows,
     );
     Ok((tier1, tier2, alerts))
@@ -184,20 +811,24 @@ pub fn format_episode_summary(events: &[SemanticEvent], now: f64, max_items: usi
     format!("{ts} {}{suffix}", parts.join(", "))
 }
 
-/// Process a single flushed episode: run Tier-1 triage, apply suppression rules, and spawn Tier-2
-/// escalations without blocking subsequent episodes.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Process a single flushed episode: run Tier-1 triage, consult the state actor for suppression
+/// and in-flight dedup, and spawn Tier-2 escalations without blocking subsequent episodes.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "explicit dependency injection for testable episode orchestration"
+)]
 pub async fn process_episode<T1, T2>(
     config: &MonitorConfig,
     events: Vec<SemanticEvent>,
     context_summary: String,
-    shared: &Arc<Mutex<SharedEpisodeState>>,
+    engine: &EngineHandle,
     tier1: &T1,
     tier2: &Arc<T2>,
     alerts: &Arc<AlertManager>,
     now: f64,
     tier2_semaphore: Option<&Arc<Semaphore>>,
-    tier2_tasks: &mut Option<&mut JoinSet<()>>,
+    tier2_tasks: Option<&mut JoinSet<()>>,
 ) where
     T1: Tier1Evaluator,
     T2: Tier2Runner + 'static,
@@ -206,33 +837,30 @@ pub async fn process_episode<T1, T2>(
         return;
     }
     let active = alerts.active_fingerprints(now);
-    let (recent_list, cleared_notes) = {
-        let mut guard = lock_unpoisoned(shared);
-        let recent: Vec<String> = guard.recent_episodes.iter().cloned().collect();
-        let cleared = guard.clearances.active_notes(now);
-        drop(guard);
-        (recent, cleared)
+    let Some(t1_ctx) = engine.tier1_context(now).await else {
+        return;
     };
 
     let t1 = match tier1
         .evaluate(
             &events,
             &context_summary,
-            &recent_list,
+            &t1_ctx.recent_episodes,
             &active,
-            &cleared_notes,
+            &t1_ctx.cleared_notes,
         )
         .await
     {
         Ok(verdict) => verdict,
         Err(err) => {
             warn!("Tier-1 evaluation failed ({} events): {err}", events.len());
-            alerts.append_journal(&json!({
-                "ts": now,
-                "source": "tier1_error",
-                "event_count": events.len(),
-                "error": err.to_string(),
-            }));
+            engine.record_tier1_error().await;
+            let err_str = err.to_string();
+            alerts.append_journal_entry(&JournalEntry::Tier1Error {
+                ts: now,
+                event_count: events.len(),
+                error: &err_str,
+            });
             return;
         }
     };
@@ -246,122 +874,101 @@ pub async fn process_episode<T1, T2>(
 
     if t1.action == Tier1Action::Ignore {
         let summary = format!("[ignore] {}", format_episode_summary(&events, now, 4));
-        lock_unpoisoned(shared).push_recent(summary);
+        engine.record_ignore(summary).await;
         return;
-    }
-
-    if t1.action == Tier1Action::Escalate {
-        let suppressed = lock_unpoisoned(shared).clearances.is_suppressed(
-            &events,
-            &t1.entities_of_interest,
-            now,
-        );
-        if suppressed {
-            let sorted_entities = unique_sorted_entities(&events);
-            info!(
-                "Suppressing repeat Tier-1 escalation covered by recent Tier-2 benign clearance (entities={})",
-                sorted_entities.join(",")
-            );
-            lock_unpoisoned(shared).push_recent(format!("[suppressed_benign] {}", t1.label()));
-            alerts.append_journal(&json!({
-                "ts": now,
-                "source": "tier1_suppressed",
-                "reason": t1.reason,
-                "entities": sorted_entities,
-            }));
-            return;
-        }
     }
 
     if t1.action == Tier1Action::LogWatch {
-        lock_unpoisoned(shared).push_recent(format!("[log_watch] {}", t1.label()));
-        let serialized_events: Vec<Value> = events
+        engine.record_watch(t1.label().to_owned()).await;
+        let event_refs: Vec<JournalEventRef<'_>> = events
             .iter()
-            .map(|e| {
-                json!({
-                    "entity_id": e.entity_id,
-                    "kind": e.kind.as_str(),
-                    "detail": e.detail,
-                })
+            .map(|e| JournalEventRef {
+                entity_id: &e.entity_id,
+                kind: e.kind.as_str(),
+                detail: &e.detail,
             })
             .collect();
-        alerts.append_journal(&json!({
-            "ts": now,
-            "source": "tier1_watch",
-            "reason": t1.reason,
-            "note": t1.note,
-            "entities": t1.entities_of_interest,
-            "events": serialized_events,
-        }));
+        alerts.append_journal_entry(&JournalEntry::Tier1Watch {
+            ts: now,
+            reason: &t1.reason,
+            note: &t1.note,
+            entities: &t1.entities_of_interest,
+            events: event_refs,
+        });
         return;
     }
 
+    let has_urgent = events.iter().any(|ev| ev.urgent);
     let event_entities = unique_sorted_entities(&events);
-    let can_dedup = !events.iter().any(|ev| ev.urgent)
-        && !event_entities.is_empty()
-        && !event_entities
-            .iter()
-            .any(|eid| is_never_suppress_domain(eid));
+    let Some(admission) = engine
+        .admit_escalation(has_urgent, event_entities, t1.label().to_owned(), now)
+        .await
+    else {
+        return;
+    };
 
-    {
-        let mut guard = lock_unpoisoned(shared);
-        if can_dedup
-            && event_entities
-                .iter()
-                .all(|eid| guard.in_flight_entities.get(eid).copied().unwrap_or(0) > 0)
-        {
-            guard.push_recent(format!("[suppressed_inflight] {}", t1.label()));
-            drop(guard);
+    let tracked_entities = match admission {
+        EscalationAdmission::SuppressedBenign { entities } => {
             info!(
-                "Suppressing duplicate Tier-1 escalation while Tier-2 investigation is already in flight (entities={})",
-                event_entities.join(",")
+                "Suppressing repeat Tier-1 escalation covered by recent Tier-2 benign clearance (entities={})",
+                entities.join(",")
             );
-            alerts.append_journal(&json!({
-                "ts": now,
-                "source": "tier1_suppressed",
-                "reason": t1.reason,
-                "entities": event_entities,
-                "in_flight": true,
-            }));
+            alerts.append_journal_entry(&JournalEntry::Tier1Suppressed {
+                ts: now,
+                reason: &t1.reason,
+                entities: &entities,
+                in_flight: false,
+            });
             return;
         }
-        for eid in &event_entities {
-            *guard.in_flight_entities.entry(eid.clone()).or_insert(0) += 1;
+        EscalationAdmission::SuppressedInFlight { entities } => {
+            info!(
+                "Suppressing duplicate Tier-1 escalation while Tier-2 investigation is already in flight (entities={})",
+                entities.join(",")
+            );
+            alerts.append_journal_entry(&JournalEntry::Tier1Suppressed {
+                ts: now,
+                reason: &t1.reason,
+                entities: &entities,
+                in_flight: true,
+            });
+            return;
         }
-    }
-
-    let guard = InFlightGuard {
-        shared: Arc::clone(shared),
-        tracked: event_entities,
+        EscalationAdmission::Admitted { tracked_entities } => tracked_entities,
     };
+
+    let guard = engine.release_guard(tracked_entities);
     let fut = run_tier2_escalation(
         config.clone(),
         events,
         context_summary,
         t1,
-        recent_list,
-        Arc::clone(shared),
+        t1_ctx.recent_episodes,
+        engine.clone(),
         Arc::clone(tier2),
         Arc::clone(alerts),
         now,
         tier2_semaphore.map(Arc::clone),
         guard,
     );
-    if let Some(tasks) = tier2_tasks.as_deref_mut() {
+    if let Some(tasks) = tier2_tasks {
         tasks.spawn(fut);
     } else {
         fut.await;
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "owned task state moved into spawned Tier-2 future"
+)]
 async fn run_tier2_escalation<T2: Tier2Runner + 'static>(
     config: MonitorConfig,
     events: Vec<SemanticEvent>,
     context_summary: String,
     t1: Tier1Verdict,
     recent_list: Vec<String>,
-    shared: Arc<Mutex<SharedEpisodeState>>,
+    engine: EngineHandle,
     tier2: Arc<T2>,
     alerts: Arc<AlertManager>,
     now: f64,
@@ -384,49 +991,32 @@ async fn run_tier2_escalation<T2: Tier2Runner + 'static>(
         Ok(verdict) => verdict,
         Err(err) => {
             error!("Tier-2 investigation failed: {err}");
-            lock_unpoisoned(&shared).push_recent(format!("[tier2_error] {}", t1.label()));
-            alerts.append_journal(&json!({
-                "ts": now,
-                "source": "tier2_error",
-                "tier1_reason": t1.reason,
-                "error": err.to_string(),
-            }));
+            engine.record_tier2_error(t1.label().to_owned()).await;
+            let err_str = err.to_string();
+            alerts.append_journal_entry(&JournalEntry::Tier2Error {
+                ts: now,
+                tier1_reason: &t1.reason,
+                error: &err_str,
+            });
             return;
         }
     };
 
-    let valid_entities: HashSet<String> = {
-        let mut guard = lock_unpoisoned(&shared);
-        let valid: HashSet<String> = guard.shadow.entities.keys().cloned().collect();
-        if t2.alert {
-            guard.push_recent(format!("[alert:{}] {}", t2.severity, t2.title));
-        } else {
-            let mut cleared: HashSet<String> = events.iter().map(|e| e.entity_id.clone()).collect();
-            for eid in &t1.entities_of_interest {
-                if valid.contains(eid) {
-                    cleared.insert(eid.clone());
-                }
-            }
-            let clearance_note = if !t2.suggested_baseline_note.is_empty() {
-                t2.suggested_baseline_note.clone()
-            } else if !t2.title.is_empty() {
-                t2.title.clone()
-            } else {
-                truncate_chars(&t2.message, 160).to_owned()
-            };
-            guard
-                .clearances
-                .record(cleared, &clearance_note, now_unix_secs());
-            let label = if t2.title.is_empty() {
-                clearance_note
-            } else {
-                t2.title.clone()
-            };
-            guard.push_recent(format!("[cleared_benign] {label}"));
+    let outcome = if t2.alert {
+        Tier2Outcome::Alert {
+            severity: t2.severity,
+            title: t2.title.clone(),
         }
-        drop(guard);
-        valid
+    } else {
+        Tier2Outcome::Benign {
+            event_entities: events.into_iter().map(|e| e.entity_id).collect(),
+            entities_of_interest: t1.entities_of_interest.clone(),
+            title: t2.title.clone(),
+            message: t2.message.clone(),
+            suggested_baseline_note: t2.suggested_baseline_note.clone(),
+        }
     };
+    let valid_entities = engine.record_tier2_verdict(outcome, now_unix_secs()).await;
 
     let notified = match alerts.dispatch(&t2, now, Some(&valid_entities)).await {
         Ok(sent) => sent,
@@ -445,22 +1035,21 @@ async fn run_tier2_escalation<T2: Tier2Runner + 'static>(
         notified,
         t2.proposed_actions.len()
     );
-    alerts.append_journal(&json!({
-        "ts": now,
-        "source": "tier2_escalation",
-        "tier1_reason": t1.reason,
-        "alert": t2.alert,
-        "severity": t2.severity,
-        "fingerprint": t2.fingerprint,
-        "title": t2.title,
-        "message": t2.message,
-        "evidence": t2.evidence,
-        "proposed_actions": t2.proposed_actions,
-        "conversation_id": t2.conversation_id,
-        "saved_transcript": saved_transcript,
-        "notified": notified,
-        "suggested_baseline_note": t2.suggested_baseline_note,
-    }));
+    alerts.append_journal_entry(&JournalEntry::Tier2Escalation {
+        ts: now,
+        tier1_reason: &t1.reason,
+        alert: t2.alert,
+        severity: t2.severity,
+        fingerprint: &t2.fingerprint,
+        title: &t2.title,
+        message: &t2.message,
+        evidence: &t2.evidence,
+        proposed_actions: &t2.proposed_actions,
+        conversation_id: &t2.conversation_id,
+        saved_transcript: saved_transcript.as_deref(),
+        notified,
+        suggested_baseline_note: &t2.suggested_baseline_note,
+    });
 }
 
 /// Run the live Home Assistant WebSocket monitoring daemon until `SIGINT` or `SIGTERM`.
@@ -468,7 +1057,10 @@ async fn run_tier2_escalation<T2: Tier2Runner + 'static>(
 /// # Errors
 ///
 /// Returns [`DaemonError`] if configuration, token file loading, or HTTP client setup fails.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level daemon wiring of actor, WS, worker, and status tasks"
+)]
 pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
     if !config.ha_token_file.is_file() {
         return Err(DaemonError::MissingTokenFile(
@@ -502,25 +1094,19 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
     let tier2 = Arc::new(tier2_raw);
     let alerts = Arc::new(alerts_raw);
     let clearances = BenignClearanceTracker::new(
-        config.tier2_benign_cooldown_seconds,
-        config.tier2_clearance_ttl_seconds,
+        config.tier2_benign_cooldown.as_secs_f64(),
+        config.tier2_clearance_ttl.as_secs_f64(),
         6,
     )
     .with_store(alerts.store().clone(), now_unix_secs());
-    let shared = Arc::new(Mutex::new(SharedEpisodeState::new(
-        ShadowState::new(),
-        clearances,
-        5,
-    )));
-    let filter_state = Arc::new(Mutex::new(TelemetryFilter::new()));
-    let coalescer = Arc::new(Mutex::new(EpisodeCoalescer::new(
-        config.episode_quiet_seconds,
-        config.episode_max_seconds,
-        config.urgent_flush_seconds,
-    )));
+    let watchdog = SyntheticWatchdog::new().with_store(alerts.store().clone());
+    let coalescer = EpisodeCoalescer::new(
+        config.episode_quiet,
+        config.episode_max,
+        config.urgent_flush,
+    );
     let (stop_tx, stop_rx) = watch::channel(false);
-    let (episode_tx, mut episode_rx) =
-        mpsc::unbounded_channel::<(Vec<SemanticEvent>, String, f64)>();
+    let (ws_connected_tx, ws_connected_rx) = watch::channel(false);
 
     // Signal listener task for graceful SIGINT / SIGTERM shutdown.
     let sig_stop_tx = stop_tx.clone();
@@ -534,82 +1120,48 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
         let _ = sig_stop_tx.send(true);
     });
 
+    let engine = StateEngine::new(Arc::clone(&alerts), ws_connected_rx)
+        .with_coalescer(coalescer)
+        .with_watchdog(watchdog)
+        .with_clearances(clearances)
+        .with_recent_cap(5);
+    let (engine_handle, mut episode_rx, engine_task) =
+        engine.spawn(config.watchdog_interval, stop_rx.clone());
+
+    // Local Unix status socket task.
+    let (status_req_tx, mut status_req_rx) = mpsc::channel::<StatusRequest>(16);
+    let status_forward_engine = engine_handle.clone();
+    let status_forward_task = tokio::spawn(async move {
+        while let Some(req) = status_req_rx.recv().await {
+            if status_forward_engine
+                .tx
+                .send(EngineMsg::Status(req))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let status_socket_path = config.status_socket_file();
+    let status_stop_rx = stop_rx.clone();
+    let status_task = tokio::spawn(async move {
+        serve_status_socket(&status_socket_path, status_req_tx, status_stop_rx).await;
+    });
+
+    // Notify systemd readiness now that SQLite, actor, and status socket are initialized.
+    sd_notify_async("READY=1\nSTATUS=Connecting to Home Assistant...").await;
+
     // WebSocket loop task.
-    let ws_shared = Arc::clone(&shared);
-    let ws_filter = Arc::clone(&filter_state);
-    let ws_coalescer = Arc::clone(&coalescer);
-    let ws_alerts = Arc::clone(&alerts);
+    let ws_engine = engine_handle.clone();
     let mut ws_stop_rx = stop_rx.clone();
     let ws_task = tokio::spawn(async move {
-        let alias_shared = Arc::clone(&ws_shared);
+        let alias_engine = ws_engine.clone();
         let on_aliases = move |aliases: HashMap<String, Vec<String>>| {
-            let count = aliases.len();
-            lock_unpoisoned(&alias_shared).shadow.set_aliases(aliases);
-            info!("Loaded entity registry aliases for {count} entities");
+            alias_engine.try_send_aliases(aliases);
         };
         let on_event = move |event: Value, is_initial: bool| {
-            let now = now_unix_secs();
-            let mut feedback_fps = Vec::new();
-            let mut emitted = Vec::new();
-            {
-                let mut state_guard = lock_unpoisoned(&ws_shared);
-                if is_initial {
-                    state_guard.shadow.reset();
-                }
-                let changes = state_guard.shadow.apply_event(&event, Some(now));
-                let ctx = state_guard.shadow.household_context();
-                let mut filter_guard = lock_unpoisoned(&ws_filter);
-                if is_initial {
-                    for ch in &changes {
-                        let _ = filter_guard
-                            .process(ch, &ctx, |id| state_guard.shadow.entities.contains_key(id));
-                    }
-                    let entity_count = state_guard.shadow.entities.len();
-                    drop(filter_guard);
-                    drop(state_guard);
-                    info!("Initial entity sync complete ({entity_count} entities)");
-                    return;
-                }
-                for ch in &changes {
-                    if ch.entity_id == "input_text.ha_monitor_feedback"
-                        && !ch.new_state.is_empty()
-                        && ch.old_state.as_deref() != Some(ch.new_state.as_str())
-                        && !matches!(ch.new_state.as_str(), "unknown" | "unavailable")
-                    {
-                        let fp = ch
-                            .new_state
-                            .split_once('|')
-                            .map_or(ch.new_state.as_str(), |(p, _)| p)
-                            .trim();
-                        if !fp.is_empty() {
-                            feedback_fps.push(fp.to_owned());
-                        }
-                        continue;
-                    }
-                    if let Some(semantic) = filter_guard
-                        .process(ch, &ctx, |id| state_guard.shadow.entities.contains_key(id))
-                    {
-                        emitted.push(semantic);
-                    }
-                }
-            }
-            for fp in feedback_fps {
-                if let Some(learned) = ws_alerts.apply_learned_baseline(&fp) {
-                    info!("Learned baseline pattern for fingerprint={fp} from feedback");
-                    ws_alerts.append_journal(&json!({
-                        "ts": now,
-                        "source": "baseline_learned",
-                        "fingerprint": fp,
-                        "note": learned,
-                    }));
-                }
-            }
-            if !emitted.is_empty() {
-                let mut c_guard = lock_unpoisoned(&ws_coalescer);
-                for ev in emitted {
-                    c_guard.add(ev, now);
-                }
-            }
+            ws_engine.try_send_ws_event(event, is_initial);
         };
         run_websocket_loop(
             &ws_url,
@@ -617,56 +1169,16 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
             on_event,
             &mut ws_stop_rx,
             Some(on_aliases),
-            2.0,
-            60.0,
+            Some(&ws_connected_tx),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
         )
         .await;
     });
 
-    // Scheduler task running watchdog scans and flushing episodes.
-    let sched_shared = Arc::clone(&shared);
-    let sched_coalescer = Arc::clone(&coalescer);
-    let sched_store = alerts.store().clone();
-    let mut sched_stop_rx = stop_rx.clone();
-    let watchdog_interval = config.watchdog_interval_seconds;
-    let sched_task = tokio::spawn(async move {
-        let mut watchdog = SyntheticWatchdog::new().with_store(sched_store);
-        let mut last_watchdog = now_unix_secs();
-        while !*sched_stop_rx.borrow() {
-            let now = now_unix_secs();
-            let flushed = {
-                let synth = if now - last_watchdog >= watchdog_interval {
-                    last_watchdog = now;
-                    watchdog.scan(&lock_unpoisoned(&sched_shared).shadow, now)
-                } else {
-                    Vec::new()
-                };
-                let mut c_guard = lock_unpoisoned(&sched_coalescer);
-                for ev in synth {
-                    c_guard.add(ev, now);
-                }
-                if c_guard.should_flush(now) {
-                    c_guard.flush(now)
-                } else {
-                    Vec::new()
-                }
-            };
-            if !flushed.is_empty() {
-                let snap = lock_unpoisoned(&sched_shared)
-                    .shadow
-                    .build_context_summary(now);
-                let _ = episode_tx.send((flushed, snap, now));
-            }
-            tokio::select! {
-                _ = sched_stop_rx.changed() => break,
-                () = tokio::time::sleep(Duration::from_millis(500)) => {}
-            }
-        }
-    });
-
-    // Worker task draining flushed episodes.
+    // Worker task draining flushed episodes serially through Tier-1 and spawning bounded Tier-2.
     let worker_config = config.clone();
-    let worker_shared = Arc::clone(&shared);
+    let worker_engine = engine_handle;
     let worker_tier2 = Arc::clone(&tier2);
     let worker_alerts = Arc::clone(&alerts);
     let mut worker_stop_rx = stop_rx;
@@ -687,21 +1199,20 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
                     received = episode_rx.recv() => received,
                 }
             };
-            let Some((episode, context_summary, flush_now)) = item else {
+            let Some(batch) = item else {
                 break;
             };
-            let mut set_ref = Some(&mut tier2_tasks);
             process_episode(
                 &worker_config,
-                episode,
-                context_summary,
-                &worker_shared,
+                batch.events,
+                batch.context_summary,
+                &worker_engine,
                 &tier1,
                 &worker_tier2,
                 &worker_alerts,
-                flush_now,
+                batch.flush_ts,
                 Some(&sem),
-                &mut set_ref,
+                Some(&mut tier2_tasks),
             )
             .await;
         }
@@ -709,7 +1220,14 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
         while tier2_tasks.join_next().await.is_some() {}
     });
 
-    let _ = tokio::join!(ws_task, sched_task, worker_task);
+    let _ = tokio::join!(
+        ws_task,
+        engine_task,
+        worker_task,
+        status_task,
+        status_forward_task
+    );
+    sd_notify_async("STOPPING=1").await;
     Ok(())
 }
 
@@ -722,27 +1240,29 @@ pub async fn run_audit_with<T2: Tier2Runner>(
     config: &MonitorConfig,
     tier2: &T2,
     alerts: &AlertManager,
+    live_context: Option<&LiveAuditContext>,
 ) -> Result<i32, DaemonError> {
     let now = now_unix_secs();
     let journal_excerpt = alerts.read_audit_journal_summary(100, DEFAULT_AUDIT_JOURNAL_MAX_BYTES);
     let active = alerts.active_fingerprints(now);
-    let verdict = tier2.run_deep_audit(&journal_excerpt, &active).await?;
+    let verdict = tier2
+        .run_deep_audit(&journal_excerpt, &active, live_context)
+        .await?;
     let notified = alerts.dispatch(&verdict, now, None).await?;
     let saved_transcript = archive_benign_transcript(config, &verdict).await;
-    alerts.append_journal(&json!({
-        "ts": now,
-        "source": "deep_audit",
-        "alert": verdict.alert,
-        "severity": verdict.severity,
-        "fingerprint": verdict.fingerprint,
-        "title": verdict.title,
-        "message": verdict.message,
-        "evidence": verdict.evidence,
-        "conversation_id": verdict.conversation_id,
-        "saved_transcript": saved_transcript,
-        "notified": notified,
-        "suggested_baseline_note": verdict.suggested_baseline_note,
-    }));
+    alerts.append_journal_entry(&JournalEntry::DeepAudit {
+        ts: now,
+        alert: verdict.alert,
+        severity: verdict.severity,
+        fingerprint: &verdict.fingerprint,
+        title: &verdict.title,
+        message: &verdict.message,
+        evidence: &verdict.evidence,
+        conversation_id: &verdict.conversation_id,
+        saved_transcript: saved_transcript.as_deref(),
+        notified,
+        suggested_baseline_note: &verdict.suggested_baseline_note,
+    });
     info!(
         "Deep audit complete: alert={} severity={} fingerprint={} notified={notified}",
         verdict.alert, verdict.severity, verdict.fingerprint
@@ -750,7 +1270,7 @@ pub async fn run_audit_with<T2: Tier2Runner>(
     Ok(0)
 }
 
-/// Execute a scheduled deep audit.
+/// Execute a scheduled deep audit, opportunistically querying the live daemon for current context.
 ///
 /// # Errors
 ///
@@ -761,7 +1281,8 @@ pub async fn run_audit(config: &MonitorConfig) -> Result<i32, DaemonError> {
         &config.workspace_mcp_config_file(),
     );
     let (_, tier2, alerts) = build_components(config)?;
-    run_audit_with(config, &tier2, &alerts).await
+    let live_ctx = query_live_audit_context(&config.status_socket_file()).await;
+    run_audit_with(config, &tier2, &alerts, live_ctx.as_ref()).await
 }
 
 /// Execute baseline notes review using `agy` and send an informational nudge.
@@ -817,13 +1338,12 @@ pub async fn run_baseline_review(config: &MonitorConfig, force: bool) -> Result<
             ),
         )
         .await?;
-    alerts.append_journal(&json!({
-        "ts": now_unix_secs(),
-        "source": "baseline_review",
-        "note_count": count,
-        "conversation_id": conv_id,
-        "notified": notified,
-    }));
+    alerts.append_journal_entry(&JournalEntry::BaselineReview {
+        ts: now_unix_secs(),
+        note_count: count,
+        conversation_id: &conv_id,
+        notified,
+    });
     info!("Baseline review posted to conversation={conv_id} ({count} {noun}, notified={notified})");
     Ok(0)
 }

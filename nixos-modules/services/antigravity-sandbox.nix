@@ -860,6 +860,8 @@ in
                 };
                 environment = haMonitorEnv;
                 serviceConfig = {
+                  Type = "notify";
+                  WatchdogSec = 120;
                   User = "antigravity";
                   Group = "antigravity";
                   ExecStart = "${lib.getExe pkgs.ha-monitor} run";

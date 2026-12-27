@@ -1,12 +1,15 @@
-//! Integration tests for daemon Tier-2 decoupling, flush-time snapshots, and in-flight dedup.
+//! Integration tests for the Tokio state-engine actor, Tier-2 decoupling, and live audit context.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ha_monitor::alerts::{AlertManager, BenignClearanceTracker};
+use ha_monitor::Severity;
+use ha_monitor::alerts::AlertManager;
+use ha_monitor::coalescer::EpisodeCoalescer;
 use ha_monitor::config::MonitorConfig;
-use ha_monitor::daemon::{SharedEpisodeState, process_episode, run_audit_with};
+use ha_monitor::daemon::{StateEngine, process_episode, run_audit_with};
 use ha_monitor::filter::{EventKind, SemanticEvent};
+use ha_monitor::ops::LiveAuditContext;
 use ha_monitor::state::{EntityState, ShadowState};
 use ha_monitor::storage::MonitorStore;
 use ha_monitor::tier1::{Tier1Action, Tier1Error, Tier1Evaluator, Tier1Verdict};
@@ -14,7 +17,7 @@ use ha_monitor::tier2::{Tier2Error, Tier2Runner, Tier2Verdict};
 use regex::Regex;
 use serde_json::json;
 use tempfile::tempdir;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 struct StubTier1 {
@@ -88,7 +91,7 @@ impl Tier2Runner for BlockingTier2 {
         self.release.wait_timeout(Duration::from_secs(5)).await;
         Ok(Tier2Verdict {
             alert: false,
-            severity: "none".to_owned(),
+            severity: Severity::None,
             fingerprint: "benign_test".to_owned(),
             title: "Benign test".to_owned(),
             message: "Cleared.".to_owned(),
@@ -104,6 +107,7 @@ impl Tier2Runner for BlockingTier2 {
         &self,
         _journal_excerpt: &str,
         _active_alerts: &[String],
+        _live_context: Option<&LiveAuditContext>,
     ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
         std::future::poll_fn(|_| unreachable!("not used"))
     }
@@ -120,7 +124,10 @@ impl Tier2Runner for BlockingTier2 {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end multi-step actor and Tier-2 dedup test"
+)]
 async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
     let tmp = tempdir().unwrap();
     let cfg = MonitorConfig::with_defaults("https://ha.invalid", tmp.path());
@@ -152,14 +159,15 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
         cfg.suggested_notes_file(),
         cfg.notify_webhook_url_file.clone(),
         Some(cfg.baseline_file()),
-        cfg.alert_cooldown_seconds,
+        cfg.alert_cooldown,
         cfg.journal_max_rows,
     ));
-    let shared = Arc::new(Mutex::new(SharedEpisodeState::new(
-        shadow,
-        BenignClearanceTracker::default(),
-        5,
-    )));
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_ws_tx, ws_rx) = watch::channel(true);
+    let engine = StateEngine::new(Arc::clone(&alerts), ws_rx).with_shadow(shadow);
+    let (handle, _ep_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
+
     let sem = Arc::new(Semaphore::new(2));
     let mut tasks = JoinSet::new();
 
@@ -176,52 +184,43 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
     };
 
     let flush_snapshot = "Climate: hallway_2_thermostat=heat_cool(hvac_action=heating)";
-    shared.lock().unwrap().shadow.entities.insert(
-        "sensor.other".to_owned(),
-        EntityState::new("sensor.other", "mutated"),
-    );
 
-    let mut tasks_ref = Some(&mut tasks);
     process_episode(
         &cfg,
         vec![ev_non_urgent.clone()],
         flush_snapshot.to_owned(),
-        &shared,
+        &handle,
         &tier1,
         &tier2,
         &alerts,
         100.0,
         Some(&sem),
-        &mut tasks_ref,
+        Some(&mut tasks),
     )
     .await;
     assert_eq!(tasks.len(), 1);
-    let started = tier2.started.wait_timeout(Duration::from_secs(2)).await;
-    assert!(started);
+    assert!(tier2.started.wait_timeout(Duration::from_secs(2)).await);
     assert_eq!(tier1.seen_contexts.lock().unwrap()[0], flush_snapshot);
     assert_eq!(tier2.calls.lock().unwrap()[0], flush_snapshot);
 
     // Duplicate non-urgent episode while Tier 2 is in flight is suppressed.
-    let mut tasks_ref = Some(&mut tasks);
     process_episode(
         &cfg,
         vec![ev_non_urgent],
         flush_snapshot.to_owned(),
-        &shared,
+        &handle,
         &tier1,
         &tier2,
         &alerts,
         105.0,
         Some(&sem),
-        &mut tasks_ref,
+        Some(&mut tasks),
     )
     .await;
     assert_eq!(tasks.len(), 1);
+    let ctx = handle.tier1_context(105.0).await.unwrap();
     assert!(
-        shared
-            .lock()
-            .unwrap()
-            .recent_episodes
+        ctx.recent_episodes
             .iter()
             .any(|s| s == "[suppressed_inflight] Test escalation")
     );
@@ -238,18 +237,17 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
         urgent: true,
         aliases: vec![],
     };
-    let mut tasks_ref = Some(&mut tasks);
     process_episode(
         &cfg,
         vec![ev_urgent],
         flush_snapshot.to_owned(),
-        &shared,
+        &handle,
         &tier1,
         &tier2,
         &alerts,
         106.0,
         Some(&sem),
-        &mut tasks_ref,
+        Some(&mut tasks),
     )
     .await;
     assert_eq!(tasks.len(), 2);
@@ -258,10 +256,19 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
     while let Some(res) = tasks.join_next().await {
         res.unwrap();
     }
-    assert!(shared.lock().unwrap().in_flight_entities.is_empty());
+
+    // Query live status from actor and confirm in-flight count drained to zero.
+    let status = handle.daemon_status().await.unwrap();
+    assert_eq!(status.in_flight_tier2, 0);
+    assert_eq!(status.tier1_counts.escalate, 2);
+    assert_eq!(status.tier1_counts.suppressed_inflight, 1);
     assert_eq!(tier2.calls.lock().unwrap().len(), 2);
     let journal_text = alerts.read_recent_journal(20);
     assert!(journal_text.contains("\"in_flight\":true"));
+
+    let _ = stop_tx.send(true);
+    let final_engine = engine_task.await.unwrap();
+    assert!(final_engine.in_flight_entities.is_empty());
 }
 
 #[tokio::test]
@@ -289,14 +296,14 @@ async fn ignore_records_compact_factual_summary_not_tier1_prose() {
         cfg.suggested_notes_file(),
         cfg.notify_webhook_url_file.clone(),
         Some(cfg.baseline_file()),
-        cfg.alert_cooldown_seconds,
+        cfg.alert_cooldown,
         cfg.journal_max_rows,
     ));
-    let shared = Arc::new(Mutex::new(SharedEpisodeState::new(
-        ShadowState::new(),
-        BenignClearanceTracker::default(),
-        5,
-    )));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_ws_tx, ws_rx) = watch::channel(true);
+    let engine = StateEngine::new(Arc::clone(&alerts), ws_rx);
+    let (handle, _ep_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
+
     let ev = SemanticEvent {
         timestamp: 1_798_361_459.0,
         entity_id: "sensor.garage_power_monitor_ct_clamp_4_power".to_owned(),
@@ -308,36 +315,90 @@ async fn ignore_records_compact_factual_summary_not_tier1_prose() {
         urgent: false,
         aliases: vec![],
     };
-    let mut no_tasks = None;
     process_episode(
         &cfg,
         vec![ev],
         "sleep_state=Awake".to_owned(),
-        &shared,
+        &handle,
         &tier1,
         &tier2,
         &alerts,
         1_798_361_459.0,
         None,
-        &mut no_tasks,
+        None,
     )
     .await;
-    let entry = {
-        let guard = shared.lock().unwrap();
-        assert_eq!(guard.recent_episodes.len(), 1);
-        guard.recent_episodes[0].clone()
-    };
+
+    let ctx = handle.tier1_context(1_798_361_459.0).await.unwrap();
+    assert_eq!(ctx.recent_episodes.len(), 1);
+    let entry = &ctx.recent_episodes[0];
     let re = Regex::new(
         r"^\[ignore\] \d{2}:\d{2} garage_power_monitor_ct_clamp_4_power \(5\.0W -> 45W\)$",
     )
     .unwrap();
-    assert!(re.is_match(&entry), "unexpected entry: {entry}");
+    assert!(re.is_match(entry), "unexpected entry: {entry}");
     assert!(!entry.contains("during the night"));
     assert!(!entry.contains("awake"));
+
+    let _ = stop_tx.send(true);
+    engine_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn state_engine_flushes_at_exact_coalescer_deadline_without_polling() {
+    let tmp = tempdir().unwrap();
+    let cfg = MonitorConfig::with_defaults("https://ha.invalid", tmp.path());
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
+    let alerts = Arc::new(AlertManager::new(
+        store,
+        cfg.suggested_notes_file(),
+        cfg.notify_webhook_url_file.clone(),
+        Some(cfg.baseline_file()),
+        cfg.alert_cooldown,
+        cfg.journal_max_rows,
+    ));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_ws_tx, ws_rx) = watch::channel(true);
+    let engine = StateEngine::new(alerts, ws_rx).with_coalescer(EpisodeCoalescer::new(
+        Duration::from_secs(15),
+        Duration::from_secs(45),
+        Duration::from_secs(3),
+    ));
+    let (handle, mut ep_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
+
+    // Initial sync seeds shadow state without flushing.
+    handle.try_send_ws_event(
+        json!({
+            "a": {
+                "lock.back_door": {"s": "locked", "a": {"friendly_name": "Back Door"}, "lc": 100.0},
+                "input_select.sleep_state": {"s": "Asleep", "a": {}, "lc": 100.0},
+            }
+        }),
+        true,
+    );
+    // Urgent lock unlock while Asleep flushes at the 3s urgent deadline.
+    handle.try_send_ws_event(
+        json!({
+            "c": {
+                "lock.back_door": {"+": {"s": "unlocked", "lc": 101.0}}
+            }
+        }),
+        false,
+    );
+
+    let batch = ep_rx.recv().await.unwrap();
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(batch.events[0].entity_id, "lock.back_door");
+    assert!(batch.events[0].urgent);
+    assert!(batch.context_summary.contains("sleep_state=Asleep"));
+
+    let _ = stop_tx.send(true);
+    engine_task.await.unwrap();
 }
 
 struct StubAuditTier2 {
     seen_excerpts: Mutex<Vec<String>>,
+    seen_live: Mutex<Vec<Option<LiveAuditContext>>>,
 }
 
 impl Tier2Runner for StubAuditTier2 {
@@ -355,14 +416,16 @@ impl Tier2Runner for StubAuditTier2 {
         &self,
         journal_excerpt: &str,
         _active_alerts: &[String],
+        live_context: Option<&LiveAuditContext>,
     ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
         self.seen_excerpts
             .lock()
             .unwrap()
             .push(journal_excerpt.to_owned());
+        self.seen_live.lock().unwrap().push(live_context.cloned());
         std::future::ready(Ok(Tier2Verdict {
             alert: false,
-            severity: "none".to_owned(),
+            severity: Severity::None,
             fingerprint: "audit_clean".to_owned(),
             title: "Audit clean".to_owned(),
             message: "All good.".to_owned(),
@@ -395,7 +458,7 @@ async fn run_audit_uses_compact_journal_summary() {
         cfg.suggested_notes_file(),
         cfg.notify_webhook_url_file.clone(),
         Some(cfg.baseline_file()),
-        cfg.alert_cooldown_seconds,
+        cfg.alert_cooldown,
         cfg.journal_max_rows,
     );
     let bulk_events: Vec<_> = (0..150)
@@ -418,8 +481,17 @@ async fn run_audit_uses_compact_journal_summary() {
 
     let stub = StubAuditTier2 {
         seen_excerpts: Mutex::new(Vec::new()),
+        seen_live: Mutex::new(Vec::new()),
     };
-    let rc = run_audit_with(&cfg, &stub, &alerts).await.unwrap();
+    let live = LiveAuditContext {
+        ws_connected: true,
+        entity_count: 100,
+        context_summary: "Household: sebastian=home".to_owned(),
+        active_clearances: vec![],
+    };
+    let rc = run_audit_with(&cfg, &stub, &alerts, Some(&live))
+        .await
+        .unwrap();
     assert_eq!(rc, 0);
     let seen = stub.seen_excerpts.lock().unwrap();
     assert_eq!(seen.len(), 1);
@@ -427,6 +499,7 @@ async fn run_audit_uses_compact_journal_summary() {
     assert!(seen[0].contains("events=150"));
     assert!(seen[0].contains("Lots of sensor noise"));
     drop(seen);
+    assert_eq!(stub.seen_live.lock().unwrap()[0], Some(live));
     let journal_raw = alerts.read_recent_journal(10);
     assert!(journal_raw.contains("\"source\":\"deep_audit\""));
     assert!(journal_raw.contains("\"fingerprint\":\"audit_clean\""));

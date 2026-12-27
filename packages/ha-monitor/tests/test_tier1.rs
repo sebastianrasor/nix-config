@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::tier1::{
@@ -24,7 +25,7 @@ async fn payload_and_baseline_caching_and_verdict_parsing() {
     let watcher = Tier1Watcher::with_post_fn(
         "http://172.30.0.1:11435/",
         &baseline,
-        60.0,
+        Duration::from_secs(60),
         move |url, payload, _timeout| {
             cap_clone
                 .lock()
@@ -119,7 +120,7 @@ async fn real_http_post_to_localhost_server() {
     let watcher = Tier1Watcher::new(
         &format!("http://{addr}"),
         tmp.path().join("missing.md"),
-        5.0,
+        Duration::from_secs(5),
     )
     .unwrap();
     let verdict = watcher
@@ -137,7 +138,7 @@ fn malformed_json_falls_back_to_log_watch() {
     let watcher = Tier1Watcher::new(
         "http://127.0.0.1:11435",
         tmp.path().join("missing.md"),
-        60.0,
+        Duration::from_secs(60),
     )
     .unwrap();
     let verdict = watcher.parse_response(&json!({
@@ -152,7 +153,7 @@ fn extract_json_strips_thinking_blocks() {
     let watcher = Tier1Watcher::new(
         "http://127.0.0.1:11435",
         tmp.path().join("missing.md"),
-        60.0,
+        Duration::from_secs(60),
     )
     .unwrap();
     let payload_json = json!({

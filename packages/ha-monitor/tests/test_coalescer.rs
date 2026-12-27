@@ -1,7 +1,10 @@
 //! Integration tests for `EpisodeCoalescer`.
 
+use std::time::Duration;
+
 use ha_monitor::coalescer::EpisodeCoalescer;
 use ha_monitor::filter::{EventKind, SemanticEvent};
+use tokio::time::Instant;
 
 fn ev(ts: f64, eid: &str, urgent: bool) -> SemanticEvent {
     SemanticEvent {
@@ -19,18 +22,23 @@ fn ev(ts: f64, eid: &str, urgent: bool) -> SemanticEvent {
 
 #[test]
 fn quiet_window_and_max_cap() {
-    let mut c = EpisodeCoalescer::new(15.0, 45.0, 3.0);
+    let base = Instant::now();
+    let mut c = EpisodeCoalescer::new(
+        Duration::from_secs(15),
+        Duration::from_secs(45),
+        Duration::from_secs(3),
+    );
     assert!(c.next_deadline().is_none());
-    c.add(ev(10.0, "a", false), 10.0);
-    assert_eq!(c.next_deadline(), Some(25.0));
-    assert!(!c.should_flush(24.9));
-    c.add(ev(20.0, "b", false), 20.0);
-    assert_eq!(c.next_deadline(), Some(35.0));
-    c.add(ev(32.0, "c", false), 32.0);
-    c.add(ev(44.0, "d", false), 44.0);
-    assert_eq!(c.next_deadline(), Some(55.0));
-    assert!(c.should_flush(55.0));
-    let flushed = c.flush(55.0);
+    c.add(ev(10.0, "a", false), base + Duration::from_secs(10));
+    assert_eq!(c.next_deadline(), Some(base + Duration::from_secs(25)));
+    assert!(!c.should_flush(base + Duration::from_millis(24_900)));
+    c.add(ev(20.0, "b", false), base + Duration::from_secs(20));
+    assert_eq!(c.next_deadline(), Some(base + Duration::from_secs(35)));
+    c.add(ev(32.0, "c", false), base + Duration::from_secs(32));
+    c.add(ev(44.0, "d", false), base + Duration::from_secs(44));
+    assert_eq!(c.next_deadline(), Some(base + Duration::from_secs(55)));
+    assert!(c.should_flush(base + Duration::from_secs(55)));
+    let flushed = c.flush();
     let ids: Vec<&str> = flushed.iter().map(|e| e.entity_id.as_str()).collect();
     assert_eq!(ids, vec!["a", "b", "c", "d"]);
     assert_eq!(c.len(), 0);
@@ -39,13 +47,35 @@ fn quiet_window_and_max_cap() {
 
 #[test]
 fn urgent_fast_flush_and_chronological_sort() {
-    let mut c = EpisodeCoalescer::new(15.0, 45.0, 3.0);
-    c.add(ev(100.0, "late", false), 100.0);
-    c.add(ev(99.0, "early", true), 101.0);
-    assert_eq!(c.next_deadline(), Some(104.0));
-    assert!(!c.should_flush(103.5));
-    assert!(c.should_flush(104.0));
-    let flushed = c.flush(104.0);
+    let base = Instant::now();
+    let mut c = EpisodeCoalescer::new(
+        Duration::from_secs(15),
+        Duration::from_secs(45),
+        Duration::from_secs(3),
+    );
+    c.add(ev(100.0, "late", false), base + Duration::from_secs(100));
+    c.add(ev(99.0, "early", true), base + Duration::from_secs(101));
+    assert_eq!(c.next_deadline(), Some(base + Duration::from_secs(104)));
+    assert!(!c.should_flush(base + Duration::from_millis(103_500)));
+    assert!(c.should_flush(base + Duration::from_secs(104)));
+    let flushed = c.flush();
     let ids: Vec<&str> = flushed.iter().map(|e| e.entity_id.as_str()).collect();
     assert_eq!(ids, vec!["early", "late"]);
+}
+
+#[test]
+fn requeue_bounded_caps_buffer_keeping_newest() {
+    let base = Instant::now();
+    let mut c = EpisodeCoalescer::default();
+    let events = vec![
+        ev(1.0, "a", false),
+        ev(2.0, "b", false),
+        ev(3.0, "c", false),
+        ev(4.0, "d", false),
+    ];
+    c.requeue_bounded(events, base, 2);
+    assert_eq!(c.len(), 2);
+    let flushed = c.flush();
+    let ids: Vec<&str> = flushed.iter().map(|e| e.entity_id.as_str()).collect();
+    assert_eq!(ids, vec!["c", "d"]);
 }

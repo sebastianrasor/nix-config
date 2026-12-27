@@ -5,6 +5,7 @@ pub mod coalescer;
 pub mod config;
 pub mod daemon;
 pub mod filter;
+pub mod ops;
 pub mod state;
 pub mod storage;
 pub mod tier1;
@@ -12,15 +13,109 @@ pub mod tier2;
 pub mod watchdog;
 pub mod ws_client;
 
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tempfile::Builder;
+
+/// Strongly-typed alert severity ordered from least to most severe.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    #[default]
+    None,
+    Info,
+    Warning,
+    Critical,
+}
+
+impl Severity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+
+    /// Returns `true` when this severity warrants sending an alert (`Info` or higher).
+    #[must_use]
+    pub const fn is_alertable(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Parse a severity label, falling back to `Info` when `alert` is true or `None` otherwise.
+    #[must_use]
+    pub fn parse_lossy(raw: &str, alert: bool) -> Self {
+        raw.trim()
+            .parse()
+            .unwrap_or(if alert { Self::Info } else { Self::None })
+    }
+}
+
+/// Error returned when parsing an unrecognized [`Severity`] label.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown severity '{0}'")]
+pub struct ParseSeverityError(pub String);
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Severity {
+    type Err = ParseSeverityError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "info" => Ok(Self::Info),
+            "warning" => Ok(Self::Warning),
+            "critical" => Ok(Self::Critical),
+            other => Err(ParseSeverityError(other.to_owned())),
+        }
+    }
+}
+
+/// Convert a Unix timestamp in seconds (`f64`) to a UTC [`DateTime`].
+#[must_use]
+pub fn datetime_from_unix_secs(ts: f64) -> Option<DateTime<Utc>> {
+    if !ts.is_finite() {
+        return None;
+    }
+    let secs = ts.floor();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Unix timestamps in seconds fit within i64 range"
+    )]
+    let whole = secs as i64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "fractional seconds (ts - floor(ts)) are in [0, 1), so nanos are in [0, 1e9]"
+    )]
+    let nanos = ((ts - secs) * 1_000_000_000.0).round() as u32;
+    let (adj_secs, adj_nanos) = if nanos >= 1_000_000_000 {
+        (whole + 1, 0)
+    } else {
+        (whole, nanos)
+    };
+    DateTime::from_timestamp(adj_secs, adj_nanos)
+}
 
 /// Current Unix timestamp in seconds as `f64`.
 #[must_use]

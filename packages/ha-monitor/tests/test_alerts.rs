@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use ha_monitor::Severity;
 use ha_monitor::alerts::{
     AlertManager, BenignClearanceTracker, DEFAULT_AUDIT_JOURNAL_MAX_BYTES,
     build_notification_actions,
@@ -18,7 +20,7 @@ use tempfile::tempdir;
 #[allow(clippy::too_many_arguments)]
 fn make_verdict(
     alert: bool,
-    severity: &str,
+    severity: Severity,
     fingerprint: &str,
     title: &str,
     message: &str,
@@ -28,7 +30,7 @@ fn make_verdict(
 ) -> Tier2Verdict {
     Tier2Verdict {
         alert,
-        severity: severity.to_owned(),
+        severity,
         fingerprint: fingerprint.to_owned(),
         title: title.to_owned(),
         message: message.to_owned(),
@@ -50,18 +52,25 @@ async fn cooldown_escalation_and_baseline_note_dedup() {
     let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let sent_clone = Arc::clone(&sent);
     let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
-    let mgr = AlertManager::new(store, root.join("notes.md"), &webhook, None, 3600.0, 10_000)
-        .with_post_fn(Arc::new(move |url, payload, _timeout| {
-            sent_clone
-                .lock()
-                .unwrap()
-                .push((url.to_owned(), payload.clone()));
-            Ok(200)
-        }));
+    let mgr = AlertManager::new(
+        store,
+        root.join("notes.md"),
+        &webhook,
+        None,
+        Duration::from_hours(1),
+        10_000,
+    )
+    .with_post_fn(Arc::new(move |url, payload, _timeout| {
+        sent_clone
+            .lock()
+            .unwrap()
+            .push((url.to_owned(), payload.clone()));
+        Ok(200)
+    }));
 
     let warn = make_verdict(
         true,
-        "warning",
+        Severity::Warning,
         "rack_warm",
         "Rack warm",
         "Closet 1 elevated",
@@ -77,7 +86,7 @@ async fn cooldown_escalation_and_baseline_note_dedup() {
     // Escalation to critical bypasses cooldown.
     let crit = make_verdict(
         true,
-        "critical",
+        Severity::Critical,
         "rack_warm",
         "Rack overheating",
         "Closet 1 at 96F",
@@ -110,7 +119,7 @@ fn journal_retention_prunes_oldest_rows() {
         root.join("notes.md"),
         root.join("missing"),
         None,
-        21_600.0,
+        Duration::from_secs(21_600),
         2,
     );
     mgr.append_journal(&json!({"ts": 1.0, "source": "tier1_watch", "msg": "first"}));
@@ -139,10 +148,10 @@ async fn dynamic_actions_validation_and_learn_baseline() {
         root.join("notes.md"),
         &webhook,
         Some(baseline.clone()),
-        21_600.0,
+        Duration::from_secs(21_600),
         10_000,
     )
-    .with_action_ttl(1800.0)
+    .with_action_ttl(Duration::from_mins(30))
     .with_post_fn(Arc::new(move |_url, payload, _timeout| {
         sent_clone.lock().unwrap().push(payload.clone());
         Ok(200)
@@ -150,7 +159,7 @@ async fn dynamic_actions_validation_and_learn_baseline() {
 
     let verdict = make_verdict(
         true,
-        "warning",
+        Severity::Warning,
         "garage_left_open",
         "Garage left open",
         "Garage door open for 25 minutes while asleep.",
@@ -230,7 +239,7 @@ async fn dynamic_actions_validation_and_learn_baseline() {
 fn build_notification_actions_caps_at_two_proposed() {
     let verdict = make_verdict(
         true,
-        "warning",
+        Severity::Warning,
         "many_lights",
         "Lights left on",
         "Several lights on.",
@@ -275,7 +284,7 @@ async fn suggested_notes_reading_hash_and_info_nudge() {
         root.join("notes.md"),
         &webhook,
         None,
-        21_600.0,
+        Duration::from_secs(21_600),
         10_000,
     )
     .with_post_fn(Arc::new(move |_url, payload, _timeout| {
@@ -430,7 +439,7 @@ fn read_audit_journal_summary_compacts_and_caps_bytes() {
         root.join("notes.md"),
         root.join("missing"),
         None,
-        21_600.0,
+        Duration::from_secs(21_600),
         10_000,
     );
 
@@ -541,7 +550,7 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
         root.join("notes.md"),
         &webhook,
         None,
-        3600.0,
+        Duration::from_secs(3600),
         10_000,
     )
     .with_post_fn(Arc::new(|_, _, _| Ok(200)));
@@ -551,7 +560,7 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
         root.join("notes.md"),
         &webhook,
         None,
-        3600.0,
+        Duration::from_secs(3600),
         10_000,
     )
     .with_post_fn(Arc::new(|_, _, _| Ok(200)));
@@ -559,7 +568,7 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
     // Audit process dispatches an alert and review-notes stores a hash.
     let audit_verdict = make_verdict(
         true,
-        "warning",
+        Severity::Warning,
         "stale_hold",
         "Stale hold",
         "Bypass active for 4h",
@@ -586,7 +595,7 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
     // Daemon dispatches an unrelated alert; audit's state and hash remain intact.
     let other_verdict = make_verdict(
         true,
-        "warning",
+        Severity::Warning,
         "garage_open",
         "Garage open",
         "Open 15m",
@@ -659,7 +668,7 @@ fn legacy_state_and_journal_migrate_once_into_sqlite() {
         root.join("notes.md"),
         root.join("missing"),
         Some(root.join("home-baseline.md")),
-        3600.0,
+        Duration::from_secs(3600),
         10_000,
     );
     assert_eq!(mgr.active_fingerprints(5100.0), vec!["legacy_fp"]);

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Errors produced when loading or validating [`MonitorConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -10,14 +11,14 @@ pub enum ConfigError {
     MissingHaBaseUrl,
     #[error("Unsupported HA_BASE_URL scheme: '{0}'")]
     UnsupportedScheme(String),
-    #[error("Invalid float for {key}: '{value}'")]
+    #[error("Invalid duration seconds for {key}: '{value}'")]
     InvalidFloat { key: &'static str, value: String },
     #[error("Invalid integer for {key}: '{value}'")]
     InvalidInt { key: &'static str, value: String },
 }
 
 /// Runtime configuration for `ha-monitor`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorConfig {
     pub ha_base_url: String,
     pub llama_url: String,
@@ -29,16 +30,16 @@ pub struct MonitorConfig {
     pub audit_model: String,
     pub curator_model: String,
     pub agy_bin: String,
-    pub episode_quiet_seconds: f64,
-    pub episode_max_seconds: f64,
-    pub urgent_flush_seconds: f64,
-    pub watchdog_interval_seconds: f64,
-    pub alert_cooldown_seconds: f64,
-    pub tier2_benign_cooldown_seconds: f64,
-    pub tier2_clearance_ttl_seconds: f64,
-    pub tier1_timeout_seconds: f64,
-    pub tier2_timeout_seconds: f64,
-    pub audit_timeout_seconds: f64,
+    pub episode_quiet: Duration,
+    pub episode_max: Duration,
+    pub urgent_flush: Duration,
+    pub watchdog_interval: Duration,
+    pub alert_cooldown: Duration,
+    pub tier2_benign_cooldown: Duration,
+    pub tier2_clearance_ttl: Duration,
+    pub tier1_timeout: Duration,
+    pub tier2_timeout: Duration,
+    pub audit_timeout: Duration,
     pub journal_max_bytes: u64,
     pub journal_max_rows: usize,
     pub max_saved_transcripts: usize,
@@ -63,16 +64,16 @@ impl MonitorConfig {
             audit_model: "gemini-4-neon-high".to_owned(),
             curator_model: "gemini-4-neon-low".to_owned(),
             agy_bin: "agy".to_owned(),
-            episode_quiet_seconds: 15.0,
-            episode_max_seconds: 45.0,
-            urgent_flush_seconds: 3.0,
-            watchdog_interval_seconds: 300.0,
-            alert_cooldown_seconds: 21_600.0,
-            tier2_benign_cooldown_seconds: 7_200.0,
-            tier2_clearance_ttl_seconds: 21_600.0,
-            tier1_timeout_seconds: 60.0,
-            tier2_timeout_seconds: 180.0,
-            audit_timeout_seconds: 600.0,
+            episode_quiet: Duration::from_secs(15),
+            episode_max: Duration::from_secs(45),
+            urgent_flush: Duration::from_secs(3),
+            watchdog_interval: Duration::from_secs(300),
+            alert_cooldown: Duration::from_secs(21_600),
+            tier2_benign_cooldown: Duration::from_secs(7_200),
+            tier2_clearance_ttl: Duration::from_secs(21_600),
+            tier1_timeout: Duration::from_secs(60),
+            tier2_timeout: Duration::from_secs(180),
+            audit_timeout: Duration::from_secs(600),
             journal_max_bytes: 5 * 1024 * 1024,
             journal_max_rows: 10_000,
             max_saved_transcripts: 100,
@@ -122,7 +123,6 @@ impl MonitorConfig {
             .filter(|h| !h.is_empty())
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
 
-        let invalid_float = |key, value| ConfigError::InvalidFloat { key, value };
         let invalid_int = |key, value| ConfigError::InvalidInt { key, value };
         let env_or = |key, default: &str| get(key).unwrap_or_else(|| default.to_owned());
         let path_or = |key, default: PathBuf| get(key).map_or(default, PathBuf::from);
@@ -144,36 +144,24 @@ impl MonitorConfig {
             audit_model: env_or("AUDIT_MODEL", "gemini-4-neon-high"),
             curator_model: env_or("CURATOR_MODEL", "gemini-4-neon-low"),
             agy_bin: env_or("AGY_BIN", "agy"),
-            episode_quiet_seconds: parse_env(&get, "EPISODE_QUIET_SECONDS", 15.0, invalid_float)?,
-            episode_max_seconds: parse_env(&get, "EPISODE_MAX_SECONDS", 45.0, invalid_float)?,
-            urgent_flush_seconds: parse_env(&get, "URGENT_FLUSH_SECONDS", 3.0, invalid_float)?,
-            watchdog_interval_seconds: parse_env(
-                &get,
-                "WATCHDOG_INTERVAL_SECONDS",
-                300.0,
-                invalid_float,
-            )?,
-            alert_cooldown_seconds: parse_env(
-                &get,
-                "ALERT_COOLDOWN_SECONDS",
-                21_600.0,
-                invalid_float,
-            )?,
-            tier2_benign_cooldown_seconds: parse_env(
+            episode_quiet: parse_duration_secs(&get, "EPISODE_QUIET_SECONDS", 15.0)?,
+            episode_max: parse_duration_secs(&get, "EPISODE_MAX_SECONDS", 45.0)?,
+            urgent_flush: parse_duration_secs(&get, "URGENT_FLUSH_SECONDS", 3.0)?,
+            watchdog_interval: parse_duration_secs(&get, "WATCHDOG_INTERVAL_SECONDS", 300.0)?,
+            alert_cooldown: parse_duration_secs(&get, "ALERT_COOLDOWN_SECONDS", 21_600.0)?,
+            tier2_benign_cooldown: parse_duration_secs(
                 &get,
                 "TIER2_BENIGN_COOLDOWN_SECONDS",
                 7_200.0,
-                invalid_float,
             )?,
-            tier2_clearance_ttl_seconds: parse_env(
+            tier2_clearance_ttl: parse_duration_secs(
                 &get,
                 "TIER2_CLEARANCE_TTL_SECONDS",
                 21_600.0,
-                invalid_float,
             )?,
-            tier1_timeout_seconds: parse_env(&get, "TIER1_TIMEOUT_SECONDS", 60.0, invalid_float)?,
-            tier2_timeout_seconds: parse_env(&get, "TIER2_TIMEOUT_SECONDS", 180.0, invalid_float)?,
-            audit_timeout_seconds: parse_env(&get, "AUDIT_TIMEOUT_SECONDS", 600.0, invalid_float)?,
+            tier1_timeout: parse_duration_secs(&get, "TIER1_TIMEOUT_SECONDS", 60.0)?,
+            tier2_timeout: parse_duration_secs(&get, "TIER2_TIMEOUT_SECONDS", 180.0)?,
+            audit_timeout: parse_duration_secs(&get, "AUDIT_TIMEOUT_SECONDS", 600.0)?,
             journal_max_bytes: parse_env(&get, "JOURNAL_MAX_BYTES", 5 * 1024 * 1024, invalid_int)?,
             journal_max_rows: parse_env(&get, "JOURNAL_MAX_ROWS", 10_000, invalid_int)?,
             max_saved_transcripts: parse_env(&get, "MAX_SAVED_TRANSCRIPTS", 100, invalid_int)?,
@@ -213,6 +201,11 @@ impl MonitorConfig {
     #[must_use]
     pub fn db_file(&self) -> PathBuf {
         self.data_dir().join("ha-monitor.db")
+    }
+
+    #[must_use]
+    pub fn status_socket_file(&self) -> PathBuf {
+        self.data_dir().join("ha-monitor.sock")
     }
 
     #[must_use]
@@ -262,6 +255,24 @@ impl MonitorConfig {
     pub fn monitor_dir(&self) -> &Path {
         &self.monitor_dir
     }
+}
+
+fn parse_duration_secs(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    default_secs: f64,
+) -> Result<Duration, ConfigError> {
+    let Some(raw) = get(key) else {
+        return Ok(Duration::from_secs_f64(default_secs));
+    };
+    let parsed: f64 = raw.trim().parse().map_err(|_| ConfigError::InvalidFloat {
+        key,
+        value: raw.clone(),
+    })?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(ConfigError::InvalidFloat { key, value: raw });
+    }
+    Ok(Duration::from_secs_f64(parsed))
 }
 
 fn parse_env<T: std::str::FromStr>(

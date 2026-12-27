@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Local};
+use chrono::Local;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{entity_domain, entity_object_id, now_unix_secs, truncate_with_ellipsis};
+use crate::{
+    datetime_from_unix_secs, entity_domain, entity_object_id, now_unix_secs, truncate_with_ellipsis,
+};
 
 /// Snapshot of a single Home Assistant entity.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,13 +56,14 @@ impl EntityState {
     }
 }
 
-/// A single state or tracked-attribute transition emitted by [`ShadowState::apply_event`].
+/// Lightweight record of a state or tracked-attribute transition emitted by [`ShadowState::apply_event`].
+///
+/// Does not clone the owning [`EntityState`] so filtered-out updates avoid per-event map/alias clones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateChange {
     pub entity_id: String,
     pub old_state: Option<String>,
     pub new_state: String,
-    pub entity: EntityState,
     pub added: bool,
     pub timestamp: f64,
     pub attribute: String,
@@ -252,12 +255,11 @@ impl ShadowState {
                     .cloned()
                     .unwrap_or_default(),
             };
-            self.entities.insert(entity_id.clone(), entity.clone());
+            self.entities.insert(entity_id.clone(), entity);
             changes.push(StateChange {
                 entity_id: entity_id.clone(),
                 old_state: None,
                 new_state: state,
-                entity,
                 added: true,
                 timestamp: lu,
                 attribute: String::new(),
@@ -339,7 +341,6 @@ impl ShadowState {
                     entity_id: entity_id.clone(),
                     old_state,
                     new_state,
-                    entity: entity.clone(),
                     added: !existed,
                     timestamp: new_updated_at,
                     attribute: String::new(),
@@ -350,7 +351,6 @@ impl ShadowState {
                     entity_id,
                     &prev,
                     &entity.attributes,
-                    &entity,
                     new_updated_at,
                     changes,
                 );
@@ -364,7 +364,6 @@ impl ShadowState {
         entity_id: &str,
         prev_attrs: &Map<String, Value>,
         attrs: &Map<String, Value>,
-        entity: &EntityState,
         new_lu: f64,
         changes: &mut Vec<StateChange>,
     ) {
@@ -396,7 +395,6 @@ impl ShadowState {
                 } else {
                     new_val
                 },
-                entity: entity.clone(),
                 added: false,
                 timestamp: new_lu,
                 attribute: attr.to_owned(),
@@ -713,20 +711,7 @@ fn join_capped(items: &[String], max_items: usize) -> String {
 /// Format a Unix timestamp in seconds using the local timezone.
 #[must_use]
 pub fn format_local_time(ts: f64, fmt: &str) -> String {
-    if !ts.is_finite() {
-        return "?".to_owned();
-    }
-    let secs = ts.floor();
-    #[allow(clippy::cast_possible_truncation)]
-    let whole = secs as i64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let nanos = ((ts - secs) * 1_000_000_000.0).round() as u32;
-    let (adj_secs, adj_nanos) = if nanos >= 1_000_000_000 {
-        (whole + 1, 0)
-    } else {
-        (whole, nanos)
-    };
-    DateTime::from_timestamp(adj_secs, adj_nanos).map_or_else(
+    datetime_from_unix_secs(ts).map_or_else(
         || "?".to_owned(),
         |dt| dt.with_timezone(&Local).format(fmt).to_string(),
     )

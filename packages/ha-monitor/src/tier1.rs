@@ -256,7 +256,7 @@ pub trait Tier1Evaluator: Send + Sync {
     ) -> impl Future<Output = Result<Tier1Verdict, Tier1Error>> + Send;
 }
 
-type PostJsonFn = Arc<dyn Fn(&str, &Value, f64) -> Result<Value, Tier1Error> + Send + Sync>;
+type PostJsonFn = Arc<dyn Fn(&str, &Value, Duration) -> Result<Value, Tier1Error> + Send + Sync>;
 
 #[derive(Debug)]
 struct BaselineCache {
@@ -268,7 +268,7 @@ struct BaselineCache {
 pub struct Tier1Watcher {
     endpoint: String,
     baseline_file: PathBuf,
-    timeout_seconds: f64,
+    timeout: Duration,
     client: reqwest::Client,
     post_fn: Option<PostJsonFn>,
     cache: Mutex<BaselineCache>,
@@ -279,7 +279,7 @@ impl std::fmt::Debug for Tier1Watcher {
         f.debug_struct("Tier1Watcher")
             .field("endpoint", &self.endpoint)
             .field("baseline_file", &self.baseline_file)
-            .field("timeout_seconds", &self.timeout_seconds)
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -288,14 +288,14 @@ impl Tier1Watcher {
     fn create(
         llama_url: &str,
         baseline_file: impl Into<PathBuf>,
-        timeout_seconds: f64,
+        timeout: Duration,
         client: reqwest::Client,
         post_fn: Option<PostJsonFn>,
     ) -> Self {
         Self {
             endpoint: format!("{}/v1/chat/completions", llama_url.trim_end_matches('/')),
             baseline_file: baseline_file.into(),
-            timeout_seconds,
+            timeout,
             client,
             post_fn,
             cache: Mutex::new(BaselineCache {
@@ -313,13 +313,16 @@ impl Tier1Watcher {
     pub fn new(
         llama_url: &str,
         baseline_file: impl Into<PathBuf>,
-        timeout_seconds: f64,
+        timeout: Duration,
     ) -> Result<Self, Tier1Error> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
         Ok(Self::create(
             llama_url,
             baseline_file,
-            timeout_seconds,
-            reqwest::Client::builder().build()?,
+            timeout,
+            client,
             None,
         ))
     }
@@ -329,13 +332,13 @@ impl Tier1Watcher {
     pub fn with_post_fn(
         llama_url: &str,
         baseline_file: impl Into<PathBuf>,
-        timeout_seconds: f64,
-        post_fn: impl Fn(&str, &Value, f64) -> Result<Value, Tier1Error> + Send + Sync + 'static,
+        timeout: Duration,
+        post_fn: impl Fn(&str, &Value, Duration) -> Result<Value, Tier1Error> + Send + Sync + 'static,
     ) -> Self {
         Self::create(
             llama_url,
             baseline_file,
-            timeout_seconds,
+            timeout,
             reqwest::Client::new(),
             Some(Arc::new(post_fn)),
         )
@@ -491,9 +494,9 @@ impl Tier1Watcher {
             recent_clearances,
         );
         let body = if let Some(post_fn) = &self.post_fn {
-            post_fn(&self.endpoint, &payload, self.timeout_seconds)?
+            post_fn(&self.endpoint, &payload, self.timeout)?
         } else {
-            let timeout = Duration::from_secs_f64(self.timeout_seconds.max(0.001));
+            let timeout = self.timeout.max(Duration::from_millis(1));
             let resp = self
                 .client
                 .post(&self.endpoint)

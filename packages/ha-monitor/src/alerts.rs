@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use crate::filter::SemanticEvent;
 use crate::state::{format_local_time, is_truthy, py_value_to_str};
 use crate::storage::{ActiveAlertRecord, BenignClearanceSnapshot, MonitorStore, StorageError};
-use crate::tier2::Tier2Verdict;
+use crate::tier2::{ProposedAction, Tier2Verdict};
 use crate::{
-    entity_domain, lock_unpoisoned, normalize_whitespace, sort_json_value, truncate_chars,
-    truncate_utf8_bytes, truncate_with_ellipsis,
+    Severity, entity_domain, lock_unpoisoned, normalize_whitespace, sort_json_value,
+    truncate_chars, truncate_utf8_bytes, truncate_with_ellipsis,
 };
 
 pub const NEVER_SUPPRESS_DOMAINS: &[&str] = &["lock", "cover", "alarm_control_panel", "alert"];
@@ -49,18 +50,112 @@ pub enum AlertError {
     Storage(#[from] StorageError),
 }
 
-pub(crate) fn is_never_suppress_domain(entity_id: &str) -> bool {
-    NEVER_SUPPRESS_DOMAINS.contains(&entity_domain(entity_id))
+/// Typed journal record written to SQLite.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum JournalEntry<'a> {
+    Tier1Watch {
+        ts: f64,
+        reason: &'a str,
+        note: &'a str,
+        entities: &'a [String],
+        events: Vec<JournalEventRef<'a>>,
+    },
+    Tier1Suppressed {
+        ts: f64,
+        reason: &'a str,
+        entities: &'a [String],
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        in_flight: bool,
+    },
+    Tier1Error {
+        ts: f64,
+        event_count: usize,
+        error: &'a str,
+    },
+    Tier2Escalation {
+        ts: f64,
+        tier1_reason: &'a str,
+        alert: bool,
+        severity: Severity,
+        fingerprint: &'a str,
+        title: &'a str,
+        message: &'a str,
+        evidence: &'a [String],
+        proposed_actions: &'a [ProposedAction],
+        conversation_id: &'a str,
+        saved_transcript: Option<&'a str>,
+        notified: bool,
+        suggested_baseline_note: &'a str,
+    },
+    DeepAudit {
+        ts: f64,
+        alert: bool,
+        severity: Severity,
+        fingerprint: &'a str,
+        title: &'a str,
+        message: &'a str,
+        evidence: &'a [String],
+        conversation_id: &'a str,
+        saved_transcript: Option<&'a str>,
+        notified: bool,
+        suggested_baseline_note: &'a str,
+    },
+    Tier2Error {
+        ts: f64,
+        tier1_reason: &'a str,
+        error: &'a str,
+    },
+    BaselineLearned {
+        ts: f64,
+        fingerprint: &'a str,
+        note: &'a str,
+    },
+    BaselineReview {
+        ts: f64,
+        note_count: usize,
+        conversation_id: &'a str,
+        notified: bool,
+    },
 }
 
-#[must_use]
-pub fn severity_rank(severity: &str) -> u8 {
-    match severity {
-        "info" => 1,
-        "warning" => 2,
-        "critical" => 3,
-        _ => 0,
+#[derive(Debug, Clone, Serialize)]
+pub struct JournalEventRef<'a> {
+    pub entity_id: &'a str,
+    pub kind: &'a str,
+    pub detail: &'a str,
+}
+
+impl JournalEntry<'_> {
+    const fn source_name(&self) -> &'static str {
+        match self {
+            Self::Tier1Watch { .. } => "tier1_watch",
+            Self::Tier1Suppressed { .. } => "tier1_suppressed",
+            Self::Tier1Error { .. } => "tier1_error",
+            Self::Tier2Escalation { .. } => "tier2_escalation",
+            Self::DeepAudit { .. } => "deep_audit",
+            Self::Tier2Error { .. } => "tier2_error",
+            Self::BaselineLearned { .. } => "baseline_learned",
+            Self::BaselineReview { .. } => "baseline_review",
+        }
     }
+
+    const fn timestamp(&self) -> f64 {
+        match self {
+            Self::Tier1Watch { ts, .. }
+            | Self::Tier1Suppressed { ts, .. }
+            | Self::Tier1Error { ts, .. }
+            | Self::Tier2Escalation { ts, .. }
+            | Self::DeepAudit { ts, .. }
+            | Self::Tier2Error { ts, .. }
+            | Self::BaselineLearned { ts, .. }
+            | Self::BaselineReview { ts, .. } => *ts,
+        }
+    }
+}
+
+pub(crate) fn is_never_suppress_domain(entity_id: &str) -> bool {
+    NEVER_SUPPRESS_DOMAINS.contains(&entity_domain(entity_id))
 }
 
 /// Tracks recent Tier-2 benign clearances to feed Tier-1 and stop repeat escalation storms.
@@ -174,19 +269,31 @@ impl BenignClearanceTracker {
         _entities_of_interest: &[String],
         now: f64,
     ) -> bool {
-        self.prune(now);
-        if events.is_empty() || events.iter().any(|ev| ev.urgent) {
-            return false;
-        }
-        let event_entities: HashSet<&str> = events
+        let has_urgent = events.iter().any(|ev| ev.urgent);
+        let entities: Vec<String> = events
             .iter()
             .filter(|ev| !ev.entity_id.is_empty())
-            .map(|ev| ev.entity_id.as_str())
+            .map(|ev| ev.entity_id.clone())
             .collect();
-        !event_entities.is_empty()
-            && event_entities.iter().all(|eid| {
-                !is_never_suppress_domain(eid) && self.entity_cooldowns.contains_key(*eid)
-            })
+        self.is_suppressed_entities(has_urgent, &entities, now)
+    }
+
+    /// Check suppression directly from unique entity IDs and urgency flag without cloning events.
+    pub fn is_suppressed_entities(
+        &mut self,
+        has_urgent: bool,
+        entities: &[String],
+        now: f64,
+    ) -> bool {
+        self.prune(now);
+        if entities.is_empty() || has_urgent {
+            return false;
+        }
+        entities.iter().all(|eid| {
+            !eid.is_empty()
+                && !is_never_suppress_domain(eid)
+                && self.entity_cooldowns.contains_key(eid.as_str())
+        })
     }
 
     pub fn active_notes(&mut self, now: f64) -> Vec<String> {
@@ -445,7 +552,8 @@ fn summarize_journal_line(raw_line: &str) -> String {
 }
 
 /// Injectable webhook delivery callback returning HTTP status code.
-pub type WebhookPostFn = Arc<dyn Fn(&str, &Value, f64) -> Result<u16, AlertError> + Send + Sync>;
+pub type WebhookPostFn =
+    Arc<dyn Fn(&str, &Value, Duration) -> Result<u16, AlertError> + Send + Sync>;
 
 /// Manages SQLite-backed alert cooldowns, journal persistence, baseline notes, and webhook delivery.
 pub struct AlertManager {
@@ -453,10 +561,10 @@ pub struct AlertManager {
     pub suggested_notes_file: PathBuf,
     pub webhook_url_file: PathBuf,
     pub baseline_file: Option<PathBuf>,
-    pub cooldown_seconds: f64,
-    pub action_ttl_seconds: f64,
+    pub cooldown: Duration,
+    pub action_ttl: Duration,
     pub max_journal_rows: usize,
-    pub webhook_timeout_seconds: f64,
+    pub webhook_timeout: Duration,
     client: reqwest::Client,
     post_fn: Option<WebhookPostFn>,
     file_lock: Mutex<()>,
@@ -466,7 +574,7 @@ impl std::fmt::Debug for AlertManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AlertManager")
             .field("suggested_notes_file", &self.suggested_notes_file)
-            .field("cooldown_seconds", &self.cooldown_seconds)
+            .field("cooldown", &self.cooldown)
             .field("max_journal_rows", &self.max_journal_rows)
             .finish_non_exhaustive()
     }
@@ -479,19 +587,23 @@ impl AlertManager {
         suggested_notes_file: impl Into<PathBuf>,
         webhook_url_file: impl Into<PathBuf>,
         baseline_file: Option<PathBuf>,
-        cooldown_seconds: f64,
+        cooldown: Duration,
         max_journal_rows: usize,
     ) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
         Self {
             store,
             suggested_notes_file: suggested_notes_file.into(),
             webhook_url_file: webhook_url_file.into(),
             baseline_file,
-            cooldown_seconds,
-            action_ttl_seconds: 1_800.0,
+            cooldown,
+            action_ttl: Duration::from_mins(30),
             max_journal_rows,
-            webhook_timeout_seconds: 15.0,
-            client: reqwest::Client::new(),
+            webhook_timeout: Duration::from_secs(15),
+            client,
             post_fn: None,
             file_lock: Mutex::new(()),
         }
@@ -509,19 +621,35 @@ impl AlertManager {
     }
 
     #[must_use]
-    pub const fn with_action_ttl(mut self, ttl_seconds: f64) -> Self {
-        self.action_ttl_seconds = ttl_seconds;
+    pub const fn with_action_ttl(mut self, ttl: Duration) -> Self {
+        self.action_ttl = ttl;
         self
     }
 
     #[must_use]
     pub fn active_fingerprints(&self, now: f64) -> Vec<String> {
         self.store
-            .active_fingerprints(now, self.cooldown_seconds)
+            .active_fingerprints(now, self.cooldown.as_secs_f64())
             .unwrap_or_else(|err| {
                 warn!("Failed to read active fingerprints from store: {err}");
                 Vec::new()
             })
+    }
+
+    pub fn append_journal_entry(&self, entry: &JournalEntry<'_>) {
+        match serde_json::to_string(entry) {
+            Ok(payload) => {
+                if let Err(err) = self.store.append_journal(
+                    entry.timestamp(),
+                    entry.source_name(),
+                    &payload,
+                    self.max_journal_rows,
+                ) {
+                    warn!("Failed to append journal row: {err}");
+                }
+            }
+            Err(err) => warn!("Failed to serialize journal entry: {err}"),
+        }
     }
 
     pub fn append_journal(&self, entry: &Value) {
@@ -663,8 +791,7 @@ impl AlertManager {
 
     #[must_use]
     pub fn should_notify(&self, verdict: &Tier2Verdict, now: f64) -> bool {
-        let new_rank = severity_rank(&verdict.severity);
-        if !verdict.alert || new_rank == 0 {
+        if !verdict.alert || !verdict.severity.is_alertable() {
             return false;
         }
         let existing = self
@@ -673,8 +800,8 @@ impl AlertManager {
             .ok()
             .flatten();
         existing.is_none_or(|entry| {
-            new_rank > severity_rank(&entry.severity)
-                || now - entry.last_sent_ts >= self.cooldown_seconds
+            verdict.severity > entry.severity
+                || now - entry.last_sent_ts >= self.cooldown.as_secs_f64()
         })
     }
 
@@ -720,9 +847,9 @@ impl AlertManager {
 
     async fn post_webhook(&self, url: &str, payload: &Value) -> Result<u16, AlertError> {
         if let Some(post_fn) = &self.post_fn {
-            return post_fn(url, payload, self.webhook_timeout_seconds);
+            return post_fn(url, payload, self.webhook_timeout);
         }
-        let timeout = Duration::from_secs_f64(self.webhook_timeout_seconds.max(0.001));
+        let timeout = self.webhook_timeout.max(Duration::from_millis(1));
         let resp = self
             .client
             .post(url)
@@ -780,10 +907,10 @@ impl AlertManager {
             return Ok(false);
         };
         let actions =
-            build_notification_actions(verdict, valid_entities, now, self.action_ttl_seconds);
+            build_notification_actions(verdict, valid_entities, now, self.action_ttl.as_secs_f64());
         let payload = json!({
             "fingerprint": verdict.fingerprint,
-            "severity": verdict.severity,
+            "severity": verdict.severity.as_str(),
             "title": verdict.title,
             "message": verdict.message,
             "evidence": verdict.evidence,
@@ -807,7 +934,7 @@ impl AlertManager {
         };
         let record = ActiveAlertRecord {
             last_sent_ts: now,
-            severity: verdict.severity.clone(),
+            severity: verdict.severity,
             suggested_baseline_note: learned_note.clone(),
             summary: truncate_chars(&verdict.message, 240).to_owned(),
             title: verdict.title.clone(),
