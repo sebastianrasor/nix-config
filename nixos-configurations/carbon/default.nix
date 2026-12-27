@@ -78,6 +78,7 @@
       publicKey = "o16hcIqhoWUYUxdQzmhpygf/5noF9ovkn1McQmPICFA=";
     };
     www-sebastianrasor-com.enable = true;
+    wyoming.enable = true;
   };
 
   imports = [
