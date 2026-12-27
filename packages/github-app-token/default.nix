@@ -1,7 +1,6 @@
 {
   cargo,
   craneLib,
-  openssl,
   rustc,
   writeShellApplication,
 }:
@@ -16,7 +15,6 @@ let
   packageArgs = {
     inherit src cargoArtifacts;
     strictDeps = true;
-    nativeCheckInputs = [ openssl ];
   };
 
   updateScript = writeShellApplication {

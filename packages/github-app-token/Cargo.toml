@@ -18,16 +18,22 @@ pedantic = "warn"
 nursery = "warn"
 
 [dependencies]
-base64 = "0.23"
-clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+aws-lc-rs = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+fs-err = "3"
 hex = "0.4"
-jiff = { version = "1", default-features = false, features = ["std"] }
-pem = "4"
-ring = "0.17"
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 rustix = { version = "1", features = ["process"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+shellexpand = { version = "3", default-features = false, features = ["base-0", "tilde", "path"] }
 tempfile = "3"
-thiserror = "2"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+
+[dev-dependencies]
+mockito = "1"
+pem = "4"
+pkcs8 = "0.10"
