@@ -245,7 +245,11 @@ let
 
   ghWrapped = pkgs.writeShellApplication {
     name = "gh";
-    runtimeInputs = [ pkgs.github-app-token ];
+    runtimeInputs = [
+      pkgs.gawk
+      pkgs.github-app-token
+      pkgs.jujutsu
+    ];
     text = ''
       if [ -z "''${GH_TOKEN:-}" ] && [ -z "''${GITHUB_TOKEN:-}" ]; then
         token="$(github-app-token token --optional --config-dir ${lib.escapeShellArg cfg.githubApp.configDir})" || true
@@ -253,9 +257,78 @@ let
           export GH_TOKEN="$token"
         fi
       fi
+      if [ -z "''${GH_REPO:-}" ]; then
+        has_repo_arg=0
+        for arg in "$@"; do
+          case "$arg" in
+            -R|--repo|--repo=*) has_repo_arg=1; break ;;
+          esac
+        done
+        if [ "$has_repo_arg" -eq 0 ] && ! [ -e .git ]; then
+          if jj_root="$(jj --no-pager root 2>/dev/null)" && [ ! -e "$jj_root/.git" ]; then
+            origin_url="$(jj --no-pager git remote list 2>/dev/null | awk '$1 == "origin" { print $2; exit }')"
+            case "$origin_url" in
+              https://github.com/*)
+                repo_slug="''${origin_url#https://github.com/}"
+                repo_slug="''${repo_slug%.git}"
+                if [ -n "$repo_slug" ]; then
+                  export GH_REPO="$repo_slug"
+                fi
+                ;;
+              git@github.com:*)
+                repo_slug="''${origin_url#git@github.com:}"
+                repo_slug="''${repo_slug%.git}"
+                if [ -n "$repo_slug" ]; then
+                  export GH_REPO="$repo_slug"
+                fi
+                ;;
+            esac
+          fi
+        fi
+      fi
       exec ${lib.getExe pkgs.gh} "$@"
     '';
   };
+
+  hooksConfigFile = pkgs.writeText "antigravity-hooks.json" (
+    builtins.toJSON {
+      agy-ws-pool = {
+        SessionStart = [
+          {
+            type = "command";
+            command = "${lib.getExe pkgs.agy-ws} hook";
+            timeout = 10;
+          }
+        ];
+        PreInvocation = [
+          {
+            type = "command";
+            command = "${lib.getExe pkgs.agy-ws} hook";
+            timeout = 10;
+          }
+        ];
+        PreToolUse = [
+          {
+            matcher = "write_file|edit_file|run_command";
+            hooks = [
+              {
+                type = "command";
+                command = "${lib.getExe pkgs.agy-ws} hook";
+                timeout = 10;
+              }
+            ];
+          }
+        ];
+        Stop = [
+          {
+            type = "command";
+            command = "${lib.getExe pkgs.agy-ws} hook";
+            timeout = 10;
+          }
+        ];
+      };
+    }
+  );
 
   githubPrRuleFile = pkgs.writeText "github-pr-workflow.md" ''
     ---
@@ -264,6 +337,7 @@ let
     ---
 
     When proposing changes in a GitHub repository from this sandbox:
+    - If your project root is `/var/lib/antigravity/home/workspace`, never edit or run mutating `jj` commands inside the shared canonical checkout (`/var/lib/antigravity/home/workspace/<repo>`). Before editing a `jj` repository, claim an isolated pooled workspace with `agy-ws claim <repo> --conv <conversation-id>`, run all edits and `jj` commands inside the returned directory, and after parking `@` on `main@origin`, release it with `agy-ws release <repo> --conv <conversation-id>`.
     - Fetch `origin` (`jj --no-pager git fetch --remote origin`) and base your work directly on `main@origin`. Tracking `${cfg.githubApp.branchPrefix}*` bookmarks lets `jj git fetch --remote origin` automatically delete merged local bookmarks once GitHub deletes the remote branches; forget any remaining stale local `${cfg.githubApp.branchPrefix}*` bookmarks whose PRs are already merged or closed.
     - Keep every pull request strictly **1 commit** with a bookmark prefixed with `${cfg.githubApp.branchPrefix}`:
       - **Single logical change:** create 1 commit atop `main@origin` on `${cfg.githubApp.branchPrefix}<short-topic>`, push it with `jj --no-pager git push --remote origin --bookmark <bookmark>`, and open a PR with `gh pr create --base main --head <bookmark> --title "..." --body "..."`.
@@ -860,6 +934,7 @@ in
               "d /var/lib/antigravity/home/.gemini/config 0700 antigravity antigravity -"
               "L+ /var/lib/antigravity/home/.config/jj/config.toml - - - - ${jjConfigFile}"
               "L+ /var/lib/antigravity/home/.gemini/antigravity-cli/settings.json - - - - ${antigravitySettingsFile}"
+              "L+ /var/lib/antigravity/home/.gemini/config/hooks.json - - - - ${hooksConfigFile}"
             ]
             ++ lib.optionals (cfg.mcpServers != { }) [
               "L+ /var/lib/antigravity/home/.gemini/config/mcp_config.json - - - - ${mcpConfigFile}"
@@ -963,6 +1038,7 @@ in
             systemPackages =
               with pkgs;
               [
+                agy-ws
                 antigravity-cli
                 curl
                 git
