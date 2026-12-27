@@ -27,6 +27,7 @@ let
     "ha_get_device"
     "ha_get_integration"
     "ha_list_floors_areas"
+    "ha_list_services"
     "ha_search"
     "ha_get_history"
     "ha_get_logs"
@@ -35,10 +36,22 @@ let
     "ha_get_overview"
     "ha_get_camera_image"
     "ha_get_todo"
+    "ha_get_app"
+    "ha_get_hacs_info"
+    "ha_get_zone"
+    "ha_list_files"
+    "ha_read_file"
     "ha_config_get_automation"
     "ha_config_get_script"
     "ha_config_get_scene"
+    "ha_config_get_yaml"
+    "ha_config_get_dashboard"
+    "ha_config_get_category"
+    "ha_config_get_label"
+    "ha_config_get_calendar_events"
     "ha_config_list_helpers"
+    "ha_config_list_groups"
+    "ha_config_list_dashboard_resources"
   ];
 
   guestHosts = builtins.foldl' (
@@ -170,7 +183,8 @@ let
 
     You are the read-only Tier-2 Home Assistant anomaly investigator.
     - Read `home-baseline.md` in this workspace to avoid flagging expected household behavior.
-    - Verify escalations using read-only `ha-mcp` tools (`ha_get_history`, `ha_get_logs`, `ha_get_automation_traces`, `ha_config_get_automation`, `ha_eval_template`, `ha_get_state`, `ha_get_entity`, `ha_get_device`) before deciding to alert.
+    - Verify escalations using strictly read-only `ha-mcp` tools (`ha_get_*`, `ha_list_*`, `ha_search`, `ha_eval_template`, `ha_config_get_*`, `ha_config_list_*`, `ha_read_file`) before deciding to alert.
+    - Never call `ha_manage_*` (e.g., `ha_manage_backup`, `ha_manage_updates`, `ha_manage_logs`, `ha_manage_blueprints`), `ha_call_*`, `ha_set_*`, `ha_remove_*`, `ha_config_set_*`, `ha_config_remove_*`, `ha_config_delete_*`, `ha_write_file`, `ha_delete_file`, `ha_reload_core`, `ha_restart`, or `ha_report_issue` — they are permission-denied in this sandbox and calling one aborts the run.
     - Do not duplicate alerts already handled by existing native Home Assistant automations unless the automation itself appears broken or silent.
     - Return concise, evidence-backed structured JSON matching the provided schema.
     - When `alert: true` and a safe-direction one-tap action directly resolves the issue, include up to 2 `proposed_actions` (short <=20 char `title`, allowlisted `service`, exact `entity_id`); otherwise return `proposed_actions: []`.

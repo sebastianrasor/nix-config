@@ -27,6 +27,7 @@ READONLY_MCP_TOOLS = [
     "ha_get_device",
     "ha_get_integration",
     "ha_list_floors_areas",
+    "ha_list_services",
     "ha_search",
     "ha_get_history",
     "ha_get_logs",
@@ -35,10 +36,22 @@ READONLY_MCP_TOOLS = [
     "ha_get_overview",
     "ha_get_camera_image",
     "ha_get_todo",
+    "ha_get_app",
+    "ha_get_hacs_info",
+    "ha_get_zone",
+    "ha_list_files",
+    "ha_read_file",
     "ha_config_get_automation",
     "ha_config_get_script",
     "ha_config_get_scene",
+    "ha_config_get_yaml",
+    "ha_config_get_dashboard",
+    "ha_config_get_category",
+    "ha_config_get_label",
+    "ha_config_get_calendar_events",
     "ha_config_list_helpers",
+    "ha_config_list_groups",
+    "ha_config_list_dashboard_resources",
 ]
 
 EAGER_MCP_TOOLS = (
@@ -339,6 +352,7 @@ class Tier2Investigator:
             "First read `home-baseline.md` if needed, then verify using read-only ha-mcp tools "
             "(ha_get_history, ha_get_logs, ha_get_automation_traces, ha_config_get_automation, ha_eval_template, ha_get_state, "
             "ha_get_entity, ha_get_device). "
+            "Only call strictly read-only ha-mcp tools (ha_get_*, ha_list_*, ha_search, ha_eval_template, ha_config_get_*, ha_config_list_*, ha_read_file); never call ha_manage_* or mutating tools (they are permission-denied and abort the run). "
             "If this turns out to be benign or expected, set alert=false, severity='none', "
             "proposed_actions=[], and propose a concise one-line `suggested_baseline_note` so Tier 1 stops escalating it (for autonomous, thermostatic, or scheduled systems, state them as state-independent — do NOT qualify them with 'while Asleep', 'while Awake', or time of day).\n"
             "When alert=true, you may include up to 2 `proposed_actions` (short <=20 char `title`, "
@@ -366,6 +380,7 @@ class Tier2Investigator:
             "Read `home-baseline.md`, inspect `ha_get_logs(source='system')`, "
             "`ha_get_logs(source='error_log', structured=True)`, and relevant 7-day trends via "
             "`ha_get_history(source='statistics', ...)`, and review the recent Tier-1 watch journal below.\n"
+            "Only call strictly read-only ha-mcp tools (ha_get_*, ha_list_*, ha_search, ha_eval_template, ha_config_get_*, ha_config_list_*, ha_read_file); never call ha_manage_* (e.g. ha_manage_backup, ha_manage_updates) or any mutating tool, as they are permission-denied and abort this run.\n"
             "Look for slow-burn anomalies, repeating integration errors, sensor drift/flatlines, "
             "unusual energy creep, or automation gaps that haven't been automated yet.\n"
             "Set alert=true (severity='info' for digest/recommendations, 'warning' for real issues needing attention) "

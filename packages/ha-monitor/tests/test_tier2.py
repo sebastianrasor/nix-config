@@ -51,13 +51,34 @@ class Tier2Test(unittest.TestCase):
             self.assertEqual(
                 set(ha["tools"].keys()), set(EAGER_MCP_TOOLS)
             )
-            self.assertNotIn("ha_call_service", ha["enabledTools"])
-            self.assertNotIn("ha_config_set_automation", ha["enabledTools"])
+            for denied in (
+                "ha_call_service",
+                "ha_config_set_automation",
+                "ha_manage_backup",
+                "ha_manage_updates",
+                "ha_write_file",
+                "ha_delete_file",
+                "ha_report_issue",
+            ):
+                self.assertNotIn(denied, ha["enabledTools"])
             for tool in (
+                "ha_list_services",
                 "ha_config_get_automation",
                 "ha_config_get_script",
                 "ha_config_get_scene",
+                "ha_config_get_yaml",
+                "ha_config_get_dashboard",
+                "ha_config_get_category",
+                "ha_config_get_label",
+                "ha_config_get_calendar_events",
                 "ha_config_list_helpers",
+                "ha_config_list_groups",
+                "ha_config_list_dashboard_resources",
+                "ha_get_app",
+                "ha_get_hacs_info",
+                "ha_get_zone",
+                "ha_list_files",
+                "ha_read_file",
             ):
                 self.assertIn(tool, ha["enabledTools"])
 
@@ -136,6 +157,7 @@ class Tier2Test(unittest.TestCase):
             prompt_text = captured_cmd[captured_cmd.index("-p") + 1]
             self.assertIn("state-independent", prompt_text)
             self.assertIn("while Asleep", prompt_text)
+            self.assertIn("never call ha_manage_*", prompt_text)
 
     def test_parse_agy_output_error_raises(self) -> None:
         with self.assertRaises(RuntimeError):
@@ -279,6 +301,7 @@ class Tier2Test(unittest.TestCase):
             )
 
         self.assertEqual(len(captured), 2)
+        self.assertIn("never call ha_manage_*", captured[0])
         for prompt_arg in captured:
             self.assertLessEqual(len(prompt_arg.encode("utf-8")), MAX_ARGV_PROMPT_BYTES)
             self.assertTrue(
