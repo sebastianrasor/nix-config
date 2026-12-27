@@ -15,6 +15,7 @@ class EntityState:
     attributes: dict[str, Any] = field(default_factory=dict)
     last_changed: float = 0.0
     last_updated: float = 0.0
+    aliases: tuple[str, ...] = ()
 
     @property
     def domain(self) -> str:
@@ -62,16 +63,40 @@ def _short_label(entity_id: str, strip_suffixes: tuple[str, ...] = ()) -> str:
     return obj_id
 
 
+def _compact_primary_alias(
+    aliases: tuple[str, ...],
+    strip_suffixes: tuple[str, ...] = (),
+    max_len: int = 48,
+) -> str:
+    if not aliases:
+        return ""
+    text = aliases[0].strip()
+    for suffix in strip_suffixes:
+        if text.endswith(suffix) and len(text) > len(suffix):
+            text = text[: -len(suffix)].rstrip()
+            break
+    if len(text) > max_len:
+        return text[: max_len - 3].rstrip() + "..."
+    return text
+
+
 class ShadowState:
     """Maintains a live mirror of Home Assistant entities from compressed diffs."""
 
     def __init__(self) -> None:
         self.entities: dict[str, EntityState] = {}
+        self.entity_aliases: dict[str, tuple[str, ...]] = {}
         self._hvac_last_active: dict[str, tuple[str, float]] = {}
 
     def reset(self) -> None:
         self.entities.clear()
         self._hvac_last_active.clear()
+
+    def set_aliases(self, aliases: dict[str, tuple[str, ...]]) -> None:
+        """Replace known entity registry aliases and update existing entities in place."""
+        self.entity_aliases = dict(aliases)
+        for eid, entity in self.entities.items():
+            entity.aliases = self.entity_aliases.get(eid, ())
 
     def apply_event(
         self, event: dict[str, Any], now: float | None = None
@@ -93,6 +118,7 @@ class ShadowState:
                     attributes=dict(attrs) if isinstance(attrs, dict) else {},
                     last_changed=lc,
                     last_updated=lu,
+                    aliases=self.entity_aliases.get(entity_id, ()),
                 )
                 self.entities[entity_id] = entity
                 changes.append(
@@ -158,6 +184,7 @@ class ShadowState:
                     attributes=attrs,
                     last_changed=new_lc,
                     last_updated=new_lu,
+                    aliases=self.entity_aliases.get(entity_id, ()),
                 )
                 self.entities[entity_id] = entity
                 if old_state != new_state:
@@ -351,7 +378,12 @@ class ShadowState:
                         try:
                             val = float(st)
                             label = _short_label(
-                                eid, ("_temp_hmd_sensor_temperature", "_temperature")
+                                eid,
+                                (
+                                    "_climate_sensor_temperature",
+                                    "_temp_hmd_sensor_temperature",
+                                    "_temperature",
+                                ),
                             )
                             temps.append(f"{label}={val:.1f}{e.unit}")
                         except ValueError:
@@ -361,7 +393,9 @@ class ShadowState:
                         watts = float(st)
                         if watts >= 10.0:
                             label = _short_label(eid, ("_power_top", "_power"))
-                            power_readings.append((watts, f"{label}={watts:.0f}W"))
+                            primary = _compact_primary_alias(e.aliases, (" Power",))
+                            display = f"{label}({primary})" if primary else label
+                            power_readings.append((watts, f"{display}={watts:.0f}W"))
                     except ValueError:
                         pass
 

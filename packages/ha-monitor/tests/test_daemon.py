@@ -81,15 +81,15 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             cfg = _make_config(root)
             shadow = ShadowState()
-            shadow.entities["sensor.garage_emporia_vue_3_ct_clamp_11_power"] = EntityState(
-                entity_id="sensor.garage_emporia_vue_3_ct_clamp_11_power",
+            shadow.entities["sensor.garage_power_monitor_ct_clamp_11_power"] = EntityState(
+                entity_id="sensor.garage_power_monitor_ct_clamp_11_power",
                 state="60.0",
             )
             t1_verdict = Tier1Verdict(
                 action="escalate",
                 reason="Test escalation",
                 note="Investigate",
-                entities_of_interest=["sensor.garage_emporia_vue_3_ct_clamp_11_power"],
+                entities_of_interest=["sensor.garage_power_monitor_ct_clamp_11_power"],
             )
             tier1 = _StubTier1(t1_verdict)
             tier2 = _BlockingTier2()
@@ -107,7 +107,7 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
 
             ev_non_urgent = SemanticEvent(
                 timestamp=100.0,
-                entity_id="sensor.garage_emporia_vue_3_ct_clamp_11_power",
+                entity_id="sensor.garage_power_monitor_ct_clamp_11_power",
                 friendly_name="CT Clamp 11",
                 kind="state_change",
                 old_state="8",
@@ -164,7 +164,7 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
             # Urgent event for the same entity bypasses in-flight suppression.
             ev_urgent = SemanticEvent(
                 timestamp=106.0,
-                entity_id="sensor.garage_emporia_vue_3_ct_clamp_11_power",
+                entity_id="sensor.garage_power_monitor_ct_clamp_11_power",
                 friendly_name="CT Clamp 11",
                 kind="state_change",
                 old_state="200",

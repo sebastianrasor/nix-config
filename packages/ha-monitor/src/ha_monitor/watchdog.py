@@ -74,6 +74,7 @@ class SyntheticWatchdog:
                                 new_state=st,
                                 detail=f"open for {elapsed_changed / 60:.0f} min",
                                 urgent=True,
+                                aliases=entity.aliases,
                             )
                         )
                 elif (
@@ -95,6 +96,7 @@ class SyntheticWatchdog:
                                 new_state=st,
                                 detail=f"window open {elapsed_changed / 60:.0f} min while HVAC active",
                                 urgent=False,
+                                aliases=entity.aliases,
                             )
                         )
 
@@ -113,6 +115,7 @@ class SyntheticWatchdog:
                                 new_state=st,
                                 detail=f"garage door open for {elapsed_changed / 60:.0f} min",
                                 urgent=True,
+                                aliases=entity.aliases,
                             )
                         )
 
@@ -130,6 +133,7 @@ class SyntheticWatchdog:
                             new_state=st,
                             detail=f"stuck in error for {elapsed_changed / 60:.0f} min",
                             urgent=False,
+                            aliases=entity.aliases,
                         )
                     )
 
@@ -152,6 +156,7 @@ class SyntheticWatchdog:
                             new_state=st,
                             detail=f"running for {elapsed_changed / 3600:.1f} h",
                             urgent=False,
+                            aliases=entity.aliases,
                         )
                     )
 
@@ -177,6 +182,7 @@ class SyntheticWatchdog:
                                     new_state=st,
                                     detail=f"humidity {hum:.1f}% above {self.humidity_threshold:.0f}% for {(now - since) / 60:.0f} min",
                                     urgent=False,
+                                    aliases=entity.aliases,
                                 )
                             )
                 else:
@@ -206,6 +212,7 @@ class SyntheticWatchdog:
                             new_state=st,
                             detail=f"unchanged at {st}{entity.unit} for {elapsed_updated / 3600:.1f} h",
                             urgent=False,
+                            aliases=entity.aliases,
                         )
                     )
 

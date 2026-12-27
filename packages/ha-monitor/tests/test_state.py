@@ -107,6 +107,15 @@ class ShadowStateTest(unittest.TestCase):
                         },
                         "lc": 1.0,
                     },
+                    "sensor.bedroom_1_climate_sensor_temperature": {
+                        "s": "70.4",
+                        "a": {
+                            "device_class": "temperature",
+                            "unit_of_measurement": "°F",
+                            "friendly_name": "Climate Sensor Temperature",
+                        },
+                        "lc": 1.0,
+                    },
                     "sensor.closet_1_outlet_power_top": {
                         "s": "263.3",
                         "a": {"device_class": "power", "friendly_name": "Outlet Power (top)"},
@@ -122,7 +131,92 @@ class ShadowStateTest(unittest.TestCase):
         self.assertIn("hvac_action=heating", summary)
         self.assertIn("kitchen_back_door_sensor", summary)
         self.assertIn("bathroom_1=68.1°F", summary)
+        self.assertIn("bedroom_1=70.4°F", summary)
         self.assertIn("closet_1_outlet=263W", summary)
+
+    def test_aliases_persist_across_reset_update_live_and_format_top_power(self) -> None:
+        shadow = ShadowState()
+        shadow.set_aliases(
+            {
+                "sensor.garage_power_monitor_ct_clamp_10_power": (
+                    "Bedroom 1, Closet 1 Receptacles Power",
+                    "Breaker 32 Power",
+                ),
+                "sensor.garage_power_monitor_ct_clamp_5_power": (
+                    "Back Porch, Bedroom 2, Bedroom 3, Bathroom 2, Hallway 2, Kitchen, Living Room Lights Power",
+                ),
+            }
+        )
+        # Reconnect reset() must preserve cached entity_aliases.
+        shadow.reset()
+        shadow.apply_event(
+            {
+                "a": {
+                    "sensor.garage_power_monitor_ct_clamp_10_power": {
+                        "s": "287.4",
+                        "a": {"device_class": "power", "friendly_name": "Power Monitor CT Clamp 10 Power"},
+                        "lc": 10.0,
+                    },
+                    "sensor.garage_power_monitor_ct_clamp_5_power": {
+                        "s": "120.0",
+                        "a": {"device_class": "power", "friendly_name": "Power Monitor CT Clamp 5 Power"},
+                        "lc": 10.0,
+                    },
+                    "sensor.closet_1_rack_outlet_power_top": {
+                        "s": "263.3",
+                        "a": {"device_class": "power", "friendly_name": "Rack Outlet Power (top)"},
+                        "lc": 10.0,
+                    },
+                }
+            },
+            now=10.0,
+        )
+        self.assertEqual(
+            shadow.entities["sensor.garage_power_monitor_ct_clamp_10_power"].aliases,
+            ("Bedroom 1, Closet 1 Receptacles Power", "Breaker 32 Power"),
+        )
+        summary = shadow.build_context_summary(20.0)
+        self.assertIn(
+            "garage_power_monitor_ct_clamp_10(Bedroom 1, Closet 1 Receptacles)=287W",
+            summary,
+        )
+        self.assertIn(
+            "garage_power_monitor_ct_clamp_5(Back Porch, Bedroom 2, Bedroom 3, Bathroom 2,...)=120W",
+            summary,
+        )
+        self.assertIn("closet_1_rack_outlet=263W", summary)
+
+        # Updating state preserves aliases; live set_aliases updates existing entities in place.
+        shadow.apply_event(
+            {
+                "c": {
+                    "sensor.garage_power_monitor_ct_clamp_10_power": {
+                        "+": {"s": "301.0"}
+                    }
+                }
+            },
+            now=25.0,
+        )
+        self.assertEqual(
+            shadow.entities["sensor.garage_power_monitor_ct_clamp_10_power"].aliases,
+            ("Bedroom 1, Closet 1 Receptacles Power", "Breaker 32 Power"),
+        )
+        shadow.set_aliases(
+            {
+                "sensor.garage_power_monitor_ct_clamp_10_power": ("Homelab Rack Power",),
+            }
+        )
+        self.assertEqual(
+            shadow.entities["sensor.garage_power_monitor_ct_clamp_10_power"].aliases,
+            ("Homelab Rack Power",),
+        )
+        self.assertEqual(
+            shadow.entities["sensor.garage_power_monitor_ct_clamp_5_power"].aliases,
+            (),
+        )
+        updated_summary = shadow.build_context_summary(30.0)
+        self.assertIn("garage_power_monitor_ct_clamp_10(Homelab Rack)=301W", updated_summary)
+        self.assertIn("garage_power_monitor_ct_clamp_5=120W", updated_summary)
 
     def test_climate_attribute_transitions_stopped_heating_desk_and_reset(self) -> None:
         shadow = ShadowState()

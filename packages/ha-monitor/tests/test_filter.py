@@ -18,6 +18,7 @@ def _change(
     added: bool = False,
     ts: float = 100.0,
     attribute: str = "",
+    aliases: tuple[str, ...] = (),
 ) -> StateChange:
     attrs = {"friendly_name": entity_id}
     if device_class:
@@ -30,6 +31,7 @@ def _change(
         attributes=attrs,
         last_changed=ts,
         last_updated=ts,
+        aliases=aliases,
     )
     return StateChange(
         entity_id=entity_id,
@@ -73,12 +75,12 @@ class TelemetryFilterTest(unittest.TestCase):
             "sensor.kitchen_microwave_plug_voltage",
             "binary_sensor.living_room_front_door_sensor_bypassable",
             "binary_sensor.bedroom_1_bed_presence_bed_occupied_left_fast",
-            "sensor.garage_emporia_vue_3_ct_clamp_12_opposite_phase_power",
+            "sensor.garage_power_monitor_ct_clamp_12_opposite_phase_power",
         ):
             self.assertIsNone(self.f.process(_change(eid, "off", "on"), self.awake_home))
 
     def test_keeps_emporia_phase_voltage_with_deadband(self) -> None:
-        eid = "sensor.garage_emporia_vue_3_phase_a_voltage"
+        eid = "sensor.garage_power_monitor_phase_a_voltage"
         self.assertIsNone(
             self.f.process(_change(eid, None, "124.0", device_class="voltage", unit="V", added=True), self.awake_home)
         )
@@ -107,33 +109,39 @@ class TelemetryFilterTest(unittest.TestCase):
         self.assertIsNotNone(ev2)
 
         # Emporia main power uses 500W deadband (and 200W active threshold).
-        main_eid = "sensor.garage_emporia_vue_3_total_power"
-        self.f.process(_change(main_eid, None, "10.0", device_class="power", unit="W", added=True), self.awake_home)
-        self.assertIsNone(
-            self.f.process(_change(main_eid, "10.0", "40.0", device_class="power", unit="W"), self.awake_home)
-        )
-        main_ev = self.f.process(_change(main_eid, "40.0", "220.0", device_class="power", unit="W"), self.awake_home)
-        self.assertIsNotNone(main_ev)
-        # Delta < 500W inside active band suppressed.
-        self.assertIsNone(
-            self.f.process(_change(main_eid, "220.0", "650.0", device_class="power", unit="W"), self.awake_home)
-        )
-        # Delta >= 500W from last emitted (220W) emits rounded watts.
-        main_ev2 = self.f.process(_change(main_eid, "650.0", "750.4", device_class="power", unit="W"), self.awake_home)
-        self.assertIsNotNone(main_ev2)
-        self.assertEqual(main_ev2.detail, "650W -> 750W")
+        for main_eid in (
+            "sensor.garage_power_monitor_total_power",
+            "sensor.garage_power_monitor_phase_a_power",
+        ):
+            f_main = TelemetryFilter()
+            f_main.process(_change(main_eid, None, "10.0", device_class="power", unit="W", added=True), self.awake_home)
+            self.assertIsNone(
+                f_main.process(_change(main_eid, "10.0", "40.0", device_class="power", unit="W"), self.awake_home)
+            )
+            main_ev = f_main.process(_change(main_eid, "40.0", "220.0", device_class="power", unit="W"), self.awake_home)
+            self.assertIsNotNone(main_ev)
+            # Delta < 500W inside active band suppressed.
+            self.assertIsNone(
+                f_main.process(_change(main_eid, "220.0", "650.0", device_class="power", unit="W"), self.awake_home)
+            )
+            # Delta >= 500W from last emitted (220W) emits rounded watts.
+            main_ev2 = f_main.process(_change(main_eid, "650.0", "750.4", device_class="power", unit="W"), self.awake_home)
+            self.assertIsNotNone(main_ev2)
+            self.assertEqual(main_ev2.detail, "650W -> 750W")
 
         # Emporia branch CT and fridge plugs use 150W deadband with no 15W crossing noise.
-        ct11 = "sensor.garage_emporia_vue_3_ct_clamp_11_power"
-        self.f.process(_change(ct11, None, "7.0", device_class="power", unit="W", added=True), self.awake_home)
+        ct11 = "sensor.garage_power_monitor_ct_clamp_11_power"
+        ct11_aliases = ("Bedroom 2, Bedroom 3 Receptacles Power", "Breaker 33 Power")
+        self.f.process(_change(ct11, None, "7.0", device_class="power", unit="W", added=True, aliases=ct11_aliases), self.awake_home)
         self.assertIsNone(
-            self.f.process(_change(ct11, "7.0", "61.37", device_class="power", unit="W"), self.awake_home)
+            self.f.process(_change(ct11, "7.0", "61.37", device_class="power", unit="W", aliases=ct11_aliases), self.awake_home)
         )
-        ct11_ev = self.f.process(_change(ct11, "61.37", "160.2", device_class="power", unit="W"), self.awake_home)
+        ct11_ev = self.f.process(_change(ct11, "61.37", "160.2", device_class="power", unit="W", aliases=ct11_aliases), self.awake_home)
         self.assertIsNotNone(ct11_ev)
         self.assertEqual(ct11_ev.detail, "61W -> 160W")
+        self.assertEqual(ct11_ev.aliases, ct11_aliases)
         # Small drop <150W down below 10W rounds cleanly when emitted via large delta.
-        ct11_ev2 = self.f.process(_change(ct11, "160.2", "7.91", device_class="power", unit="W"), self.awake_home)
+        ct11_ev2 = self.f.process(_change(ct11, "160.2", "7.91", device_class="power", unit="W", aliases=ct11_aliases), self.awake_home)
         self.assertIsNotNone(ct11_ev2)
         self.assertEqual(ct11_ev2.detail, "160W -> 7.9W")
 
@@ -150,12 +158,21 @@ class TelemetryFilterTest(unittest.TestCase):
         known = {
             "binary_sensor.kitchen_motion_sensor_occupancy",
             "binary_sensor.kitchen_motion_sensor_filtered",
+            "binary_sensor.bedroom_1_motion_sensor_occupancy",
+            "binary_sensor.bedroom_1_motion_sensor_occupancy_filtered",
             "binary_sensor.living_room_motion_sensor_occupancy",
         }
-        # Raw occupancy suppressed when _filtered twin exists, except on fault transitions.
+        # Raw occupancy suppressed when _filtered or _occupancy_filtered twin exists, except on fault transitions.
         self.assertIsNone(
             self.f.process(
                 _change("binary_sensor.kitchen_motion_sensor_occupancy", "off", "on", device_class="motion"),
+                self.asleep_home,
+                known_entities=known,
+            )
+        )
+        self.assertIsNone(
+            self.f.process(
+                _change("binary_sensor.bedroom_1_motion_sensor_occupancy", "off", "on", device_class="motion"),
                 self.asleep_home,
                 known_entities=known,
             )
@@ -216,7 +233,7 @@ class TelemetryFilterTest(unittest.TestCase):
             f = TelemetryFilter()
             p_ev = f.process(
                 _change(
-                    "sensor.garage_emporia_vue_3_total_power",
+                    "sensor.garage_power_monitor_total_power",
                     "400.0",
                     str(950.0 + idx * 10),
                     device_class="power",

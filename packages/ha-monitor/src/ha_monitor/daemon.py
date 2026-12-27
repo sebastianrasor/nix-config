@@ -359,6 +359,10 @@ async def run_daemon(config: MonitorConfig) -> None:
         except NotImplementedError:
             pass
 
+    async def on_aliases(aliases: dict[str, tuple[str, ...]]) -> None:
+        shadow.set_aliases(aliases)
+        logger.info("Loaded entity registry aliases for %d entities", len(aliases))
+
     async def on_event(event: dict[str, Any], is_initial: bool) -> None:
         now = time.time()
         if is_initial:
@@ -448,6 +452,7 @@ async def run_daemon(config: MonitorConfig) -> None:
                 token=token,
                 on_event=on_event,
                 stop_event=stop_event,
+                on_aliases=on_aliases,
             )
         ),
         asyncio.create_task(scheduler_task()),

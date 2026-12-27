@@ -90,27 +90,28 @@ class SemanticEvent:
     new_state: str
     detail: str = ""
     urgent: bool = False
+    aliases: tuple[str, ...] = ()
 
 
-def _is_emporia_phase_voltage(entity_id: str) -> bool:
-    return entity_id.startswith("sensor.garage_emporia_vue_3_phase_") and entity_id.endswith(
+def _is_power_monitor_phase_voltage(entity_id: str) -> bool:
+    return entity_id.startswith("sensor.garage_power_monitor_phase_") and entity_id.endswith(
         "_voltage"
     )
 
 
-def _is_emporia_main_power(entity_id: str) -> bool:
+def _is_power_monitor_main_power(entity_id: str) -> bool:
     return entity_id in (
-        "sensor.garage_emporia_vue_3_total_power",
-        "sensor.garage_emporia_vue_3_ct_clamp_a_power",
-        "sensor.garage_emporia_vue_3_ct_clamp_b_power",
+        "sensor.garage_power_monitor_total_power",
+        "sensor.garage_power_monitor_phase_a_power",
+        "sensor.garage_power_monitor_phase_b_power",
     )
 
 
-def _is_emporia_branch_power(entity_id: str) -> bool:
+def _is_power_monitor_branch_power(entity_id: str) -> bool:
     return (
-        entity_id.startswith("sensor.garage_emporia_vue_3_ct_clamp_")
+        entity_id.startswith("sensor.garage_power_monitor_ct_clamp_")
         and entity_id.endswith("_power")
-        and not _is_emporia_main_power(entity_id)
+        and not _is_power_monitor_main_power(entity_id)
     )
 
 
@@ -191,7 +192,7 @@ class TelemetryFilter:
         if any(sub in eid for sub in IGNORED_SUBSTRINGS):
             return None
 
-        if "_voltage" in eid and not _is_emporia_phase_voltage(eid):
+        if "_voltage" in eid and not _is_power_monitor_phase_voltage(eid):
             return None
 
         is_fault_transition = (
@@ -204,7 +205,10 @@ class TelemetryFilter:
             and eid.endswith("_motion_sensor_occupancy")
             and not is_fault_transition
             and known_entities is not None
-            and (eid.removesuffix("_occupancy") + "_filtered") in known_entities
+            and (
+                (eid + "_filtered") in known_entities
+                or (eid.removesuffix("_occupancy") + "_filtered") in known_entities
+            )
         ):
             return None
 
@@ -217,7 +221,7 @@ class TelemetryFilter:
                     return self._make_event(change, household_ctx, is_fault_transition)
                 return None
 
-            if dc == "voltage" and not _is_emporia_phase_voltage(eid):
+            if dc == "voltage" and not _is_power_monitor_phase_voltage(eid):
                 return None
 
             if is_fault_transition:
@@ -260,11 +264,11 @@ class TelemetryFilter:
         if device_class == "voltage":
             return delta >= self.voltage_deadband
         if device_class == "power":
-            if _is_emporia_main_power(entity_id):
+            if _is_power_monitor_main_power(entity_id):
                 return delta >= self.main_power_deadband or (
                     (old_val < self.main_active_watts) != (new_val < self.main_active_watts)
                 )
-            if _is_emporia_branch_power(entity_id) or _is_fridge_power(entity_id):
+            if _is_power_monitor_branch_power(entity_id) or _is_fridge_power(entity_id):
                 return delta >= self.branch_power_deadband
             if delta >= self.power_deadband:
                 return True
@@ -350,4 +354,5 @@ class TelemetryFilter:
             new_state=change.new_state,
             detail=detail,
             urgent=urgent,
+            aliases=entity.aliases,
         )

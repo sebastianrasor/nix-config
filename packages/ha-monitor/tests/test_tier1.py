@@ -8,7 +8,13 @@ import tempfile
 import unittest
 
 from ha_monitor.filter import SemanticEvent
-from ha_monitor.tier1 import SYSTEM_PROMPT_HEADER, TIER1_JSON_SCHEMA, Tier1Watcher
+from ha_monitor.tier1 import (
+    SYSTEM_PROMPT_HEADER,
+    TIER1_JSON_SCHEMA,
+    Tier1Watcher,
+    _format_aliases,
+    format_episode,
+)
 
 
 class Tier1WatcherTest(unittest.TestCase):
@@ -92,6 +98,74 @@ class Tier1WatcherTest(unittest.TestCase):
         self.assertIn("ALL sleep states", SYSTEM_PROMPT_HEADER)
         self.assertIn("stopped_heating", SYSTEM_PROMPT_HEADER)
         self.assertIn("switch.bedroom_2_pet_outlet_cat_feeder", SYSTEM_PROMPT_HEADER)
+
+    def test_format_aliases_and_episode_lines(self) -> None:
+        self.assertEqual(
+            _format_aliases(
+                "Power Monitor CT Clamp 1 Power",
+                (
+                    "Laundry Room Washer GFCI Power",
+                    "Washer GFCI Power",
+                    "Breaker 23 Power",
+                ),
+            ),
+            "Laundry Room Washer GFCI; Breaker 23",
+        )
+        self.assertEqual(
+            _format_aliases(
+                "Power Monitor CT Clamp 5 Power",
+                (
+                    "Back Porch, Bedroom 2, Bedroom 3, Bathroom 2, Hallway 2, Kitchen, Living Room Lights Power",
+                    "Back Porch, Bedroom 2, Nook, Kitchen, Living Room, Hall, Hall Bath, Bedroom 3 Lights Power",
+                    "Breaker 27 Power",
+                ),
+            ),
+            "Back Porch, Bedroom 2, Bedroom 3, Bathroom 2, Hallway 2, Kitchen, Living Room Lights; Breaker 27",
+        )
+        ev_aliased = SemanticEvent(
+            timestamp=1700000000.0,
+            entity_id="sensor.garage_power_monitor_ct_clamp_1_power",
+            friendly_name="Power Monitor CT Clamp 1 Power",
+            kind="state_change",
+            old_state="6.5",
+            new_state="520",
+            detail="6.5W -> 520W",
+            aliases=(
+                "Laundry Room Washer GFCI Power",
+                "Washer GFCI Power",
+                "Breaker 23 Power",
+            ),
+        )
+        ev_plain = SemanticEvent(
+            timestamp=1700000001.0,
+            entity_id="lock.back_door",
+            friendly_name="Back Door Lock",
+            kind="dwell_exceeded",
+            old_state="unlocked",
+            new_state="unlocked",
+            detail="unlocked for 15 min",
+        )
+        ev_non_state_aliased = SemanticEvent(
+            timestamp=1700000002.0,
+            entity_id="sensor.garage_power_monitor_ct_clamp_1_power",
+            friendly_name="Power Monitor CT Clamp 1 Power",
+            kind="sensor_flatlined",
+            old_state="6.5",
+            new_state="6.5",
+            detail="unchanged",
+            aliases=("Laundry Room Washer GFCI Power", "Breaker 23 Power"),
+        )
+        formatted = format_episode([ev_aliased, ev_plain, ev_non_state_aliased]).splitlines()
+        self.assertIn(
+            "Power Monitor CT Clamp 1 Power [aka: Laundry Room Washer GFCI; Breaker 23] (sensor.garage_power_monitor_ct_clamp_1_power): 6.5W -> 520W",
+            formatted[0],
+        )
+        self.assertNotIn("[aka:", formatted[1])
+        self.assertIn("[dwell_exceeded] Back Door Lock (lock.back_door): unlocked for 15 min", formatted[1])
+        self.assertIn(
+            "[sensor_flatlined] Power Monitor CT Clamp 1 Power [aka: Laundry Room Washer GFCI; Breaker 23] (sensor.garage_power_monitor_ct_clamp_1_power): unchanged",
+            formatted[2],
+        )
 
 
 if __name__ == "__main__":
