@@ -51,6 +51,14 @@ class Tier2Test(unittest.TestCase):
                 set(ha["tools"].keys()), set(EAGER_MCP_TOOLS)
             )
             self.assertNotIn("ha_call_service", ha["enabledTools"])
+            self.assertNotIn("ha_config_set_automation", ha["enabledTools"])
+            for tool in (
+                "ha_config_get_automation",
+                "ha_config_get_script",
+                "ha_config_get_scene",
+                "ha_config_list_helpers",
+            ):
+                self.assertIn(tool, ha["enabledTools"])
 
     def test_parse_agy_output_and_investigate_command(self) -> None:
         envelope = {

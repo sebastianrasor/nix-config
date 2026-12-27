@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -105,6 +106,18 @@ def _is_emporia_main_power(entity_id: str) -> bool:
     )
 
 
+def _is_emporia_branch_power(entity_id: str) -> bool:
+    return (
+        entity_id.startswith("sensor.garage_emporia_vue_3_ct_clamp_")
+        and entity_id.endswith("_power")
+        and not _is_emporia_main_power(entity_id)
+    )
+
+
+def _is_fridge_power(entity_id: str) -> bool:
+    return "fridge" in entity_id and entity_id.endswith(("_power", "_power_top"))
+
+
 def _parse_float(value: str | None) -> float | None:
     if value is None:
         return None
@@ -114,14 +127,31 @@ def _parse_float(value: str | None) -> float | None:
         return None
 
 
+def _format_sensor_value(value: str | None, device_class: str, unit: str) -> str:
+    if value is None:
+        return "None"
+    if value in FAULT_STATES:
+        return value
+    num = _parse_float(value)
+    if num is None:
+        return f"{value}{unit}" if unit else value
+    if device_class == "power":
+        return f"{num:.0f}{unit}" if abs(num) >= 10.0 else f"{num:.1f}{unit}"
+    if device_class in ("temperature", "humidity", "voltage"):
+        return f"{num:.1f}{unit}"
+    return f"{value}{unit}" if unit else value
+
+
 class TelemetryFilter:
     """Strips config chatter and numeric micro-jitter without dropping real events."""
 
     def __init__(
         self,
-        temp_deadband: float = 1.0,
-        humidity_deadband: float = 3.0,
+        temp_deadband: float = 2.0,
+        humidity_deadband: float = 5.0,
         power_deadband: float = 75.0,
+        branch_power_deadband: float = 150.0,
+        main_power_deadband: float = 500.0,
         voltage_deadband: float = 3.0,
         outlet_active_watts: float = 15.0,
         main_active_watts: float = 200.0,
@@ -129,19 +159,25 @@ class TelemetryFilter:
         self.temp_deadband = temp_deadband
         self.humidity_deadband = humidity_deadband
         self.power_deadband = power_deadband
+        self.branch_power_deadband = branch_power_deadband
+        self.main_power_deadband = main_power_deadband
         self.voltage_deadband = voltage_deadband
         self.outlet_active_watts = outlet_active_watts
         self.main_active_watts = main_active_watts
         self._last_emitted_numeric: dict[str, float] = {}
 
     def process(
-        self, change: StateChange, household_ctx: dict[str, Any]
+        self,
+        change: StateChange,
+        household_ctx: dict[str, Any],
+        known_entities: Collection[str] | None = None,
     ) -> SemanticEvent | None:
         if change.added:
             # Seed baseline numeric value without generating startup noise.
-            val = _parse_float(change.new_state)
-            if val is not None and change.entity.domain == "sensor":
-                self._last_emitted_numeric[change.entity_id] = val
+            if not change.attribute:
+                val = _parse_float(change.new_state)
+                if val is not None and change.entity.domain == "sensor":
+                    self._last_emitted_numeric[change.entity_id] = val
             return None
 
         entity = change.entity
@@ -161,6 +197,16 @@ class TelemetryFilter:
         is_fault_transition = (
             change.new_state in FAULT_STATES or change.old_state in FAULT_STATES
         )
+
+        # Suppress raw Aqara P2 motion sensors when a filtered twin exists.
+        if (
+            dom == "binary_sensor"
+            and eid.endswith("_motion_sensor_occupancy")
+            and not is_fault_transition
+            and known_entities is not None
+            and (eid.removesuffix("_occupancy") + "_filtered") in known_entities
+        ):
+            return None
 
         if dom in KEPT_DISCRETE_DOMAINS:
             return self._make_event(change, household_ctx, is_fault_transition)
@@ -214,14 +260,15 @@ class TelemetryFilter:
         if device_class == "voltage":
             return delta >= self.voltage_deadband
         if device_class == "power":
+            if _is_emporia_main_power(entity_id):
+                return delta >= self.main_power_deadband or (
+                    (old_val < self.main_active_watts) != (new_val < self.main_active_watts)
+                )
+            if _is_emporia_branch_power(entity_id) or _is_fridge_power(entity_id):
+                return delta >= self.branch_power_deadband
             if delta >= self.power_deadband:
                 return True
-            threshold = (
-                self.main_active_watts
-                if _is_emporia_main_power(entity_id)
-                else self.outlet_active_watts
-            )
-            return (old_val < threshold) != (new_val < threshold)
+            return (old_val < self.outlet_active_watts) != (new_val < self.outlet_active_watts)
         return delta > 0
 
     def _make_event(
@@ -236,18 +283,60 @@ class TelemetryFilter:
         sleep_state = household_ctx.get("sleep_state", "")
         alarms = household_ctx.get("alarms", {})
         armed_away = any(state == "armed_away" for state in alarms.values())
-
-        urgent = (
-            entity.device_class in URGENT_DEVICE_CLASSES
-            or entity.domain in URGENT_DOMAINS
-            or (is_fault_transition and change.new_state in FAULT_STATES)
-            or not anyone_home
-            or sleep_state == "Asleep"
-            or armed_away
+        away_or_armed_away = (not anyone_home) or armed_away
+        asleep = sleep_state == "Asleep"
+        is_security_cover = entity.domain == "cover" and not change.entity_id.endswith("_desk")
+        is_non_urgent_fault_entity = (
+            change.entity_id.endswith("_desk") or entity.domain == "media_player"
+        )
+        is_entry_sensor = entity.domain == "binary_sensor" and entity.device_class in (
+            "door",
+            "window",
+            "garage_door",
+            "opening",
+            "lock",
+        )
+        is_motion_sensor = entity.domain == "binary_sensor" and entity.device_class in (
+            "motion",
+            "occupancy",
+            "presence",
         )
 
+        if change.attribute:
+            urgent = is_fault_transition and change.new_state in FAULT_STATES
+        else:
+            urgent = (
+                entity.device_class in URGENT_DEVICE_CLASSES
+                or entity.domain in ("alarm_control_panel", "alert")
+                or is_security_cover
+                or (
+                    is_fault_transition
+                    and change.new_state in FAULT_STATES
+                    and not is_non_urgent_fault_entity
+                )
+                or (
+                    (asleep or away_or_armed_away)
+                    and (
+                        entity.domain in ("lock", "person")
+                        or (is_entry_sensor and change.new_state == "on")
+                    )
+                )
+                or (away_or_armed_away and is_motion_sensor and change.new_state == "on")
+            )
+
         unit = entity.unit
-        if unit:
+        if change.attribute:
+            detail = f"{change.attribute}: {change.old_state} -> {change.new_state}"
+        elif entity.domain == "sensor" and entity.device_class in (
+            "power",
+            "temperature",
+            "humidity",
+            "voltage",
+        ):
+            old_fmt = _format_sensor_value(change.old_state, entity.device_class, unit)
+            new_fmt = _format_sensor_value(change.new_state, entity.device_class, unit)
+            detail = f"{old_fmt} -> {new_fmt}"
+        elif unit:
             detail = f"{change.old_state}{unit} -> {change.new_state}{unit}"
         else:
             detail = f"{change.old_state} -> {change.new_state}"

@@ -119,9 +119,92 @@ class ShadowStateTest(unittest.TestCase):
         summary = shadow.build_context_summary(1700000000.0)
         self.assertIn("sleep_state=Asleep", summary)
         self.assertIn("alarmo=armed_home", summary)
+        self.assertIn("hvac_action=heating", summary)
         self.assertIn("kitchen_back_door_sensor", summary)
         self.assertIn("bathroom_1=68.1°F", summary)
         self.assertIn("closet_1_outlet=263W", summary)
+
+    def test_climate_attribute_transitions_stopped_heating_desk_and_reset(self) -> None:
+        shadow = ShadowState()
+        shadow.apply_event(
+            {
+                "a": {
+                    "climate.hallway_2_thermostat": {
+                        "s": "heat_cool",
+                        "a": {
+                            "friendly_name": "Thermostat",
+                            "current_temperature": 71,
+                            "target_temp_low": 72,
+                            "target_temp_high": 75,
+                            "hvac_action": "idle",
+                            "fan_mode": "off",
+                        },
+                        "lc": 100.0,
+                    },
+                    "cover.bedroom_2_desk": {
+                        "s": "open",
+                        "a": {"friendly_name": "Standing Desk"},
+                        "lc": 100.0,
+                    },
+                    "cover.garage_door": {
+                        "s": "open",
+                        "a": {"friendly_name": "Garage Door"},
+                        "lc": 100.0,
+                    },
+                }
+            },
+            now=100.0,
+        )
+
+        # Desk cover omitted from Open:, garage door included.
+        summary_initial = shadow.build_context_summary(100.0)
+        self.assertNotIn("bedroom_2_desk", summary_initial)
+        self.assertIn("garage_door(open)", summary_initial)
+
+        # hvac_action idle -> heating and fan_mode off -> on emit attribute StateChanges (even without lu).
+        changes = shadow.apply_event(
+            {
+                "c": {
+                    "climate.hallway_2_thermostat": {
+                        "+": {"a": {"hvac_action": "heating", "fan_mode": "on"}}
+                    }
+                }
+            },
+            now=150.0,
+        )
+        attr_map = {(c.attribute, c.old_state, c.new_state) for c in changes}
+        self.assertIn(("hvac_action", "idle", "heating"), attr_map)
+        self.assertIn(("fan_mode", "off", "on"), attr_map)
+        self.assertEqual(
+            shadow.household_context()["climate_actions"]["climate.hallway_2_thermostat"],
+            "heating",
+        )
+        summary_heating = shadow.build_context_summary(160.0)
+        self.assertIn("hvac_action=heating", summary_heating)
+        self.assertIn("fan=on", summary_heating)
+
+        # hvac_action heating -> idle records stopped_heating for up to 300s.
+        stop_changes = shadow.apply_event(
+            {
+                "c": {
+                    "climate.hallway_2_thermostat": {
+                        "+": {"a": {"hvac_action": "idle", "fan_mode": "off"}, "lu": 200.0}
+                    }
+                }
+            },
+            now=200.0,
+        )
+        self.assertEqual(len(stop_changes), 2)
+        summary_after_85s = shadow.build_context_summary(285.0)
+        self.assertIn("hvac_action=idle, stopped_heating=85s_ago", summary_after_85s)
+        self.assertNotIn("fan=", summary_after_85s)
+        summary_after_301s = shadow.build_context_summary(501.0)
+        self.assertNotIn("stopped_heating", summary_after_301s)
+
+        # reset clears entities and HVAC history.
+        shadow.reset()
+        self.assertEqual(shadow.entities, {})
+        self.assertNotIn("stopped_heating", shadow.build_context_summary(285.0))
 
 
 if __name__ == "__main__":

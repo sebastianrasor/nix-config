@@ -311,6 +311,39 @@ class AlertManagerTest(unittest.TestCase):
         # After context TTL expires (now=9000 > 8200), note expires too.
         self.assertEqual(tracker.active_notes(9000.0), [])
 
+    def test_benign_clearance_ignores_hallucinated_eoi_and_dedups_by_entity_set(self) -> None:
+        tracker = BenignClearanceTracker(cooldown_seconds=7200.0, context_ttl_seconds=21600.0, max_notes=6)
+        tracker.record(["sensor.ct_clamp_11"], "First CT11 note", now=100.0)
+        tracker.record(["sensor.ct_clamp_11"], "Updated CT11 note", now=200.0)
+        self.assertEqual(tracker.active_notes(250.0), ["Updated CT11 note"])
+
+        ct11_ev = SemanticEvent(
+            timestamp=300.0,
+            entity_id="sensor.ct_clamp_11",
+            friendly_name="CT Clamp 11",
+            kind="state_change",
+            old_state="61",
+            new_state="7.9",
+            detail="61W -> 7.9W",
+            urgent=False,
+        )
+        # Hallucinated/truncated or extra unrelated EOI must NOT defeat suppression.
+        self.assertTrue(
+            tracker.is_suppressed(
+                [ct11_ev],
+                ["sensor.ct_clamp_11", "sensor.hallucinated_truncated_id"],
+                now=300.0,
+            )
+        )
+
+        # Adding 6 more distinct entity sets trims to max_notes=6.
+        for idx in range(6):
+            tracker.record([f"sensor.extra_{idx}"], f"Note {idx}", now=400.0 + idx)
+        notes = tracker.active_notes(500.0)
+        self.assertEqual(len(notes), 6)
+        self.assertNotIn("Updated CT11 note", notes)
+        self.assertIn("Note 5", notes)
+
 
 if __name__ == "__main__":
     unittest.main()

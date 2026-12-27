@@ -35,6 +35,10 @@ let
     "ha_get_overview"
     "ha_get_camera_image"
     "ha_get_todo"
+    "ha_config_get_automation"
+    "ha_config_get_script"
+    "ha_config_get_scene"
+    "ha_config_list_helpers"
   ];
 
   guestHosts = builtins.foldl' (
@@ -166,7 +170,7 @@ let
 
     You are the read-only Tier-2 Home Assistant anomaly investigator.
     - Read `home-baseline.md` in this workspace to avoid flagging expected household behavior.
-    - Verify escalations using read-only `ha-mcp` tools (`ha_get_history`, `ha_get_logs`, `ha_get_automation_traces`, `ha_eval_template`, `ha_get_state`, `ha_get_entity`, `ha_get_device`) before deciding to alert.
+    - Verify escalations using read-only `ha-mcp` tools (`ha_get_history`, `ha_get_logs`, `ha_get_automation_traces`, `ha_config_get_automation`, `ha_eval_template`, `ha_get_state`, `ha_get_entity`, `ha_get_device`) before deciding to alert.
     - Do not duplicate alerts already handled by existing native Home Assistant automations unless the automation itself appears broken or silent.
     - Return concise, evidence-backed structured JSON matching the provided schema.
     - When `alert: true` and a safe-direction one-tap action directly resolves the issue, include up to 2 `proposed_actions` (short <=20 char `title`, allowlisted `service`, exact `entity_id`); otherwise return `proposed_actions: []`.

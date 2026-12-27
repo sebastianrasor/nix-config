@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
 import urllib.request
 
@@ -20,24 +21,25 @@ class BenignClearanceTracker:
 
     def __init__(
         self,
-        cooldown_seconds: float = 1800.0,
+        cooldown_seconds: float = 7200.0,
         context_ttl_seconds: float = 21600.0,
-        max_notes: int = 12,
+        max_notes: int = 6,
     ) -> None:
         self.cooldown_seconds = cooldown_seconds
         self.context_ttl_seconds = context_ttl_seconds
         self.max_notes = max_notes
         self._entity_cooldowns: dict[str, float] = {}
-        self._notes: list[tuple[float, str]] = []
+        self._notes: list[tuple[float, frozenset[str], str]] = []
 
     def _prune(self, now: float) -> None:
         self._entity_cooldowns = {
             eid: exp for eid, exp in self._entity_cooldowns.items() if exp > now
         }
-        self._notes = [(exp, note) for exp, note in self._notes if exp > now]
+        self._notes = [(exp, ents, note) for exp, ents, note in self._notes if exp > now]
 
     def record(self, entities: Iterable[str], note: str, now: float) -> None:
         self._prune(now)
+        recorded_entities: set[str] = set()
         for eid in entities:
             clean_eid = eid.strip()
             if "." not in clean_eid:
@@ -46,11 +48,17 @@ class BenignClearanceTracker:
             if domain in NEVER_SUPPRESS_DOMAINS:
                 continue
             self._entity_cooldowns[clean_eid] = now + self.cooldown_seconds
+            recorded_entities.add(clean_eid)
 
         cleaned_note = " ".join(note.strip().split())
         if cleaned_note:
-            self._notes = [(exp, n) for exp, n in self._notes if n != cleaned_note]
-            self._notes.append((now + self.context_ttl_seconds, cleaned_note))
+            ent_key = frozenset(recorded_entities)
+            self._notes = [
+                (exp, ents, n)
+                for exp, ents, n in self._notes
+                if n != cleaned_note and not (ent_key and ents == ent_key)
+            ]
+            self._notes.append((now + self.context_ttl_seconds, ent_key, cleaned_note))
             if len(self._notes) > self.max_notes:
                 self._notes = self._notes[-self.max_notes :]
 
@@ -60,23 +68,21 @@ class BenignClearanceTracker:
         entities_of_interest: list[str],
         now: float,
     ) -> bool:
+        del entities_of_interest
         self._prune(now)
         if not events or any(ev.urgent for ev in events):
             return False
 
-        valid_eoi = {
-            e.strip() for e in entities_of_interest if isinstance(e, str) and "." in e.strip()
-        }
-        targets = valid_eoi or {ev.entity_id for ev in events}
-        if not targets:
+        event_entities = {ev.entity_id for ev in events if ev.entity_id}
+        if not event_entities:
             return False
-        if any(eid.split(".", 1)[0] in NEVER_SUPPRESS_DOMAINS for eid in targets):
+        if any(eid.split(".", 1)[0] in NEVER_SUPPRESS_DOMAINS for eid in event_entities):
             return False
-        return all(eid in self._entity_cooldowns for eid in targets)
+        return all(eid in self._entity_cooldowns for eid in event_entities)
 
     def active_notes(self, now: float) -> list[str]:
         self._prune(now)
-        return [note for _, note in self._notes]
+        return [note for _, _, note in self._notes]
 
 SEVERITY_RANK = {
     "none": 0,
@@ -197,6 +203,7 @@ class AlertManager:
         self.journal_max_bytes = journal_max_bytes
         self.webhook_timeout_seconds = webhook_timeout_seconds
         self._post_fn = post_fn or _default_post_webhook
+        self._lock = threading.Lock()
         self._state: dict[str, Any] = self._load_state()
 
     def _load_state(self) -> dict[str, Any]:
@@ -221,62 +228,69 @@ class AlertManager:
         os.replace(tmp_path, self.state_file)
 
     def active_fingerprints(self, now: float) -> list[str]:
-        alerts = self._state.get("active_alerts", {})
-        return [
-            fp
-            for fp, entry in sorted(alerts.items())
-            if now - float(entry.get("last_sent_ts", 0.0)) < self.cooldown_seconds
-        ]
+        with self._lock:
+            alerts = self._state.get("active_alerts", {})
+            return [
+                fp
+                for fp, entry in sorted(alerts.items())
+                if now - float(entry.get("last_sent_ts", 0.0)) < self.cooldown_seconds
+            ]
 
     def append_journal(self, entry: dict[str, Any]) -> None:
-        self.journal_file.parent.mkdir(parents=True, exist_ok=True)
-        if (
-            self.journal_file.is_file()
-            and self.journal_file.stat().st_size >= self.journal_max_bytes
-        ):
-            rotated = self.journal_file.with_suffix(".jsonl.1")
-            os.replace(self.journal_file, rotated)
-        with self.journal_file.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+        with self._lock:
+            self.journal_file.parent.mkdir(parents=True, exist_ok=True)
+            if (
+                self.journal_file.is_file()
+                and self.journal_file.stat().st_size >= self.journal_max_bytes
+            ):
+                rotated = self.journal_file.with_suffix(".jsonl.1")
+                os.replace(self.journal_file, rotated)
+            with self.journal_file.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, sort_keys=True) + "\n")
 
     def read_recent_journal(self, max_lines: int = 80) -> str:
-        if not self.journal_file.is_file():
-            return ""
-        lines = self.journal_file.read_text(encoding="utf-8").splitlines()
-        return "\n".join(lines[-max_lines:])
+        with self._lock:
+            if not self.journal_file.is_file():
+                return ""
+            lines = self.journal_file.read_text(encoding="utf-8").splitlines()
+            return "\n".join(lines[-max_lines:])
 
     def record_baseline_note(self, note: str, fingerprint: str) -> bool:
         cleaned = " ".join(note.strip().split())
         if not cleaned:
             return False
-        self.suggested_notes_file.parent.mkdir(parents=True, exist_ok=True)
-        existing = ""
-        if self.suggested_notes_file.is_file():
-            existing = self.suggested_notes_file.read_text(encoding="utf-8")
-        if cleaned in existing:
-            return False
-        line = f"- `{fingerprint}`: {cleaned}\n"
-        with self.suggested_notes_file.open("a", encoding="utf-8") as handle:
-            if not existing:
-                handle.write("# Suggested Baseline Notes\n\n")
-            handle.write(line)
-        return True
+        with self._lock:
+            self.suggested_notes_file.parent.mkdir(parents=True, exist_ok=True)
+            existing = ""
+            if self.suggested_notes_file.is_file():
+                existing = self.suggested_notes_file.read_text(encoding="utf-8")
+            if cleaned in existing:
+                return False
+            line = f"- `{fingerprint}`: {cleaned}\n"
+            with self.suggested_notes_file.open("a", encoding="utf-8") as handle:
+                if not existing:
+                    handle.write("# Suggested Baseline Notes\n\n")
+                handle.write(line)
+            return True
 
     def read_suggested_notes(self) -> list[str]:
-        if not self.suggested_notes_file.is_file():
-            return []
-        return [
-            line.strip()
-            for line in self.suggested_notes_file.read_text(encoding="utf-8").splitlines()
-            if line.strip().startswith("- ")
-        ]
+        with self._lock:
+            if not self.suggested_notes_file.is_file():
+                return []
+            return [
+                line.strip()
+                for line in self.suggested_notes_file.read_text(encoding="utf-8").splitlines()
+                if line.strip().startswith("- ")
+            ]
 
     def last_reviewed_notes_hash(self) -> str:
-        return str(self._state.get("last_reviewed_notes_hash", ""))
+        with self._lock:
+            return str(self._state.get("last_reviewed_notes_hash", ""))
 
     def record_reviewed_notes_hash(self, digest: str) -> None:
-        self._state["last_reviewed_notes_hash"] = digest
-        self._save_state()
+        with self._lock:
+            self._state["last_reviewed_notes_hash"] = digest
+            self._save_state()
 
     def send_info_nudge(self, fingerprint: str, title: str, message: str) -> bool:
         if not self.webhook_url_file.is_file():
@@ -296,7 +310,7 @@ class AlertManager:
         status = self._post_fn(webhook_url, payload, self.webhook_timeout_seconds)
         return 200 <= status < 300
 
-    def should_notify(self, verdict: Tier2Verdict, now: float) -> bool:
+    def _should_notify_unlocked(self, verdict: Tier2Verdict, now: float) -> bool:
         if not verdict.alert or SEVERITY_RANK.get(verdict.severity, 0) <= 0:
             return False
         existing = self._state.get("active_alerts", {}).get(verdict.fingerprint)
@@ -309,6 +323,10 @@ class AlertManager:
             return True
         return (now - prev_ts) >= self.cooldown_seconds
 
+    def should_notify(self, verdict: Tier2Verdict, now: float) -> bool:
+        with self._lock:
+            return self._should_notify_unlocked(verdict, now)
+
     def apply_learned_baseline(self, fingerprint: str) -> str | None:
         """Promote a fingerprint's saved baseline note into home-baseline.md."""
         if self.baseline_file is None:
@@ -317,40 +335,41 @@ class AlertManager:
         if not safe_fp:
             return None
 
-        pending = self._state.setdefault("pending_baseline_notes", {})
-        active = self._state.setdefault("active_alerts", {})
+        with self._lock:
+            pending = self._state.setdefault("pending_baseline_notes", {})
+            active = self._state.setdefault("active_alerts", {})
 
-        note = str(pending.get(safe_fp, "")).strip()
-        if not note:
-            entry = active.get(safe_fp) or active.get(fingerprint)
-            if isinstance(entry, dict):
-                note = str(entry.get("suggested_baseline_note", "")).strip()
-                if not note:
-                    title = str(entry.get("title", "")).strip()
-                    summary = str(entry.get("summary", "")).strip()
-                    note = f"{title}: {summary}" if title and summary else (title or summary)
-        cleaned = " ".join(note.split())
-        if not cleaned:
-            return None
+            note = str(pending.get(safe_fp, "")).strip()
+            if not note:
+                entry = active.get(safe_fp) or active.get(fingerprint)
+                if isinstance(entry, dict):
+                    note = str(entry.get("suggested_baseline_note", "")).strip()
+                    if not note:
+                        title = str(entry.get("title", "")).strip()
+                        summary = str(entry.get("summary", "")).strip()
+                        note = f"{title}: {summary}" if title and summary else (title or summary)
+            cleaned = " ".join(note.split())
+            if not cleaned:
+                return None
 
-        self.baseline_file.parent.mkdir(parents=True, exist_ok=True)
-        existing = ""
-        if self.baseline_file.is_file():
-            existing = self.baseline_file.read_text(encoding="utf-8")
-        if cleaned not in existing:
-            header = "## Learned Patterns"
-            with self.baseline_file.open("a", encoding="utf-8") as handle:
-                if existing and not existing.endswith("\n"):
-                    handle.write("\n")
-                if header not in existing:
-                    handle.write(f"\n{header}\n")
-                handle.write(f"- `{safe_fp}`: {cleaned}\n")
+            self.baseline_file.parent.mkdir(parents=True, exist_ok=True)
+            existing = ""
+            if self.baseline_file.is_file():
+                existing = self.baseline_file.read_text(encoding="utf-8")
+            if cleaned not in existing:
+                header = "## Learned Patterns"
+                with self.baseline_file.open("a", encoding="utf-8") as handle:
+                    if existing and not existing.endswith("\n"):
+                        handle.write("\n")
+                    if header not in existing:
+                        handle.write(f"\n{header}\n")
+                    handle.write(f"- `{safe_fp}`: {cleaned}\n")
 
-        active.pop(safe_fp, None)
-        active.pop(fingerprint, None)
-        pending.pop(safe_fp, None)
-        self._save_state()
-        return cleaned
+            active.pop(safe_fp, None)
+            active.pop(fingerprint, None)
+            pending.pop(safe_fp, None)
+            self._save_state()
+            return cleaned
 
     def dispatch(
         self,
@@ -390,15 +409,16 @@ class AlertManager:
             learned_note = verdict.suggested_baseline_note.strip() or (
                 f"{verdict.title}: {verdict.message[:160]}".strip(": ")
             )
-            self._state.setdefault("active_alerts", {})[verdict.fingerprint] = {
-                "last_sent_ts": now,
-                "severity": verdict.severity,
-                "title": verdict.title,
-                "summary": verdict.message[:240],
-                "suggested_baseline_note": learned_note,
-            }
-            if safe_fp and learned_note:
-                self._state.setdefault("pending_baseline_notes", {})[safe_fp] = learned_note
-            self._save_state()
+            with self._lock:
+                self._state.setdefault("active_alerts", {})[verdict.fingerprint] = {
+                    "last_sent_ts": now,
+                    "severity": verdict.severity,
+                    "title": verdict.title,
+                    "summary": verdict.message[:240],
+                    "suggested_baseline_note": learned_note,
+                }
+                if safe_fp and learned_note:
+                    self._state.setdefault("pending_baseline_notes", {})[safe_fp] = learned_note
+                self._save_state()
             return True
         return False

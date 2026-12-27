@@ -44,6 +44,7 @@ class StateChange:
     entity: EntityState
     added: bool
     timestamp: float
+    attribute: str = ""
 
 
 def _as_float(value: Any, fallback: float) -> float:
@@ -66,6 +67,11 @@ class ShadowState:
 
     def __init__(self) -> None:
         self.entities: dict[str, EntityState] = {}
+        self._hvac_last_active: dict[str, tuple[str, float]] = {}
+
+    def reset(self) -> None:
+        self.entities.clear()
+        self._hvac_last_active.clear()
 
     def apply_event(
         self, event: dict[str, Any], now: float | None = None
@@ -107,7 +113,8 @@ class ShadowState:
                     continue
                 existing = self.entities.get(entity_id)
                 old_state = existing.state if existing else None
-                attrs = dict(existing.attributes) if existing else {}
+                prev_attrs = existing.attributes if existing else {}
+                attrs = dict(prev_attrs)
                 prev_lc = existing.last_changed if existing else ts
                 prev_lu = existing.last_updated if existing else ts
 
@@ -130,6 +137,8 @@ class ShadowState:
                         new_lu = new_lc
                     elif "s" in plus and new_state != old_state:
                         new_lc = ts
+                        new_lu = ts
+                    elif isinstance(plus_attrs, dict) and plus_attrs:
                         new_lu = ts
 
                 minus = diff.get("-")
@@ -162,11 +171,49 @@ class ShadowState:
                             timestamp=new_lu,
                         )
                     )
+                if entity.domain == "climate" and existing is not None:
+                    old_action = str(prev_attrs.get("hvac_action") or "").strip()
+                    new_action = str(attrs.get("hvac_action") or "").strip()
+                    if old_action != new_action and (old_action or new_action):
+                        if (
+                            old_action in ("heating", "cooling")
+                            and new_action not in ("heating", "cooling")
+                        ):
+                            self._hvac_last_active[entity_id] = (old_action, new_lu)
+                        elif new_action in ("heating", "cooling"):
+                            self._hvac_last_active.pop(entity_id, None)
+                        changes.append(
+                            StateChange(
+                                entity_id=entity_id,
+                                old_state=old_action or "unknown",
+                                new_state=new_action or "unknown",
+                                entity=entity,
+                                added=False,
+                                timestamp=new_lu,
+                                attribute="hvac_action",
+                            )
+                        )
+                    old_fan = str(prev_attrs.get("fan_mode") or "").strip()
+                    new_fan = str(attrs.get("fan_mode") or "").strip()
+                    if old_fan != new_fan and (old_fan or new_fan):
+                        changes.append(
+                            StateChange(
+                                entity_id=entity_id,
+                                old_state=old_fan or "unknown",
+                                new_state=new_fan or "unknown",
+                                entity=entity,
+                                added=False,
+                                timestamp=new_lu,
+                                attribute="fan_mode",
+                            )
+                        )
 
         removed = event.get("r")
         if isinstance(removed, list):
             for entity_id in removed:
-                self.entities.pop(str(entity_id), None)
+                key = str(entity_id)
+                self.entities.pop(key, None)
+                self._hvac_last_active.pop(key, None)
 
         return changes
 
@@ -182,10 +229,16 @@ class ShadowState:
             for eid, e in self.entities.items()
             if e.domain == "alarm_control_panel"
         }
+        climate_actions = {
+            eid: str(e.attributes.get("hvac_action") or "")
+            for eid, e in self.entities.items()
+            if e.domain == "climate"
+        }
         return {
             "persons": persons,
             "sleep_state": sleep_entity.state if sleep_entity else "unknown",
             "alarms": alarm_states,
+            "climate_actions": climate_actions,
         }
 
     def build_context_summary(self, now: float) -> str:
@@ -207,7 +260,8 @@ class ShadowState:
         for eid, e in sorted(self.entities.items()):
             if e.domain == "climate":
                 cur = e.attributes.get("current_temperature")
-                action = e.attributes.get("hvac_action", "")
+                action = str(e.attributes.get("hvac_action") or "")
+                fan_mode = str(e.attributes.get("fan_mode") or "")
                 low = e.attributes.get("target_temp_low")
                 high = e.attributes.get("target_temp_high")
                 target = e.attributes.get("temperature")
@@ -217,8 +271,18 @@ class ShadowState:
                     sp = str(target)
                 else:
                     sp = "?"
+                details = [f"cur={cur}", f"sp={sp}", f"hvac_action={action}"]
+                if fan_mode not in ("", "off"):
+                    details.append(f"fan={fan_mode}")
+                if action not in ("heating", "cooling"):
+                    last_active = self._hvac_last_active.get(eid)
+                    if last_active is not None:
+                        prev_act, ended_ts = last_active
+                        ago = int(now - ended_ts)
+                        if 0 <= ago <= 300:
+                            details.append(f"stopped_{prev_act}={ago}s_ago")
                 climate_parts.append(
-                    f"{_short_label(eid)}={e.state}(cur={cur}, sp={sp}, act={action})"
+                    f"{_short_label(eid)}={e.state}({', '.join(details)})"
                 )
         if climate_parts:
             lines.append("Climate: " + "; ".join(climate_parts))
@@ -259,7 +323,8 @@ class ShadowState:
                 elif dc in ("moisture", "smoke", "gas", "problem", "safety", "tamper"):
                     active_alerts.append(f"{_short_label(eid)}=on")
             elif dom == "cover" and st not in ("closed", "unavailable", "unknown"):
-                open_items.append(f"{_short_label(eid)}({st})")
+                if not eid.endswith("_desk"):
+                    open_items.append(f"{_short_label(eid)}({st})")
             elif dom == "lock" and st not in ("locked", "unavailable", "unknown"):
                 unlocked.append(f"{_short_label(eid)}({st})")
             elif dom == "alert" and st not in ("idle", "off", "unavailable", "unknown"):

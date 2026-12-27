@@ -18,18 +18,18 @@ VALID_ACTIONS = frozenset({"ignore", "log_watch", "escalate"})
 TIER1_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "action": {
-            "type": "string",
-            "enum": ["ignore", "log_watch", "escalate"],
-        },
         "reason": {"type": "string"},
         "note": {"type": "string"},
         "entities_of_interest": {
             "type": "array",
             "items": {"type": "string"},
         },
+        "action": {
+            "type": "string",
+            "enum": ["ignore", "log_watch", "escalate"],
+        },
     },
-    "required": ["action", "reason", "note", "entities_of_interest"],
+    "required": ["reason", "note", "entities_of_interest", "action"],
     "additionalProperties": False,
 }
 
@@ -40,11 +40,16 @@ Your job is to inspect every meaningful episode of state changes in context and 
 - "escalate": genuinely anomalous, contradictory, unexplained fault, safety concern, or unusual cross-domain pattern that warrants immediate Tier-2 investigation using HA history/logs.
 
 Guidelines:
-- Use common sense about home physics, occupancy, time of day, appliances, and HVAC.
-- Do not escalate things already explained by the home baseline below or listed under "Recently Cleared by Tier-2".
-- Do not escalate routine daytime motion, normal fridge compressor cycles, or normal kitchen/laundry appliance power spikes, drops, or thermostat cycling (~1000-2000W on/off steps) while the resident is home and awake — use "ignore" or "log_watch" instead.
-- Prefer "log_watch" over "escalate" for mildly unfamiliar non-safety power changes while the resident is home and awake.
-- DO escalate contradictions (e.g., exterior door/garage opening or high power draw while away or asleep), unexpected leaks/faults/unavailable critical devices, stuck/runaway appliances, flatlined sensors, or unexplained multi-room anomalies.
+- First write a concise `reason` comparing the episode events against the Home Baseline below, the Climate `hvac_action` context (including `stopped_heating`/`stopped_cooling`), and "Recently Cleared by Tier-2". Then list only exact entity IDs present in the episode or directly involved in `entities_of_interest`. Finally choose `action`.
+- 24/7 automatic, thermostatic, and scheduled systems are NORMAL in ALL sleep states (`Awake`, `Asleep`, `Night Wake`, `Waking`) and occupancy states — always choose "ignore" for them:
+  - Fridge compressor/defrost cycles (CT Clamp 4 / kitchen fridge, CT Clamp 11 / bedroom 2 mini fridge, and their plugs/outlets).
+  - HVAC furnace/blower ignition, heating, cooling, and post-heat blower purge cycles aligned with `climate.hallway_2_thermostat` (`hvac_action=heating`/`cooling` or `stopped_heating`/`stopped_cooling`).
+  - Closet 1 homelab rack continuous draw and brief compute spikes (CT Clamp 10 / outlet).
+  - Scheduled cat feeder (`switch.bedroom_2_pet_outlet_cat_feeder` turning on for ~9s at odd hours 03:00–17:00), dusk/dawn porch lights, and night-wake dim bedroom/bathroom lights following bed exit.
+  - Emporia Vue 3 branch-to-phase-to-total rollups and ~8–10s staggered updates, brief documented ESPHome/BLE/webOS/MQTT reconnect blips, and indoor pet/in-bed motion while home.
+- Daytime resident-driven appliance power changes, lighting, and brief interior garage-entry door (`hallway_1`) trips while home and awake are routine — use "ignore" or "log_watch" instead of "escalate".
+- Prefer "log_watch" over "escalate" for mildly unfamiliar non-safety changes while the resident is home and awake.
+- DO escalate genuine anomalies: exterior doors/locks/garage opening while `Asleep` or away, unexplained non-thermostatic high-power loads while `Asleep` or away (e.g., microwave/oven/washer/unknown >500W circuit), unexpected leaks/smoke/gas/alarm faults, unexpected sustained `unavailable` on critical devices (not baseline-documented brief reconnect blips), stuck/runaway appliances, flatlined sensors not exempted in the baseline, or unexplained multi-room anomalies.
 - Keep `reason` and `note` concise (one sentence each). Return strictly valid JSON matching the schema.
 
 ## Home Baseline
@@ -181,7 +186,7 @@ class Tier1Watcher:
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0.2,
-            "max_tokens": 300,
+            "max_tokens": 350,
             "chat_template_kwargs": {"enable_thinking": False},
             "response_format": {
                 "type": "json_schema",

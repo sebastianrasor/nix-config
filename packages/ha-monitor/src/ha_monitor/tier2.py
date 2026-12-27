@@ -35,6 +35,10 @@ READONLY_MCP_TOOLS = [
     "ha_get_overview",
     "ha_get_camera_image",
     "ha_get_todo",
+    "ha_config_get_automation",
+    "ha_config_get_script",
+    "ha_config_get_scene",
+    "ha_config_list_helpers",
 ]
 
 EAGER_MCP_TOOLS = (
@@ -309,7 +313,7 @@ class Tier2Investigator:
             "Investigate this Tier-1 Home Assistant escalation and determine whether it is a "
             "real anomaly worth alerting the homeowner about.\n"
             "First read `home-baseline.md` if needed, then verify using read-only ha-mcp tools "
-            "(ha_get_history, ha_get_logs, ha_get_automation_traces, ha_eval_template, ha_get_state, "
+            "(ha_get_history, ha_get_logs, ha_get_automation_traces, ha_config_get_automation, ha_eval_template, ha_get_state, "
             "ha_get_entity, ha_get_device). "
             "If this turns out to be benign or expected, set alert=false, severity='none', "
             "proposed_actions=[], and propose a concise one-line `suggested_baseline_note` so Tier 1 stops escalating it.\n"

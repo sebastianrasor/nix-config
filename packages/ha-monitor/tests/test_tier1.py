@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from ha_monitor.filter import SemanticEvent
-from ha_monitor.tier1 import Tier1Watcher
+from ha_monitor.tier1 import SYSTEM_PROMPT_HEADER, TIER1_JSON_SCHEMA, Tier1Watcher
 
 
 class Tier1WatcherTest(unittest.TestCase):
@@ -83,6 +83,15 @@ class Tier1WatcherTest(unittest.TestCase):
                 {"choices": [{"message": {"content": "not valid json"}}]}
             )
             self.assertEqual(verdict.action, "log_watch")
+
+    def test_schema_orders_reason_before_action_and_prompt_covers_all_sleep_states(self) -> None:
+        prop_keys = list(TIER1_JSON_SCHEMA["properties"].keys())
+        req_keys = list(TIER1_JSON_SCHEMA["required"])
+        self.assertLess(prop_keys.index("reason"), prop_keys.index("action"))
+        self.assertLess(req_keys.index("reason"), req_keys.index("action"))
+        self.assertIn("ALL sleep states", SYSTEM_PROMPT_HEADER)
+        self.assertIn("stopped_heating", SYSTEM_PROMPT_HEADER)
+        self.assertIn("switch.bedroom_2_pet_outlet_cat_feeder", SYSTEM_PROMPT_HEADER)
 
 
 if __name__ == "__main__":

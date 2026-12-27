@@ -10,12 +10,12 @@ import signal
 import time
 from typing import Any
 
-from ha_monitor.alerts import AlertManager, BenignClearanceTracker
+from ha_monitor.alerts import AlertManager, BenignClearanceTracker, NEVER_SUPPRESS_DOMAINS
 from ha_monitor.coalescer import EpisodeCoalescer
 from ha_monitor.config import MonitorConfig
 from ha_monitor.filter import SemanticEvent, TelemetryFilter
 from ha_monitor.state import ShadowState
-from ha_monitor.tier1 import Tier1Watcher
+from ha_monitor.tier1 import Tier1Verdict, Tier1Watcher
 from ha_monitor.tier2 import (
     Tier2Investigator,
     archive_and_clean_conversation,
@@ -55,117 +55,65 @@ def _build_components(
     return tier1, tier2, alerts
 
 
-async def _process_episode(
+async def _run_tier2_escalation(
     config: MonitorConfig,
     events: list[SemanticEvent],
+    context_summary: str,
+    t1: Tier1Verdict,
+    recent_list: list[str],
     shadow: ShadowState,
-    tier1: Tier1Watcher,
     tier2: Tier2Investigator,
     alerts: AlertManager,
     clearances: BenignClearanceTracker,
     recent_episodes: deque[str],
     now: float,
+    tier2_semaphore: asyncio.Semaphore | None = None,
+    in_flight_entities: dict[str, int] | None = None,
+    tracked_entities: set[str] | None = None,
 ) -> None:
-    if not events:
-        return
-
-    context_summary = shadow.build_context_summary(now)
-    active = alerts.active_fingerprints(now)
-    recent_list = list(recent_episodes)
-    cleared_notes = clearances.active_notes(now)
-
     try:
-        t1 = await asyncio.to_thread(
-            tier1.evaluate, events, context_summary, recent_list, active, cleared_notes
-        )
-    except Exception as exc:
-        logger.warning("Tier-1 evaluation failed (%d events): %s", len(events), exc)
-        alerts.append_journal(
-            {
-                "ts": now,
-                "source": "tier1_error",
-                "event_count": len(events),
-                "error": str(exc),
-            }
-        )
-        return
-
-    logger.info(
-        "Tier-1 verdict: action=%s events=%d reason=%s",
-        t1.action,
-        len(events),
-        t1.reason,
-    )
-
-    if t1.action == "ignore":
-        recent_episodes.append(f"[ignore] {t1.reason or t1.note}")
-        return
-
-    if t1.action == "escalate" and clearances.is_suppressed(
-        events, t1.entities_of_interest, now
-    ):
-        logger.info(
-            "Suppressing repeat Tier-1 escalation covered by recent Tier-2 benign clearance (entities=%s)",
-            ",".join(t1.entities_of_interest or sorted({e.entity_id for e in events})),
-        )
-        recent_episodes.append(f"[suppressed_benign] {t1.reason or t1.note}")
-        alerts.append_journal(
-            {
-                "ts": now,
-                "source": "tier1_suppressed",
-                "reason": t1.reason,
-                "entities": t1.entities_of_interest,
-            }
-        )
-        return
-
-    if t1.action == "log_watch":
-        recent_episodes.append(f"[log_watch] {t1.reason or t1.note}")
-        alerts.append_journal(
-            {
-                "ts": now,
-                "source": "tier1_watch",
-                "reason": t1.reason,
-                "note": t1.note,
-                "entities": t1.entities_of_interest,
-                "events": [
-                    {
-                        "entity_id": e.entity_id,
-                        "kind": e.kind,
-                        "detail": e.detail,
-                    }
-                    for e in events
-                ],
-            }
-        )
-        return
-
-    try:
-        t2 = await asyncio.to_thread(
-            tier2.investigate_escalation, events, context_summary, t1, recent_list
-        )
+        if tier2_semaphore is not None:
+            async with tier2_semaphore:
+                t2 = await asyncio.to_thread(
+                    tier2.investigate_escalation, events, context_summary, t1, recent_list
+                )
+        else:
+            t2 = await asyncio.to_thread(
+                tier2.investigate_escalation, events, context_summary, t1, recent_list
+            )
     except Exception as exc:
         logger.error("Tier-2 investigation failed: %s", exc)
         recent_episodes.append(f"[tier2_error] {t1.reason or t1.note}")
-        alerts.append_journal(
+        await asyncio.to_thread(
+            alerts.append_journal,
             {
                 "ts": now,
                 "source": "tier2_error",
                 "tier1_reason": t1.reason,
                 "error": str(exc),
-            }
+            },
         )
         return
+    finally:
+        if in_flight_entities is not None and tracked_entities:
+            for eid in tracked_entities:
+                remaining = in_flight_entities.get(eid, 0) - 1
+                if remaining <= 0:
+                    in_flight_entities.pop(eid, None)
+                else:
+                    in_flight_entities[eid] = remaining
 
+    valid_entities = set(shadow.entities.keys())
     if not t2.alert:
-        cleared_entities = {e.entity_id for e in events} | set(t1.entities_of_interest)
+        cleared_entities = {e.entity_id for e in events} | (
+            set(t1.entities_of_interest) & valid_entities
+        )
         clearance_note = t2.suggested_baseline_note or t2.title or t2.message[:160]
         clearances.record(cleared_entities, clearance_note, time.time())
         recent_episodes.append(f"[cleared_benign] {t2.title or clearance_note}")
     else:
         recent_episodes.append(f"[alert:{t2.severity}] {t2.title}")
 
-    valid_entities = set(shadow.entities.keys())
     notified = await asyncio.to_thread(alerts.dispatch, t2, now, valid_entities)
     saved_transcript: str | None = None
     if not t2.alert and t2.conversation_id:
@@ -188,7 +136,8 @@ async def _process_episode(
         notified,
         len(t2.proposed_actions),
     )
-    alerts.append_journal(
+    await asyncio.to_thread(
+        alerts.append_journal,
         {
             "ts": now,
             "source": "tier2_escalation",
@@ -211,8 +160,156 @@ async def _process_episode(
             "saved_transcript": saved_transcript,
             "notified": notified,
             "suggested_baseline_note": t2.suggested_baseline_note,
-        }
+        },
     )
+
+
+async def _process_episode(
+    config: MonitorConfig,
+    events: list[SemanticEvent],
+    context_summary: str,
+    shadow: ShadowState,
+    tier1: Tier1Watcher,
+    tier2: Tier2Investigator,
+    alerts: AlertManager,
+    clearances: BenignClearanceTracker,
+    recent_episodes: deque[str],
+    now: float,
+    tier2_semaphore: asyncio.Semaphore | None = None,
+    tier2_tasks: set[asyncio.Task[None]] | None = None,
+    in_flight_entities: dict[str, int] | None = None,
+) -> None:
+    if not events:
+        return
+
+    active = alerts.active_fingerprints(now)
+    recent_list = list(recent_episodes)
+    cleared_notes = clearances.active_notes(now)
+
+    try:
+        t1 = await asyncio.to_thread(
+            tier1.evaluate, events, context_summary, recent_list, active, cleared_notes
+        )
+    except Exception as exc:
+        logger.warning("Tier-1 evaluation failed (%d events): %s", len(events), exc)
+        await asyncio.to_thread(
+            alerts.append_journal,
+            {
+                "ts": now,
+                "source": "tier1_error",
+                "event_count": len(events),
+                "error": str(exc),
+            },
+        )
+        return
+
+    logger.info(
+        "Tier-1 verdict: action=%s events=%d reason=%s",
+        t1.action,
+        len(events),
+        t1.reason,
+    )
+
+    if t1.action == "ignore":
+        recent_episodes.append(f"[ignore] {t1.reason or t1.note}")
+        return
+
+    if t1.action == "escalate" and clearances.is_suppressed(
+        events, t1.entities_of_interest, now
+    ):
+        logger.info(
+            "Suppressing repeat Tier-1 escalation covered by recent Tier-2 benign clearance (entities=%s)",
+            ",".join(sorted({e.entity_id for e in events})),
+        )
+        recent_episodes.append(f"[suppressed_benign] {t1.reason or t1.note}")
+        await asyncio.to_thread(
+            alerts.append_journal,
+            {
+                "ts": now,
+                "source": "tier1_suppressed",
+                "reason": t1.reason,
+                "entities": sorted({e.entity_id for e in events}),
+            },
+        )
+        return
+
+    if t1.action == "log_watch":
+        recent_episodes.append(f"[log_watch] {t1.reason or t1.note}")
+        await asyncio.to_thread(
+            alerts.append_journal,
+            {
+                "ts": now,
+                "source": "tier1_watch",
+                "reason": t1.reason,
+                "note": t1.note,
+                "entities": t1.entities_of_interest,
+                "events": [
+                    {
+                        "entity_id": e.entity_id,
+                        "kind": e.kind,
+                        "detail": e.detail,
+                    }
+                    for e in events
+                ],
+            },
+        )
+        return
+
+    event_entities = {ev.entity_id for ev in events if ev.entity_id}
+    if (
+        in_flight_entities is not None
+        and not any(ev.urgent for ev in events)
+        and event_entities
+        and not any(
+            eid.split(".", 1)[0] in NEVER_SUPPRESS_DOMAINS for eid in event_entities
+        )
+        and all(in_flight_entities.get(eid, 0) > 0 for eid in event_entities)
+    ):
+        logger.info(
+            "Suppressing duplicate Tier-1 escalation while Tier-2 investigation is already in flight (entities=%s)",
+            ",".join(sorted(event_entities)),
+        )
+        recent_episodes.append(f"[suppressed_inflight] {t1.reason or t1.note}")
+        await asyncio.to_thread(
+            alerts.append_journal,
+            {
+                "ts": now,
+                "source": "tier1_suppressed",
+                "reason": t1.reason,
+                "entities": sorted(event_entities),
+                "in_flight": True,
+            },
+        )
+        return
+
+    tracked_entities: set[str] = set()
+    if in_flight_entities is not None:
+        tracked_entities = event_entities
+        for eid in tracked_entities:
+            in_flight_entities[eid] = in_flight_entities.get(eid, 0) + 1
+
+    coro = _run_tier2_escalation(
+        config=config,
+        events=events,
+        context_summary=context_summary,
+        t1=t1,
+        recent_list=recent_list,
+        shadow=shadow,
+        tier2=tier2,
+        alerts=alerts,
+        clearances=clearances,
+        recent_episodes=recent_episodes,
+        now=now,
+        tier2_semaphore=tier2_semaphore,
+        in_flight_entities=in_flight_entities,
+        tracked_entities=tracked_entities,
+    )
+    if tier2_tasks is not None:
+        task = asyncio.create_task(coro)
+        tier2_tasks.add(task)
+        task.add_done_callback(tier2_tasks.discard)
+    else:
+        await coro
 
 
 async def run_daemon(config: MonitorConfig) -> None:
@@ -250,7 +347,10 @@ async def run_daemon(config: MonitorConfig) -> None:
     )
     recent_episodes: deque[str] = deque(maxlen=5)
     stop_event = asyncio.Event()
-    episode_queue: asyncio.Queue[list[SemanticEvent]] = asyncio.Queue()
+    episode_queue: asyncio.Queue[tuple[list[SemanticEvent], str, float]] = asyncio.Queue()
+    tier2_semaphore = asyncio.Semaphore(2)
+    tier2_tasks: set[asyncio.Task[None]] = set()
+    in_flight_entities: dict[str, int] = {}
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -262,12 +362,14 @@ async def run_daemon(config: MonitorConfig) -> None:
     async def on_event(event: dict[str, Any], is_initial: bool) -> None:
         now = time.time()
         if is_initial:
-            shadow.entities.clear()
+            shadow.reset()
         changes = shadow.apply_event(event, now=now)
         if is_initial:
             # Seed numeric deadbands on initial sync and reconnect without emitting startup floods.
             for ch in changes:
-                telemetry_filter.process(ch, shadow.household_context())
+                telemetry_filter.process(
+                    ch, shadow.household_context(), known_entities=shadow.entities
+                )
             logger.info("Initial entity sync complete (%d entities)", len(shadow.entities))
             return
         ctx = shadow.household_context()
@@ -295,7 +397,7 @@ async def run_daemon(config: MonitorConfig) -> None:
                             }
                         )
                 continue
-            semantic = telemetry_filter.process(ch, ctx)
+            semantic = telemetry_filter.process(ch, ctx, known_entities=shadow.entities)
             if semantic is not None:
                 coalescer.add(semantic, now)
 
@@ -310,25 +412,32 @@ async def run_daemon(config: MonitorConfig) -> None:
             if coalescer.should_flush(now):
                 episode = coalescer.flush(now)
                 if episode:
-                    await episode_queue.put(episode)
+                    snapshot = shadow.build_context_summary(now)
+                    await episode_queue.put((episode, snapshot, now))
             await asyncio.sleep(0.5)
 
     async def worker_task() -> None:
         while not stop_event.is_set() or not episode_queue.empty():
             try:
-                episode = await asyncio.wait_for(episode_queue.get(), timeout=0.5)
+                episode, context_summary, flush_now = await asyncio.wait_for(
+                    episode_queue.get(), timeout=0.5
+                )
             except asyncio.TimeoutError:
                 continue
             await _process_episode(
                 config=config,
                 events=episode,
+                context_summary=context_summary,
                 shadow=shadow,
                 tier1=tier1,
                 tier2=tier2,
                 alerts=alerts,
                 clearances=clearances,
                 recent_episodes=recent_episodes,
-                now=time.time(),
+                now=flush_now,
+                tier2_semaphore=tier2_semaphore,
+                tier2_tasks=tier2_tasks,
+                in_flight_entities=in_flight_entities,
             )
             episode_queue.task_done()
 
@@ -345,9 +454,10 @@ async def run_daemon(config: MonitorConfig) -> None:
         asyncio.create_task(worker_task()),
     ]
     await stop_event.wait()
-    for task in tasks:
+    all_tasks = tasks + list(tier2_tasks)
+    for task in all_tasks:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.gather(*all_tasks, return_exceptions=True)
 
 
 def run_audit(config: MonitorConfig) -> int:
