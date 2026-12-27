@@ -1,0 +1,38 @@
+[package]
+name = "hydra-deploy"
+version = "0.1.0"
+edition = "2024"
+description = "Publish NixOS deployments from Hydra to GitHub Deployments and Check Runs via NATS"
+publish = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = "warn"
+nursery = "warn"
+
+[dependencies]
+askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
+async-nats = "0.49"
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "http2", "charset"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+strip-ansi-escapes = "0.2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "process", "fs", "net"] }
+url = "2"
+uuid = { version = "1", default-features = false }

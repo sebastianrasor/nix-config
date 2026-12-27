@@ -1,56 +1,93 @@
 {
-  lib,
+  cacert,
+  cargo,
+  craneLib,
   git,
   github-app-token,
-  natscli,
+  lib,
+  makeWrapper,
   openssh,
-  python3Packages,
+  rustc,
+  writeShellApplication,
 }:
-python3Packages.buildPythonApplication {
-  pname = "hydra-deploy";
-  version = "0.1.0";
-  pyproject = true;
-
+let
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
-      ./pyproject.toml
-      ./src
-      ./tests
+      (craneLib.fileset.commonCargoSources ./.)
+      ./templates
     ];
   };
 
-  build-system = [ python3Packages.setuptools ];
-
-  nativeBuildInputs = [
-    git
-    natscli
-    openssh
-  ];
-
-  makeWrapperArgs = [
-    "--prefix"
-    "PATH"
-    ":"
-    (lib.makeBinPath [
-      git
-      github-app-token
-      natscli
-      openssh
-    ])
-  ];
-
-  doCheck = true;
-
-  checkPhase = ''
-    runHook preCheck
-    python3 -m unittest discover -s tests -v
-    runHook postCheck
-  '';
-
-  meta = {
-    description = "Publish NixOS deployments from Hydra to GitHub Deployments and Check Runs via NATS";
-    mainProgram = "hydra-deploy";
-    platforms = [ "x86_64-linux" ];
+  cargoArtifacts = craneLib.buildDepsOnly {
+    inherit src;
+    strictDeps = true;
   };
-}
+
+  packageArgs = {
+    inherit src cargoArtifacts;
+    strictDeps = true;
+    nativeCheckInputs = [
+      cacert
+      git
+      openssh
+    ];
+    preCheck = ''
+      export HOME="$(mktemp -d)"
+      export SSL_CERT_FILE="${cacert}/etc/ssl/certs/ca-bundle.crt"
+    '';
+  };
+
+  updateScript = writeShellApplication {
+    name = "update-hydra-deploy";
+    runtimeInputs = [
+      cargo
+      rustc
+    ];
+    text = ''
+      manifest="packages/hydra-deploy/Cargo.toml"
+      if [ ! -f "$manifest" ]; then
+        echo "Run from the repository root containing $manifest" >&2
+        exit 1
+      fi
+
+      cargo update --manifest-path "$manifest"
+    '';
+  };
+in
+craneLib.buildPackage (
+  packageArgs
+  // {
+    nativeBuildInputs = [ makeWrapper ];
+
+    postInstall = ''
+      wrapProgram "$out/bin/hydra-deploy" \
+        --prefix PATH : "${
+          lib.makeBinPath [
+            git
+            github-app-token
+            openssh
+          ]
+        }"
+    '';
+
+    passthru = {
+      inherit updateScript;
+      checks = {
+        clippy = craneLib.cargoClippy (
+          packageArgs
+          // {
+            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+          }
+        );
+        rustfmt = craneLib.cargoFmt { inherit src; };
+      };
+    };
+
+    meta = {
+      description = "Publish NixOS deployments from Hydra to GitHub Deployments and Check Runs via NATS";
+      mainProgram = "hydra-deploy";
+      platforms = [ "x86_64-linux" ];
+    };
+  }
+)
