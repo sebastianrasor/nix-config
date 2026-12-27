@@ -18,11 +18,18 @@ pedantic = "warn"
 nursery = "warn"
 
 [dependencies]
+anyhow = "1"
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
-percent-encoding = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tempfile = "3"
-thiserror = "2"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+url = "2"
+
+[dev-dependencies]
+mockito = "1"
+serde_json = "1"

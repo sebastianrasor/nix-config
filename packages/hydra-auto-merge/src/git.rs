@@ -1,40 +1,60 @@
 //! GitHub App token retrieval and bare-repo PR commit verification.
 
-use std::ffi::OsString;
-use std::fmt;
-use std::io;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
+use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use clap::Args;
+use secrecy::{ExposeSecret, SecretString};
 
-/// Error returned by git or `github-app-token` subprocess operations.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum GitError {
-    #[error("failed to spawn {cmd}: {source}")]
-    Spawn {
-        cmd: String,
-        #[source]
-        source: io::Error,
-    },
+use crate::github::Repo;
 
-    #[error("{context}: {detail}")]
-    CommandFailed { context: String, detail: String },
+/// CLI configuration for fetching GitHub App installation tokens via `github-app-token`.
+#[derive(Debug, Clone, Args)]
+pub struct GitHubAppConfig {
+    #[arg(long, default_value = "/var/lib/hydra/github-app")]
+    pub github_app_dir: PathBuf,
+    #[arg(long)]
+    pub app_id: Option<String>,
+    #[arg(long)]
+    pub installation_id: Option<String>,
+    #[arg(long)]
+    pub private_key: Option<PathBuf>,
+}
 
-    #[error("failed to create temporary directory: {source}")]
-    TempDir {
-        #[source]
-        source: io::Error,
-    },
-
-    #[error("{context}: {source}")]
-    InvalidUtf8 {
-        context: String,
-        #[source]
-        source: std::string::FromUtf8Error,
-    },
+impl GitHubAppConfig {
+    /// Fetch a GitHub App installation token via `github-app-token`, or `Ok(None)` if unconfigured.
+    ///
+    /// # Errors
+    /// Returns an error if spawning `github-app-token` fails, it exits non-zero, or output is non-UTF-8.
+    pub fn fetch_token(&self) -> Result<Option<SecretString>> {
+        let mut cmd = Command::new("github-app-token");
+        cmd.args(["token", "--optional", "--config-dir"])
+            .arg(&self.github_app_dir)
+            .stdin(Stdio::null());
+        for (flag, value) in [
+            ("--app-id", self.app_id.as_deref().map(OsStr::new)),
+            (
+                "--installation-id",
+                self.installation_id.as_deref().map(OsStr::new),
+            ),
+            (
+                "--private-key",
+                self.private_key.as_deref().map(Path::as_os_str),
+            ),
+        ] {
+            if let Some(v) = value.filter(|s| !s.is_empty()) {
+                cmd.arg(flag).arg(v);
+            }
+        }
+        let stdout = run_checked(&mut cmd, "github-app-token")?;
+        let token = stdout.trim();
+        Ok((!token.is_empty()).then(|| SecretString::from(token)))
+    }
 }
 
 /// Reason a PR commit was skipped from fast-forwarding.
@@ -48,42 +68,27 @@ pub enum SkipReason {
 }
 
 impl SkipReason {
-    /// Returns `true` when this rejection stays valid as long as `head_sha` is unchanged.
     #[must_use]
     pub const fn is_permanent_for_sha(&self) -> bool {
         matches!(self, Self::Unsigned | Self::InvalidParents)
     }
 }
 
-impl fmt::Display for SkipReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ShaMismatch => f.write_str("sha_mismatch"),
-            Self::InvalidParents => f.write_str("invalid_parents"),
-            Self::Outdated(sha) => write!(f, "outdated:{sha}"),
-            Self::MultiCommit(sha) => write!(f, "multi_commit:{sha}"),
-            Self::Unsigned => f.write_str("unsigned"),
-        }
-    }
-}
-
-/// Outcome of verifying a PR commit's SHA, parent linearity, and SSH signature.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerifyResult {
-    Ok,
-    Rejected { reason: SkipReason, message: String },
-}
-
 /// Inputs required to fetch and verify a PR head commit.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyRequest<'a> {
-    pub repo: &'a str,
+    pub repo: &'a Repo,
     pub pr_num: u64,
     pub head_sha: &'a str,
     pub main_sha: &'a str,
-    pub allowed_signers: &'a Path,
-    pub token: &'a str,
-    pub clone_url: Option<&'a str>,
+    pub token: &'a SecretString,
+}
+
+/// Remote git source for fetching a PR head ref.
+#[derive(Debug, Clone, Copy)]
+pub enum GitRemote<'a> {
+    GitHub,
+    Url(&'a str),
 }
 
 /// Return up to the first 12 Unicode scalar values of a SHA string without panicking.
@@ -93,9 +98,61 @@ pub fn short_sha(sha: &str) -> &str {
     &sha[..end]
 }
 
-/// Extract parent commit SHAs from the header of `git cat-file -p <commit>`.
-#[must_use]
-pub fn parse_commit_parents(raw_commit: &str) -> Vec<&str> {
+fn git_cmd(repo_dir: Option<&Path>) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.stdin(Stdio::null())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(dir) = repo_dir {
+        cmd.arg("-C").arg(dir);
+    }
+    cmd
+}
+
+fn run_checked(cmd: &mut Command, label: &str) -> Result<String> {
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed to spawn {label}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("{label} failed: exit status {}", output.status);
+        }
+        bail!("{label} failed: {detail}");
+    }
+    String::from_utf8(output.stdout).with_context(|| format!("{label} stdout was not UTF-8"))
+}
+
+fn fetch_pr_head(repo_dir: &Path, req: &VerifyRequest<'_>, remote: GitRemote<'_>) -> Result<()> {
+    let remote_url = match remote {
+        GitRemote::GitHub => format!("https://github.com/{}.git", req.repo),
+        GitRemote::Url(url) => url.to_owned(),
+    };
+    let mut cmd = git_cmd(Some(repo_dir));
+    if matches!(remote, GitRemote::GitHub) {
+        let basic = STANDARD.encode(format!("x-access-token:{}", req.token.expose_secret()));
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Basic {basic}"),
+            );
+    }
+    cmd.args([
+        "fetch",
+        "-q",
+        "--depth=1",
+        "--filter=blob:none",
+        "--no-tags",
+        &remote_url,
+        &format!("refs/pull/{}/head", req.pr_num),
+    ]);
+    run_checked(&mut cmd, "git fetch")?;
+    Ok(())
+}
+
+fn parse_commit_parents(raw_commit: &str) -> Vec<&str> {
     let header = raw_commit
         .split_once("\n\n")
         .map_or(raw_commit, |(head, _)| head);
@@ -105,196 +162,79 @@ pub fn parse_commit_parents(raw_commit: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Fetch a GitHub App installation token via `github-app-token`.
-///
-/// Returns `Ok(None)` when credentials are not yet present.
-///
-/// # Errors
-/// Returns [`GitError`] if spawning `github-app-token` fails, it exits non-zero,
-/// or its stdout is not valid UTF-8.
-pub fn fetch_app_token(
-    github_app_dir: &Path,
-    app_id: Option<&str>,
-    installation_id: Option<&str>,
-    private_key: Option<&str>,
-) -> Result<Option<String>, GitError> {
-    let mut cmd = Command::new("github-app-token");
-    cmd.args(["token", "--optional", "--config-dir"])
-        .arg(github_app_dir);
-    for (flag, value) in [
-        ("--app-id", app_id),
-        ("--installation-id", installation_id),
-        ("--private-key", private_key),
-    ] {
-        if let Some(v) = value.filter(|s| !s.is_empty()) {
-            cmd.args([flag, v]);
-        }
-    }
-    cmd.stdin(Stdio::null());
-
-    let stdout = run_checked(&mut cmd, "github-app-token", "github-app-token failed")?;
-    let token = stdout.trim();
-    Ok((!token.is_empty()).then(|| token.to_owned()))
-}
-
-fn git_command(token: &str, use_github_auth: bool) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.stdin(Stdio::null())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if use_github_auth {
-        let basic = STANDARD.encode(format!("x-access-token:{token}"));
-        cmd.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
-            .env(
-                "GIT_CONFIG_VALUE_0",
-                format!("Authorization: Basic {basic}"),
-            );
-    }
-    cmd
-}
-
-fn run_output(cmd: &mut Command, label: &str) -> Result<Output, GitError> {
-    cmd.output().map_err(|source| GitError::Spawn {
-        cmd: label.to_owned(),
-        source,
-    })
-}
-
-fn run_checked(cmd: &mut Command, label: &str, fail_context: &str) -> Result<String, GitError> {
-    let output = run_output(cmd, label)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let detail = if stderr.is_empty() {
-            format!("exit status {}", output.status)
-        } else {
-            stderr
-        };
-        return Err(GitError::CommandFailed {
-            context: fail_context.to_owned(),
-            detail,
-        });
-    }
-    String::from_utf8(output.stdout).map_err(|source| GitError::InvalidUtf8 {
-        context: format!("{label} stdout was not UTF-8"),
-        source,
-    })
-}
-
 /// Fetch a PR head into a temporary bare repo and verify SHA, linearity, and SSH signature.
 ///
+/// Returns `Ok(None)` when valid, or `Ok(Some(reason))` when rejected.
+///
 /// # Errors
-/// Returns [`GitError`] if temporary directory creation or required git subprocesses fail.
-pub fn verify_pr_commit(req: &VerifyRequest<'_>) -> Result<VerifyResult, GitError> {
-    let use_github_auth = req.clone_url.is_none();
-    let remote_url = req.clone_url.map_or_else(
-        || format!("https://github.com/{}.git", req.repo),
-        str::to_owned,
+/// Returns an error if `allowed_signers` is missing/not a file, tempdir creation fails,
+/// or required git subprocesses fail.
+pub fn verify_pr_commit(
+    req: &VerifyRequest<'_>,
+    allowed_signers: impl AsRef<Path>,
+    remote: GitRemote<'_>,
+) -> Result<Option<SkipReason>> {
+    let allowed_signers = allowed_signers.as_ref();
+    let meta = fs::metadata(allowed_signers).with_context(|| {
+        format!(
+            "cannot read allowed_signers file {}",
+            allowed_signers.display()
+        )
+    })?;
+    ensure!(
+        meta.is_file(),
+        "allowed_signers path is not a regular file: {}",
+        allowed_signers.display()
     );
+
     let tmp_dir = tempfile::Builder::new()
         .prefix("hydra-auto-merge-")
         .tempdir()
-        .map_err(|source| GitError::TempDir { source })?;
+        .context("failed to create temporary directory")?;
     let repo_dir = tmp_dir.path().join("repo.git");
-    let git_in_repo = || {
-        let mut cmd = git_command(req.token, use_github_auth);
-        cmd.arg("-C").arg(&repo_dir);
-        cmd
-    };
-    let pr_num = req.pr_num;
-
     run_checked(
-        git_command(req.token, use_github_auth)
-            .args(["init", "--bare", "-q"])
-            .arg(&repo_dir),
+        git_cmd(None).args(["init", "--bare", "-q"]).arg(&repo_dir),
         "git init",
-        "git init --bare failed",
     )?;
-    run_checked(
-        git_in_repo().args([
-            "fetch",
-            "-q",
-            "--depth=1",
-            "--filter=blob:none",
-            "--no-tags",
-            &remote_url,
-            &format!("refs/pull/{pr_num}/head"),
-        ]),
-        "git fetch",
-        &format!("git fetch failed for PR #{pr_num}"),
-    )?;
+    fetch_pr_head(&repo_dir, req, remote)?;
+
     let fetched_sha = run_checked(
-        git_in_repo().args(["rev-parse", "FETCH_HEAD"]),
+        git_cmd(Some(&repo_dir)).args(["rev-parse", "FETCH_HEAD"]),
         "git rev-parse",
-        &format!("git rev-parse FETCH_HEAD failed for PR #{pr_num}"),
     )?;
-    let fetched_sha = fetched_sha.trim();
-    if fetched_sha != req.head_sha {
-        return Ok(VerifyResult::Rejected {
-            reason: SkipReason::ShaMismatch,
-            message: format!(
-                "PR #{pr_num}: FETCH_HEAD {} != expected {}",
-                short_sha(fetched_sha),
-                short_sha(req.head_sha)
-            ),
-        });
+    if fetched_sha.trim() != req.head_sha {
+        return Ok(Some(SkipReason::ShaMismatch));
     }
 
+    // Use `cat-file -p` rather than `git show`/`rev-list` because `--depth=1` shallow
+    // grafts hide parent commits in high-level history commands.
     let raw_commit = run_checked(
-        git_in_repo().args(["cat-file", "-p", req.head_sha]),
+        git_cmd(Some(&repo_dir)).args(["cat-file", "-p", req.head_sha]),
         "git cat-file",
-        &format!("git cat-file -p failed for PR #{pr_num}"),
     )?;
-    if let Some(rejected) = check_commit_parents(req, &raw_commit) {
-        return Ok(rejected);
+    match parse_commit_parents(&raw_commit).as_slice() {
+        [parent] if *parent == req.main_sha => {}
+        [_] => return Ok(Some(SkipReason::Outdated(req.main_sha.to_owned()))),
+        _ => return Ok(Some(SkipReason::InvalidParents)),
     }
 
-    let mut allowed_signers_arg = OsString::from("gpg.ssh.allowedSignersFile=");
-    allowed_signers_arg.push(req.allowed_signers);
-    let verify = run_output(
-        git_in_repo()
-            .args(["-c", "gpg.format=ssh", "-c"])
-            .arg(&allowed_signers_arg)
-            .args(["verify-commit", req.head_sha]),
-        "git verify-commit",
-    )?;
+    let mut signers_cfg = OsString::from("gpg.ssh.allowedSignersFile=");
+    signers_cfg.push(allowed_signers);
+    let verify = git_cmd(Some(&repo_dir))
+        .args(["-c", "gpg.format=ssh", "-c"])
+        .arg(&signers_cfg)
+        .args(["verify-commit", req.head_sha])
+        .output()
+        .context("failed to spawn git verify-commit")?;
     if !verify.status.success() {
-        return Ok(VerifyResult::Rejected {
-            reason: SkipReason::Unsigned,
-            message: format!(
-                "PR #{pr_num} ({}): commit is unsigned or not signed by an allowed key; skipping",
-                short_sha(req.head_sha)
-            ),
-        });
+        let stderr = String::from_utf8_lossy(&verify.stderr);
+        tracing::debug!(
+            pr = req.pr_num,
+            sha = short_sha(req.head_sha),
+            stderr = stderr.trim(),
+            "git verify-commit failed"
+        );
+        return Ok(Some(SkipReason::Unsigned));
     }
-
-    Ok(VerifyResult::Ok)
-}
-
-fn check_commit_parents(req: &VerifyRequest<'_>, raw_commit: &str) -> Option<VerifyResult> {
-    let parents = parse_commit_parents(raw_commit);
-    if parents.len() != 1 {
-        return Some(VerifyResult::Rejected {
-            reason: SkipReason::InvalidParents,
-            message: format!(
-                "PR #{} ({}): expected 1 parent, found {}",
-                req.pr_num,
-                short_sha(req.head_sha),
-                parents.len()
-            ),
-        });
-    }
-    if parents[0] != req.main_sha {
-        return Some(VerifyResult::Rejected {
-            reason: SkipReason::Outdated(req.main_sha.to_owned()),
-            message: format!(
-                "PR #{} ({}): parent {} != base {}; rebase & re-sign required",
-                req.pr_num,
-                short_sha(req.head_sha),
-                short_sha(parents[0]),
-                short_sha(req.main_sha)
-            ),
-        });
-    }
-    None
+    Ok(None)
 }

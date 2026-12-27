@@ -1,15 +1,17 @@
 //! CLI entrypoint for `hydra-auto-merge`.
 
-use std::io::{self, Write};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
+use std::time::Duration;
 
 use clap::Parser;
+use url::Url;
 
-use hydra_auto_merge::git::{fetch_app_token, verify_pr_commit};
-use hydra_auto_merge::github::{DEFAULT_API_BASE, GitHubClient};
-use hydra_auto_merge::merge::{LoopConfig, PollState, run_loop, run_once};
+use hydra_auto_merge::git::{GitHubAppConfig, GitRemote, verify_pr_commit};
+use hydra_auto_merge::github::{DEFAULT_API_BASE, GitHubClient, Repo};
+use hydra_auto_merge::merge::{AutoMerger, MergeConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,78 +20,48 @@ use hydra_auto_merge::merge::{LoopConfig, PollState, run_loop, run_once};
 )]
 struct Cli {
     #[arg(long, default_value = "sebastianrasor/nix-config")]
-    repo: String,
-
+    repo: Repo,
     #[arg(long, default_value = "main")]
     base: String,
-
     #[arg(long, default_value = "ci/hydra:required")]
     required_context: String,
-
     #[arg(long)]
     allowed_signers: PathBuf,
-
-    #[arg(long, default_value_t = 20)]
-    poll_interval: u64,
-
-    #[arg(long, default_value = "/var/lib/hydra/github-app")]
-    github_app_dir: PathBuf,
-
-    #[arg(long)]
-    app_id: Option<String>,
-
-    #[arg(long)]
-    installation_id: Option<String>,
-
-    #[arg(long)]
-    private_key: Option<String>,
-
+    #[arg(long, default_value = "20")]
+    poll_interval: NonZeroU64,
+    #[command(flatten)]
+    github_app: GitHubAppConfig,
     #[arg(long, default_value = DEFAULT_API_BASE)]
-    api_base: String,
-
+    api_base: Url,
     #[arg(long)]
     once: bool,
 }
 
-fn write_line_flushed(mut stream: impl Write, line: &str) {
-    let _ = writeln!(stream, "{line}");
-    let _ = stream.flush();
+fn run(cli: Cli) -> anyhow::Result<()> {
+    let client = GitHubClient::new(&cli.api_base, cli.repo)?;
+    let github_app = cli.github_app;
+    let allowed_signers = cli.allowed_signers;
+    let config = MergeConfig {
+        base: cli.base,
+        required_context: cli.required_context,
+        poll_interval: Duration::from_secs(cli.poll_interval.get()),
+        github_app_dir: github_app.github_app_dir.clone(),
+        once: cli.once,
+    };
+    let mut merger = AutoMerger::new(config, client, |req| {
+        verify_pr_commit(req, &allowed_signers, GitRemote::GitHub)
+    });
+    merger.run_loop(|| github_app.fetch_token(), thread::sleep)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let config = LoopConfig {
-        repo: cli.repo,
-        base: cli.base,
-        required_context: cli.required_context,
-        allowed_signers: cli.allowed_signers,
-        poll_interval: cli.poll_interval,
-        github_app_dir: cli.github_app_dir,
-        once: cli.once,
-    };
-    let mut state = PollState::new();
-
-    run_loop(
-        &config,
-        &mut state,
-        || {
-            fetch_app_token(
-                &config.github_app_dir,
-                cli.app_id.as_deref(),
-                cli.installation_id.as_deref(),
-                cli.private_key.as_deref(),
-            )
-        },
-        |token, state, run_config| {
-            let client = GitHubClient::new(token, &cli.api_base);
-            run_once(&client, state, run_config, verify_pr_commit, |msg| {
-                write_line_flushed(io::stdout().lock(), msg);
-            })
-        },
-        |msg| write_line_flushed(io::stdout().lock(), msg),
-        |msg| write_line_flushed(io::stderr().lock(), msg),
-        thread::sleep,
-    );
-
-    ExitCode::SUCCESS
+    tracing_subscriber::fmt().with_target(false).init();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %format_args!("{err:#}"), "hydra-auto-merge failed");
+            ExitCode::FAILURE
+        }
+    }
 }

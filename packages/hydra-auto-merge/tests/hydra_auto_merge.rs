@@ -1,184 +1,114 @@
 //! Offline integration tests for `hydra-auto-merge`.
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "mockito server must stay alive across HTTP requests and mock assertions"
+)]
 
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::thread;
 use std::time::Duration;
 
+use anyhow::Result;
+use mockito::{Matcher, Mock, Server, ServerGuard};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use url::Url;
 
-use hydra_auto_merge::git::{
-    GitError, SkipReason, VerifyRequest, VerifyResult, parse_commit_parents, short_sha,
-    verify_pr_commit,
-};
-use hydra_auto_merge::github::{
-    ApiError, ApiResponse, GitHubApi, GitHubClient, encode_query_value, encode_ref_path,
-};
-use hydra_auto_merge::merge::{LoopConfig, MergeError, PollState, RunConfig, run_loop, run_once};
+use hydra_auto_merge::git::{GitRemote, SkipReason, VerifyRequest, short_sha, verify_pr_commit};
+use hydra_auto_merge::github::{GitHubClient, PullsPage, Repo};
+use hydra_auto_merge::merge::{AutoMerger, MergeConfig, WatchPhase};
 
-#[derive(Debug, Clone)]
-struct RecordedCall {
-    method: String,
-    path: String,
-    body: Option<Value>,
-    if_none_match: Option<String>,
+struct MockGitHub {
+    server: ServerGuard,
 }
 
-struct FakeGitHubClient {
-    token: String,
-    pulls_list: Vec<Value>,
-    full_prs: RefCell<BTreeMap<u64, Value>>,
-    statuses: RefCell<BTreeMap<String, Value>>,
-    main_sha: String,
-    pulls_status: u16,
-    patch_error_status: Option<u16>,
-    calls: RefCell<Vec<RecordedCall>>,
-    patches: RefCell<Vec<(String, Value)>>,
-}
-
-impl FakeGitHubClient {
-    fn new(
-        pulls_list: Vec<Value>,
-        full_prs: BTreeMap<u64, Value>,
-        statuses: BTreeMap<String, Value>,
-        main_sha: String,
-    ) -> Self {
+impl MockGitHub {
+    fn new() -> Self {
         Self {
-            token: "ghs_test".to_owned(),
-            pulls_list,
-            full_prs: RefCell::new(full_prs),
-            statuses: RefCell::new(statuses),
-            main_sha,
-            pulls_status: 200,
-            patch_error_status: None,
-            calls: RefCell::new(Vec::new()),
-            patches: RefCell::new(Vec::new()),
+            server: Server::new(),
         }
     }
 
-    fn single_pr(num: u64, sha: &str, commits: u64, main_sha: &str) -> Self {
-        let pr = pr_item(num, sha, false, commits);
-        Self::new(
-            vec![pr.clone()],
-            BTreeMap::from([(num, pr)]),
-            success_status(sha),
-            main_sha.to_owned(),
+    fn client(&self) -> GitHubClient {
+        let base = Url::parse(&format!("{}/", self.server.url())).expect("mockito url");
+        GitHubClient::new(&base, "owner/repo".parse().expect("valid repo")).expect("build client")
+    }
+
+    fn reset(&mut self) {
+        self.server.reset();
+    }
+
+    fn get_json(&mut self, path: &str, body: &Value) -> Mock {
+        self.server
+            .mock("GET", path)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .create()
+    }
+
+    fn mock_pulls_builder(&mut self, base: &str, pulls: &Value, etag: Option<&str>) -> Mock {
+        let mut m = self
+            .server
+            .mock("GET", "/repos/owner/repo/pulls")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("state".into(), "open".into()),
+                Matcher::UrlEncoded("base".into(), base.into()),
+                Matcher::UrlEncoded("per_page".into(), "100".into()),
+            ]))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(pulls.to_string());
+        if let Some(tag) = etag {
+            m = m.with_header("ETag", tag);
+        }
+        m
+    }
+
+    fn mock_pulls(&mut self, base: &str, pulls: &Value, etag: Option<&str>) -> Mock {
+        self.mock_pulls_builder(base, pulls, etag).create()
+    }
+
+    fn mock_status(&mut self, sha: &str, state: &str) -> Mock {
+        let body = json!({ "statuses": [{ "context": "ci/hydra:required", "state": state }] });
+        self.get_json(&format!("/repos/owner/repo/commits/{sha}/status"), &body)
+    }
+
+    fn mock_pull(&mut self, num: u64, pr: &Value) -> Mock {
+        self.get_json(&format!("/repos/owner/repo/pulls/{num}"), pr)
+    }
+
+    fn mock_head_sha(&mut self, branch: &str, sha: &str) -> Mock {
+        self.get_json(
+            &format!("/repos/owner/repo/git/ref/heads/{branch}"),
+            &json!({ "object": { "sha": sha } }),
         )
     }
-}
 
-impl GitHubApi for FakeGitHubClient {
-    fn token(&self) -> &str {
-        &self.token
+    fn mock_patch(&mut self, sha: &str, status: usize, body: &str) -> Mock {
+        self.server
+            .mock("PATCH", "/repos/owner/repo/git/refs/heads/main")
+            .match_header("content-type", "application/json; charset=utf-8")
+            .match_body(Matcher::Json(json!({ "sha": sha, "force": false })))
+            .with_status(status)
+            .with_body(body)
+            .expect(1)
+            .create()
     }
 
-    fn request(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&Value>,
-        if_none_match: Option<&str>,
-    ) -> Result<ApiResponse, ApiError> {
-        self.calls.borrow_mut().push(RecordedCall {
-            method: method.to_owned(),
-            path: path.to_owned(),
-            body: body.cloned(),
-            if_none_match: if_none_match.map(str::to_owned),
-        });
-
-        if method == "GET" && path.starts_with("/repos/") && path.contains("/pulls?") {
-            if self.pulls_status == 304 {
-                return Ok(ApiResponse {
-                    status: 304,
-                    body: None,
-                    headers: BTreeMap::new(),
-                });
-            }
-            let mut headers = BTreeMap::new();
-            headers.insert("etag".to_owned(), "\"etag-1\"".to_owned());
-            return Ok(ApiResponse {
-                status: 200,
-                body: Some(Value::Array(self.pulls_list.clone())),
-                headers,
-            });
-        }
-
-        if method == "GET" && path.ends_with("/status") {
-            let sha = path
-                .split_once("/commits/")
-                .and_then(|(_, rest)| rest.split_once("/status"))
-                .map_or("", |(s, _)| s);
-            let payload = self
-                .statuses
-                .borrow()
-                .get(sha)
-                .cloned()
-                .unwrap_or_else(|| json!({ "statuses": [] }));
-            return Ok(ApiResponse {
-                status: 200,
-                body: Some(payload),
-                headers: BTreeMap::new(),
-            });
-        }
-
-        if method == "GET" && path.contains("/pulls/") {
-            let num: u64 = path
-                .rsplit('/')
-                .next()
-                .expect("PR number segment")
-                .parse()
-                .expect("numeric PR number");
-            let pr = self
-                .full_prs
-                .borrow()
-                .get(&num)
-                .cloned()
-                .expect("PR exists in fake client");
-            return Ok(ApiResponse {
-                status: 200,
-                body: Some(pr),
-                headers: BTreeMap::new(),
-            });
-        }
-
-        if method == "GET" && path.contains("/git/ref/heads/") {
-            return Ok(ApiResponse {
-                status: 200,
-                body: Some(json!({ "object": { "sha": self.main_sha } })),
-                headers: BTreeMap::new(),
-            });
-        }
-
-        if method == "PATCH" && path.contains("/git/refs/heads/") {
-            if let Some(status) = self.patch_error_status {
-                return Err(ApiError::Http {
-                    status,
-                    message: "Update is not a fast forward".to_owned(),
-                });
-            }
-            let payload = body.expect("PATCH body").clone();
-            self.patches
-                .borrow_mut()
-                .push((path.to_owned(), payload.clone()));
-            return Ok(ApiResponse {
-                status: 200,
-                body: Some(json!({ "object": { "sha": payload["sha"] } })),
-                headers: BTreeMap::new(),
-            });
-        }
-
-        panic!("Unexpected request: {method} {path}");
+    fn mock_single_pr(&mut self, num: u64, sha: &str, commits: u64, main_sha: &str) {
+        let pr = pr_json(num, sha, false, commits);
+        self.mock_pulls("main", &json!([pr]), Some("\"etag-1\""));
+        self.mock_status(sha, "success");
+        self.mock_pull(num, &pr);
+        self.mock_head_sha("main", main_sha);
     }
 }
 
 struct GitRepoFixture {
-    _tmp: TempDir,
+    tmp: TempDir,
     origin: PathBuf,
     work: PathBuf,
     allowed_signers: PathBuf,
@@ -189,32 +119,31 @@ struct GitRepoFixture {
 
 impl GitRepoFixture {
     fn new() -> Self {
-        let tmp = TempDir::new().expect("create tempdir");
+        let tmp = TempDir::new().expect("tempdir");
         let root = tmp.path();
-        let origin = root.join("origin.git");
-        let work = root.join("work");
-        let allowed_signers = root.join("allowed_signers");
-        let good_key = gen_key(root, "good");
-        let bad_key = gen_key(root, "bad");
-        let good_pub = fs::read_to_string(root.join("good.pub"))
-            .expect("read good.pub")
-            .trim()
-            .to_owned();
+        let (origin, work, allowed_signers) = (
+            root.join("origin.git"),
+            root.join("work"),
+            root.join("allowed_signers"),
+        );
+        let (good_key, bad_key) = (gen_key(root, "good"), gen_key(root, "bad"));
+        let good_pub = fs::read_to_string(root.join("good.pub")).expect("good.pub");
         fs::write(
             &allowed_signers,
-            format!("sebastian@rasor.us namespaces=\"git\" {good_pub}\n"),
+            format!(
+                "sebastian@rasor.us namespaces=\"git\" {}\n",
+                good_pub.trim()
+            ),
         )
-        .expect("write allowed_signers");
-
+        .expect("signers");
         run_cmd(
             Command::new("git")
                 .args(["init", "--bare", "-q"])
                 .arg(&origin),
         );
         run_cmd(Command::new("git").args(["init", "-q"]).arg(&work));
-
-        let mut fixture = Self {
-            _tmp: tmp,
+        let mut fx = Self {
+            tmp,
             origin,
             work,
             allowed_signers,
@@ -222,683 +151,496 @@ impl GitRepoFixture {
             bad_key,
             base_sha: String::new(),
         };
-        fixture.git(&["config", "user.name", "Test"]);
-        fixture.git(&["config", "user.email", "test@rasor.us"]);
-        fixture.git(&[
+        fx.git(&["config", "user.name", "Test"]);
+        fx.git(&["config", "user.email", "test@rasor.us"]);
+        fx.git(&[
             "remote",
             "add",
             "origin",
-            fixture.origin.to_str().expect("utf-8 origin path"),
+            fx.origin.to_str().expect("utf-8"),
         ]);
-        fixture.base_sha = fixture.commit("base.txt", "base\n", "base commit", None);
-        fixture.git(&["push", "-q", "origin", "HEAD:refs/heads/main"]);
-        fixture
+        fx.base_sha = fx.commit("base.txt", "base\n", "base commit", None);
+        fx.git(&["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        fx
     }
 
     fn git(&self, args: &[&str]) -> String {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&self.work).args(args);
-        run_cmd(&mut cmd)
+        run_cmd(Command::new("git").arg("-C").arg(&self.work).args(args))
     }
 
-    fn commit(
-        &self,
-        filename: &str,
-        content: &str,
-        message: &str,
-        sign_key: Option<&Path>,
-    ) -> String {
-        fs::write(self.work.join(filename), content).expect("write commit file");
-        self.git(&["add", filename]);
+    fn commit(&self, file: &str, content: &str, msg: &str, sign_key: Option<&Path>) -> String {
+        fs::write(self.work.join(file), content).expect("write");
+        self.git(&["add", file]);
         if let Some(key) = sign_key {
-            let signing_key = format!("user.signingkey={}", key.display());
+            let cfg = format!("user.signingkey={}", key.display());
             self.git(&[
                 "-c",
                 "gpg.format=ssh",
                 "-c",
-                &signing_key,
+                &cfg,
                 "commit",
                 "-q",
                 "-S",
                 "-m",
-                message,
+                msg,
             ]);
         } else {
-            self.git(&["commit", "-q", "--no-gpg-sign", "-m", message]);
+            self.git(&["commit", "-q", "--no-gpg-sign", "-m", msg]);
         }
         self.git(&["rev-parse", "HEAD"])
     }
 
     fn push_pr_ref(&self, pr_num: u64, sha: &str) {
-        let refspec = format!("{sha}:refs/pull/{pr_num}/head");
-        self.git(&["push", "-q", "--force", "origin", &refspec]);
+        self.git(&[
+            "push",
+            "-q",
+            "--force",
+            "origin",
+            &format!("{sha}:refs/pull/{pr_num}/head"),
+        ]);
     }
 
-    fn verify(&self, req: &VerifyRequest<'_>) -> Result<VerifyResult, GitError> {
-        let origin_str = self.origin.to_str().expect("utf-8 origin path");
-        let local_req = VerifyRequest {
-            clone_url: Some(origin_str),
-            ..*req
-        };
-        verify_pr_commit(&local_req)
-    }
-
-    fn run_config(&self) -> RunConfig<'_> {
-        RunConfig {
-            repo: "owner/repo",
-            base: "main",
-            required_context: "ci/hydra:required",
-            allowed_signers: &self.allowed_signers,
-        }
-    }
-
-    fn poll(&self, client: &FakeGitHubClient, state: &mut PollState) -> (usize, Vec<String>) {
-        let mut logs = Vec::new();
-        let merged = run_once(
-            client,
-            state,
-            &self.run_config(),
-            |req| self.verify(req),
-            |msg| logs.push(msg.to_owned()),
+    fn verify(&self, req: &VerifyRequest<'_>) -> Result<Option<SkipReason>> {
+        verify_pr_commit(
+            req,
+            &self.allowed_signers,
+            GitRemote::Url(self.origin.to_str().expect("utf-8")),
         )
-        .expect("run_once succeeds");
-        (merged, logs)
     }
 }
 
-fn test_loop_config(tmp: &TempDir, repo: &str, poll_interval: u64) -> LoopConfig {
-    LoopConfig {
-        repo: repo.to_owned(),
+fn test_token() -> SecretString {
+    SecretString::from("ghs_test")
+}
+
+fn test_config(app_dir: PathBuf) -> MergeConfig {
+    MergeConfig {
         base: "main".to_owned(),
         required_context: "ci/hydra:required".to_owned(),
-        allowed_signers: tmp.path().join("allowed_signers"),
-        poll_interval,
-        github_app_dir: tmp.path().to_path_buf(),
+        poll_interval: Duration::from_secs(20),
+        github_app_dir: app_dir,
         once: true,
     }
 }
 
-fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    headers.get(name).map(String::as_str)
-}
-
 fn gen_key(root: &Path, name: &str) -> PathBuf {
-    let priv_key = root.join(name);
+    let key = root.join(name);
     run_cmd(
         Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&priv_key),
+            .arg(&key),
     );
-    priv_key
+    key
 }
 
 fn run_cmd(cmd: &mut Command) -> String {
-    let output = cmd.output().expect("spawn command");
+    let out = cmd.output().expect("spawn");
     assert!(
-        output.status.success(),
-        "command failed ({}): stdout={}, stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        out.status.success(),
+        "failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(output.stdout)
-        .expect("utf-8 stdout")
+    String::from_utf8(out.stdout)
+        .expect("utf-8")
         .trim()
         .to_owned()
 }
 
-fn pr_item(num: u64, sha: &str, draft: bool, commits: u64) -> Value {
-    json!({
-        "number": num,
-        "state": "open",
-        "draft": draft,
-        "commits": commits,
-        "base": { "ref": "main" },
-        "head": { "sha": sha },
-    })
+fn pr_json(num: u64, sha: &str, draft: bool, commits: u64) -> Value {
+    json!({ "number": num, "state": "open", "draft": draft, "commits": commits, "base": { "ref": "main" }, "head": { "sha": sha } })
 }
 
-fn success_status(sha: &str) -> BTreeMap<String, Value> {
-    BTreeMap::from([(
-        sha.to_owned(),
-        json!({ "statuses": [{ "context": "ci/hydra:required", "state": "success" }] }),
-    )])
+fn noop_verify(_: &VerifyRequest<'_>) -> Result<Option<SkipReason>> {
+    panic!("verifier must not be called")
 }
 
 #[test]
 fn valid_signed_pr_fast_forwards_main() {
     let fx = GitRepoFixture::new();
-    let head_sha = fx.commit("a.txt", "ok\n", "signed", Some(&fx.good_key));
-    fx.push_pr_ref(10, &head_sha);
-    let client = FakeGitHubClient::single_pr(10, &head_sha, 1, &fx.base_sha);
-    let mut state = PollState::new();
-    let (merged, logs) = fx.poll(&client, &mut state);
+    let sha = fx.commit("a.txt", "ok\n", "signed", Some(&fx.good_key));
+    fx.push_pr_ref(10, &sha);
+    let mut gh = MockGitHub::new();
+    gh.mock_single_pr(10, &sha, 1, &fx.base_sha);
+    let patch = gh.mock_patch(&sha, 200, &json!({ "object": { "sha": sha } }).to_string());
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| fx.verify(req),
+    );
 
-    assert_eq!(merged, 1);
-    assert_eq!(
-        *client.patches.borrow(),
-        vec![(
-            "/repos/owner/repo/git/refs/heads/main".to_owned(),
-            json!({ "sha": head_sha, "force": false })
-        )]
-    );
-    assert_eq!(state.pulls_etag, None);
-    assert_eq!(
-        logs,
-        vec![format!(
-            "Fast-forwarded owner/repo main to {} for PR #10",
-            short_sha(&head_sha)
-        )]
-    );
+    assert_eq!(merger.run_once(&test_token()).expect("run_once"), 1);
+    assert_eq!(merger.pulls_etag(), None);
+    patch.assert();
 }
 
 #[test]
 fn unsigned_commit_rejected_and_cached() {
     let fx = GitRepoFixture::new();
-    let head_sha = fx.commit("u.txt", "unsigned\n", "unsigned", None);
-    fx.push_pr_ref(11, &head_sha);
-    let client = FakeGitHubClient::single_pr(11, &head_sha, 1, &fx.base_sha);
-    let mut state = PollState::new();
-    let verify_calls = Cell::new(0usize);
-    let poll_counted = |state: &mut PollState| {
-        run_once(
-            &client,
-            state,
-            &fx.run_config(),
-            |req| {
-                verify_calls.set(verify_calls.get() + 1);
-                fx.verify(req)
-            },
-            |_| {},
-        )
-        .expect("run_once succeeds")
-    };
-
-    assert_eq!(poll_counted(&mut state), 0);
-    assert_eq!(verify_calls.get(), 1);
-    assert!(client.patches.borrow().is_empty());
-    assert_eq!(
-        state.skipped.get(&11),
-        Some(&(head_sha, SkipReason::Unsigned))
+    let sha = fx.commit("u.txt", "unsigned\n", "unsigned", None);
+    fx.push_pr_ref(11, &sha);
+    let mut gh = MockGitHub::new();
+    gh.mock_single_pr(11, &sha, 1, &fx.base_sha);
+    let mut calls = 0usize;
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| {
+            calls += 1;
+            fx.verify(req)
+        },
     );
 
-    // Second poll skips without re-fetching git objects.
-    assert_eq!(poll_counted(&mut state), 0);
-    assert_eq!(verify_calls.get(), 1);
+    assert_eq!(merger.run_once(&test_token()).expect("poll 1"), 0);
+    assert_eq!(
+        merger.skip_reason(11),
+        Some((sha.as_str(), &SkipReason::Unsigned))
+    );
+    assert_eq!(merger.run_once(&test_token()).expect("poll 2"), 0);
+    assert_eq!(calls, 1);
 }
 
 #[test]
-fn untrusted_key_rejected() {
+fn untrusted_key_and_merge_commit_rejected() {
     let fx = GitRepoFixture::new();
-    let head_sha = fx.commit("b.txt", "bad\n", "bad key", Some(&fx.bad_key));
-    fx.push_pr_ref(12, &head_sha);
-    let client = FakeGitHubClient::single_pr(12, &head_sha, 1, &fx.base_sha);
-    let mut state = PollState::new();
-    let (merged, _) = fx.poll(&client, &mut state);
-    assert_eq!(merged, 0);
-    assert!(client.patches.borrow().is_empty());
-    assert_eq!(
-        state.skipped.get(&12),
-        Some(&(head_sha, SkipReason::Unsigned))
-    );
-}
-
-#[test]
-fn merge_commit_rejected() {
-    let fx = GitRepoFixture::new();
-    let side_sha = fx.commit("s1.txt", "s1\n", "side", Some(&fx.good_key));
+    let bad_sha = fx.commit("b.txt", "bad\n", "bad key", Some(&fx.bad_key));
+    fx.push_pr_ref(12, &bad_sha);
+    fx.git(&["checkout", "-q", &fx.base_sha]);
+    let side = fx.commit("s1.txt", "s1\n", "side", Some(&fx.good_key));
     fx.git(&["checkout", "-q", &fx.base_sha]);
     fx.commit("m1.txt", "m1\n", "main2", Some(&fx.good_key));
-    let signing_key = format!("user.signingkey={}", fx.good_key.display());
+    let key_cfg = format!("user.signingkey={}", fx.good_key.display());
     fx.git(&[
         "-c",
         "gpg.format=ssh",
         "-c",
-        &signing_key,
+        &key_cfg,
         "merge",
         "-q",
         "--no-ff",
         "-S",
         "-m",
         "merge",
-        &side_sha,
+        &side,
     ]);
     let merge_sha = fx.git(&["rev-parse", "HEAD"]);
     fx.push_pr_ref(13, &merge_sha);
-    let client = FakeGitHubClient::single_pr(13, &merge_sha, 1, &fx.base_sha);
-    let mut state = PollState::new();
-    let (merged, _) = fx.poll(&client, &mut state);
-    assert_eq!(merged, 0);
+
+    let mut gh = MockGitHub::new();
+    let (p12, p13) = (
+        pr_json(12, &bad_sha, false, 1),
+        pr_json(13, &merge_sha, false, 1),
+    );
+    gh.mock_pulls("main", &json!([p12, p13]), Some("\"etag-1\""));
+    gh.mock_status(&bad_sha, "success");
+    gh.mock_pull(12, &p12);
+    gh.mock_status(&merge_sha, "success");
+    gh.mock_pull(13, &p13);
+    gh.mock_head_sha("main", &fx.base_sha);
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| fx.verify(req),
+    );
+
+    assert_eq!(merger.run_once(&test_token()).expect("run_once"), 0);
     assert_eq!(
-        state.skipped.get(&13),
-        Some(&(merge_sha, SkipReason::InvalidParents))
+        merger.skip_reason(12),
+        Some((bad_sha.as_str(), &SkipReason::Unsigned))
+    );
+    assert_eq!(
+        merger.skip_reason(13),
+        Some((merge_sha.as_str(), &SkipReason::InvalidParents))
     );
 }
 
 #[test]
-fn outdated_parent_rejected() {
+fn outdated_parent_rejected_and_cached_per_base() {
     let fx = GitRepoFixture::new();
-    let head_sha = fx.commit("o.txt", "old\n", "old parent", Some(&fx.good_key));
-    fx.push_pr_ref(14, &head_sha);
+    let sha = fx.commit("o.txt", "old\n", "old", Some(&fx.good_key));
+    fx.push_pr_ref(14, &sha);
     let other_main = "f".repeat(40);
-    let client = FakeGitHubClient::single_pr(14, &head_sha, 1, &other_main);
-    let mut state = PollState::new();
-    let (merged, _) = fx.poll(&client, &mut state);
-    assert_eq!(merged, 0);
-    assert_eq!(
-        state.skipped.get(&14),
-        Some(&(head_sha, SkipReason::Outdated(other_main)))
+    let mut gh = MockGitHub::new();
+    gh.mock_single_pr(14, &sha, 1, &other_main);
+    let mut calls = 0usize;
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| {
+            calls += 1;
+            fx.verify(req)
+        },
     );
+
+    assert_eq!(merger.run_once(&test_token()).expect("poll 1"), 0);
+    assert_eq!(
+        merger.skip_reason(14),
+        Some((sha.as_str(), &SkipReason::Outdated(other_main)))
+    );
+    assert_eq!(merger.run_once(&test_token()).expect("poll 2"), 0);
+    assert_eq!(calls, 1);
 }
 
 #[test]
 fn multi_commit_and_draft_rejected() {
-    let fx = GitRepoFixture::new();
-    let multi_sha = "a".repeat(40);
-    let draft_sha = "b".repeat(40);
-    let pr_multi = pr_item(15, &multi_sha, false, 2);
-    let pr_draft = pr_item(16, &draft_sha, true, 1);
-    let client = FakeGitHubClient::new(
-        vec![pr_multi.clone(), pr_draft.clone()],
-        BTreeMap::from([(15, pr_multi), (16, pr_draft)]),
-        success_status(&multi_sha),
-        fx.base_sha.clone(),
+    let (multi_sha, draft_sha, base_sha) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let mut gh = MockGitHub::new();
+    let (pr_multi, pr_draft) = (
+        pr_json(15, &multi_sha, false, 2),
+        pr_json(16, &draft_sha, true, 1),
     );
-    let mut state = PollState::new();
-    let (merged, _) = fx.poll(&client, &mut state);
-    assert_eq!(merged, 0);
+    gh.mock_pulls("main", &json!([pr_multi, pr_draft]), None);
+    gh.mock_status(&multi_sha, "success");
+    gh.mock_pull(15, &pr_multi);
+    gh.mock_head_sha("main", &base_sha);
+    let mut merger = AutoMerger::new(test_config(PathBuf::from("/tmp")), gh.client(), noop_verify);
+
+    assert_eq!(merger.run_once(&test_token()).expect("run_once"), 0);
     assert_eq!(
-        state.skipped.get(&15),
-        Some(&(multi_sha, SkipReason::MultiCommit(fx.base_sha.clone())))
+        merger.skip_reason(15),
+        Some((multi_sha.as_str(), &SkipReason::MultiCommit(base_sha)))
     );
-    assert!(!state.skipped.contains_key(&16));
+    assert_eq!(merger.skip_reason(16), None);
 }
 
 #[test]
 fn multi_commit_recovers_after_retarget() {
     let fx = GitRepoFixture::new();
-    let head_sha = fx.commit("rt.txt", "retarget\n", "retarget", Some(&fx.good_key));
-    fx.push_pr_ref(19, &head_sha);
-    let client = FakeGitHubClient::single_pr(19, &head_sha, 2, &fx.base_sha);
-    let mut state = PollState::new();
-
-    let (merged1, logs1) = fx.poll(&client, &mut state);
-    assert_eq!(merged1, 0);
-    assert_eq!(logs1.len(), 1);
-    assert_eq!(
-        state.skipped.get(&19),
-        Some(&(
-            head_sha.clone(),
-            SkipReason::MultiCommit(fx.base_sha.clone())
-        ))
+    let sha = fx.commit("rt.txt", "retarget\n", "retarget", Some(&fx.good_key));
+    fx.push_pr_ref(19, &sha);
+    let mut gh = MockGitHub::new();
+    gh.mock_single_pr(19, &sha, 2, &fx.base_sha);
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| fx.verify(req),
     );
 
-    // Second poll with unchanged transient multi_commit does not spam logs.
-    let (merged2, logs2) = fx.poll(&client, &mut state);
-    assert_eq!(merged2, 0);
-    assert_eq!(logs2, Vec::<String>::new());
-
-    // Once GitHub finishes retargeting and reports 1 commit, PR merges cleanly.
-    client
-        .full_prs
-        .borrow_mut()
-        .insert(19, pr_item(19, &head_sha, false, 1));
-    let (merged3, _) = fx.poll(&client, &mut state);
-    assert_eq!(merged3, 1);
+    assert_eq!(merger.run_once(&test_token()).expect("poll 1"), 0);
     assert_eq!(
-        *client.patches.borrow(),
-        vec![(
-            "/repos/owner/repo/git/refs/heads/main".to_owned(),
-            json!({ "sha": head_sha, "force": false })
-        )]
+        merger.skip_reason(19),
+        Some((sha.as_str(), &SkipReason::MultiCommit(fx.base_sha.clone())))
     );
+    assert_eq!(merger.run_once(&test_token()).expect("poll 2"), 0);
+
+    gh.reset();
+    gh.mock_single_pr(19, &sha, 1, &fx.base_sha);
+    let patch = gh.mock_patch(&sha, 200, r#"{"object":{"sha":"ok"}}"#);
+    assert_eq!(merger.run_once(&test_token()).expect("poll 3"), 1);
+    assert_eq!(merger.skip_reason(19), None);
+    patch.assert();
 }
 
 #[test]
 fn pending_status_retries_until_success() {
     let fx = GitRepoFixture::new();
-    let head_sha = fx.commit("p.txt", "pending\n", "pending", Some(&fx.good_key));
-    fx.push_pr_ref(17, &head_sha);
-    let pr = pr_item(17, &head_sha, false, 1);
-    let client = FakeGitHubClient::new(
-        vec![pr.clone()],
-        BTreeMap::from([(17, pr)]),
-        BTreeMap::from([(
-            head_sha.clone(),
-            json!({ "statuses": [{ "context": "ci/hydra:required", "state": "pending" }] }),
-        )]),
-        fx.base_sha.clone(),
+    let sha = fx.commit("p.txt", "pending\n", "pending", Some(&fx.good_key));
+    fx.push_pr_ref(17, &sha);
+    let mut gh = MockGitHub::new();
+    let pr = pr_json(17, &sha, false, 1);
+    gh.mock_pulls("main", &json!([pr]), Some("\"etag-1\""));
+    let pending = gh.mock_status(&sha, "pending");
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| fx.verify(req),
     );
-    let mut state = PollState::new();
-    assert_eq!(fx.poll(&client, &mut state).0, 0);
-    assert!(!state.skipped.contains_key(&17));
 
-    *client.statuses.borrow_mut() = success_status(&head_sha);
-    assert_eq!(fx.poll(&client, &mut state).0, 1);
+    assert_eq!(merger.run_once(&test_token()).expect("poll 1"), 0);
+    assert_eq!(merger.skip_reason(17), None);
+
+    pending.remove();
+    gh.mock_status(&sha, "success");
+    gh.mock_pull(17, &pr);
+    gh.mock_head_sha("main", &fx.base_sha);
+    let patch = gh.mock_patch(&sha, 200, r#"{"object":{"sha":"ok"}}"#);
+    assert_eq!(merger.run_once(&test_token()).expect("poll 2"), 1);
+    patch.assert();
 }
 
 #[test]
-fn fetch_head_mismatch_rejected() {
+fn fetch_head_mismatch_and_missing_signers() {
     let fx = GitRepoFixture::new();
     let real_sha = fx.commit("r.txt", "real\n", "real", Some(&fx.good_key));
     fx.push_pr_ref(18, &real_sha);
-    let wrong_sha = "1".repeat(40);
-    let origin_str = fx.origin.to_str().expect("utf-8 origin path");
-    let result = verify_pr_commit(&VerifyRequest {
-        repo: "owner/repo",
+    let (repo, token, wrong_sha) = (
+        "owner/repo".parse::<Repo>().expect("repo"),
+        test_token(),
+        "1".repeat(40),
+    );
+    let req = VerifyRequest {
+        repo: &repo,
         pr_num: 18,
         head_sha: &wrong_sha,
         main_sha: &fx.base_sha,
-        allowed_signers: &fx.allowed_signers,
-        token: "ghs_test",
-        clone_url: Some(origin_str),
-    })
-    .expect("verify_pr_commit returns outcome");
-    match result {
-        VerifyResult::Rejected { reason, .. } => assert_eq!(reason, SkipReason::ShaMismatch),
-        VerifyResult::Ok => panic!("expected sha_mismatch rejection"),
-    }
+        token: &token,
+    };
+    assert_eq!(
+        fx.verify(&req).expect("outcome"),
+        Some(SkipReason::ShaMismatch)
+    );
+    let err = verify_pr_commit(
+        &req,
+        fx.tmp.path().join("missing"),
+        GitRemote::Url("file:///nonexistent"),
+    )
+    .expect_err("missing allowed_signers must error");
+    assert!(err.to_string().contains("allowed_signers"));
 }
 
 #[test]
 fn etag_304_empty_list_makes_single_call() {
-    let fx = GitRepoFixture::new();
-    let mut client = FakeGitHubClient::new(
-        Vec::new(),
-        BTreeMap::new(),
-        BTreeMap::new(),
-        fx.base_sha.clone(),
-    );
-    client.pulls_status = 304;
-    let mut state = PollState {
-        pulls_etag: Some("\"etag-1\"".to_owned()),
-        ..PollState::new()
-    };
-    assert_eq!(fx.poll(&client, &mut state).0, 0);
-    let calls = client.calls.borrow();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].method, "GET");
-    assert_eq!(
-        calls[0].path,
-        "/repos/owner/repo/pulls?state=open&base=main&per_page=100"
-    );
-    assert_eq!(calls[0].body, None);
-    assert_eq!(calls[0].if_none_match.as_deref(), Some("\"etag-1\""));
+    let mut gh = MockGitHub::new();
+    let m200 = gh
+        .mock_pulls_builder("main", &json!([]), Some("\"etag-1\""))
+        .expect(1)
+        .create();
+    let mut merger = AutoMerger::new(test_config(PathBuf::from("/tmp")), gh.client(), noop_verify);
+    assert_eq!(merger.run_once(&test_token()).expect("poll 1"), 0);
+    assert_eq!(merger.pulls_etag(), Some("\"etag-1\""));
+    m200.assert();
+
+    gh.reset();
+    let m304 = gh
+        .server
+        .mock("GET", "/repos/owner/repo/pulls")
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("state".into(), "open".into()),
+            Matcher::UrlEncoded("base".into(), "main".into()),
+            Matcher::UrlEncoded("per_page".into(), "100".into()),
+        ]))
+        .match_header("if-none-match", "\"etag-1\"")
+        .with_status(304)
+        .expect(1)
+        .create();
+    assert_eq!(merger.run_once(&test_token()).expect("poll 2"), 0);
+    m304.assert();
 }
 
 #[test]
-fn missing_credentials_waits_gracefully() {
-    let tmp = TempDir::new().expect("create tempdir");
-    let config = test_loop_config(&tmp, "sebastianrasor/nix-config", 20);
-    let mut state = PollState::new();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
+fn patch_422_clears_etag() {
+    let fx = GitRepoFixture::new();
+    let sha = fx.commit("w.txt", "warn\n", "warn", Some(&fx.good_key));
+    fx.push_pr_ref(20, &sha);
+    let mut gh = MockGitHub::new();
+    gh.mock_single_pr(20, &sha, 1, &fx.base_sha);
+    let patch = gh.mock_patch(&sha, 422, "not fast-forward\n");
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| fx.verify(req),
+    );
+
+    assert_eq!(merger.run_once(&test_token()).expect("run_once"), 0);
+    assert_eq!(merger.pulls_etag(), None);
+    patch.assert();
+}
+
+#[test]
+fn credential_transitions_and_once_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut gh = MockGitHub::new();
+    let mut merger = AutoMerger::new(
+        test_config(tmp.path().to_path_buf()),
+        gh.client(),
+        noop_verify,
+    );
     let mut slept = false;
 
-    run_loop(
-        &config,
-        &mut state,
-        || Ok(None),
-        |_, _, _| panic!("run_poll must not be called without credentials"),
-        |msg| stdout.push(msg.to_owned()),
-        |msg| stderr.push(msg.to_owned()),
-        |_| slept = true,
-    );
-
-    assert_eq!(
-        stdout,
-        vec![format!(
-            "Waiting for GitHub App credentials in {}",
-            tmp.path().display()
-        )]
-    );
-    assert_eq!(stderr, Vec::<String>::new());
+    merger
+        .run_loop(|| Ok(None), |_| slept = true)
+        .expect("wait 1");
     assert!(!slept);
-    assert!(state.waiting_for_creds_logged);
-    assert!(!state.watching_logged);
-}
+    assert_eq!(merger.phase(), WatchPhase::WaitingForCreds);
 
-#[test]
-fn startup_logs_watching_once() {
-    let tmp = TempDir::new().expect("create tempdir");
-    let config = test_loop_config(&tmp, "owner/repo", 20);
-    let mut state = PollState::new();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut polled = false;
+    let fail = gh
+        .server
+        .mock("GET", "/repos/owner/repo/pulls")
+        .match_query(Matcher::Any)
+        .with_status(500)
+        .with_body("boom")
+        .create();
+    let err = merger
+        .run_loop(|| Ok(Some(test_token())), |_| {})
+        .expect_err("--once propagates error");
+    assert!(err.to_string().contains("500"), "unexpected error: {err}");
+    assert_eq!(merger.phase(), WatchPhase::Watching);
 
-    run_loop(
-        &config,
-        &mut state,
-        || Ok(Some("ghs_test".to_owned())),
-        |token, _, _| {
-            assert_eq!(token, "ghs_test");
-            polled = true;
-            Ok(0)
-        },
-        |msg| stdout.push(msg.to_owned()),
-        |msg| stderr.push(msg.to_owned()),
-        |_| panic!("sleep must not be called with --once"),
-    );
+    merger.run_loop(|| Ok(None), |_| {}).expect("wait 2");
+    assert_eq!(merger.phase(), WatchPhase::WaitingForCreds);
 
-    assert!(polled);
-    assert_eq!(
-        stdout,
-        vec!["Watching owner/repo (base=main, interval=20s)"]
-    );
-    assert_eq!(stderr, Vec::<String>::new());
-    assert!(state.watching_logged);
-    assert!(!state.waiting_for_creds_logged);
-}
-
-#[test]
-fn patch_422_logs_warning_and_clears_etag() {
-    let fx = GitRepoFixture::new();
-    let head_sha = fx.commit("w.txt", "warn\n", "warn", Some(&fx.good_key));
-    fx.push_pr_ref(20, &head_sha);
-    let mut client = FakeGitHubClient::single_pr(20, &head_sha, 1, &fx.base_sha);
-    client.patch_error_status = Some(422);
-    let mut state = PollState::new();
-    let (merged, logs) = fx.poll(&client, &mut state);
-
-    assert_eq!(merged, 0);
-    assert_eq!(state.pulls_etag, None);
-    assert_eq!(logs.len(), 1);
-    assert!(logs[0].starts_with(&format!(
-        "Warning: fast-forward rejected for PR #20 ({}): GitHub API HTTP 422:",
-        short_sha(&head_sha)
-    )));
-}
-
-#[test]
-fn credential_transitions_and_poll_errors_are_handled() {
-    let tmp = TempDir::new().expect("create tempdir");
-    let config = test_loop_config(&tmp, "owner/repo", 5);
-    let mut state = PollState::new();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-
-    // Missing -> Present -> Missing -> Present resets log flags on each transition.
-    for (token, fail) in [
-        (None, false),
-        (Some("tok"), true),
-        (None, false),
-        (Some("tok"), false),
-    ] {
-        run_loop(
-            &config,
-            &mut state,
-            || Ok(token.map(str::to_owned)),
-            |_, _, _| {
-                if fail {
-                    Err(MergeError::Protocol("boom".to_owned()))
-                } else {
-                    Ok(0)
-                }
-            },
-            |msg| stdout.push(msg.to_owned()),
-            |msg| stderr.push(msg.to_owned()),
-            |_| {},
-        );
-    }
-
-    let wait_msg = format!(
-        "Waiting for GitHub App credentials in {}",
-        tmp.path().display()
-    );
-    assert_eq!(
-        stdout,
-        vec![
-            wait_msg.clone(),
-            "Watching owner/repo (base=main, interval=5s)".to_owned(),
-            wait_msg,
-            "Watching owner/repo (base=main, interval=5s)".to_owned(),
-        ]
-    );
-    assert_eq!(stderr, vec!["hydra-auto-merge: poll error: boom"]);
-}
-
-fn serve_canned_requests(
-    listener: &TcpListener,
-    responses: [(&'static str, &'static str, &'static str); 3],
-) -> Vec<(String, BTreeMap<String, String>, String)> {
-    let mut seen = Vec::new();
-    for (status, extra_headers, resp_body) in responses {
-        let (mut stream, _) = listener.accept().expect("accept");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
-        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-        let mut request_line = String::new();
-        reader
-            .read_line(&mut request_line)
-            .expect("read request line");
-
-        let mut headers = BTreeMap::new();
-        let mut content_len = 0usize;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("read header line");
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = trimmed.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().to_owned();
-                if key == "content-length" {
-                    content_len = val.parse().expect("content-length");
-                }
-                headers.insert(key, val);
-            }
-        }
-        let mut body_bytes = vec![0u8; content_len];
-        if content_len > 0 {
-            reader.read_exact(&mut body_bytes).expect("read body");
-        }
-        seen.push((
-            request_line.trim().to_owned(),
-            headers,
-            String::from_utf8(body_bytes).expect("utf-8 body"),
-        ));
-
-        let response = format!(
-            "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-            resp_body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write response");
-    }
-    seen
-}
-
-#[test]
-fn github_client_loopback_headers_etag_and_errors() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let addr = listener.local_addr().expect("local addr");
-    listener.set_nonblocking(false).expect("blocking listener");
-
-    let responses = [
-        (
-            "200 OK",
-            "ETag: \"abc\"\r\nContent-Type: application/json\r\n",
-            "[]",
-        ),
-        ("304 Not Modified", "", ""),
-        (
-            "422 Unprocessable Entity",
-            "Content-Type: text/plain\r\n",
-            "not fast-forward\n",
-        ),
-    ];
-    let handle = thread::spawn(move || serve_canned_requests(&listener, responses));
-
-    let client = GitHubClient::new("secret-token", format!("http://{addr}/"));
-
-    let r1 = client
-        .request("GET", "/repos/o/r/pulls?state=open", None, None)
-        .expect("200 GET");
-    assert_eq!(r1.status, 200);
-    assert_eq!(r1.body, Some(json!([])));
-    assert_eq!(header(&r1.headers, "etag"), Some("\"abc\""));
-
-    let r2 = client
-        .request("GET", "/repos/o/r/pulls?state=open", None, Some("\"abc\""))
-        .expect("304 GET");
-    assert_eq!(r2.status, 304);
-    assert_eq!(r2.body, None);
-
-    let patch_body = json!({ "sha": "deadbeef", "force": false });
-    let err = client
-        .request(
-            "PATCH",
-            "/repos/o/r/git/refs/heads/main",
-            Some(&patch_body),
-            None,
+    fail.remove();
+    gh.mock_pulls("main", &json!([]), None);
+    merger
+        .run_loop(
+            || Ok(Some(test_token())),
+            |_| panic!("no sleep with --once"),
         )
-        .expect_err("422 PATCH returns ApiError");
-    assert_eq!(err.http_status(), Some(422));
-    assert_eq!(err.to_string(), "GitHub API HTTP 422: not fast-forward");
-
-    let seen = handle.join().expect("server thread");
-    assert_eq!(seen[0].0, "GET /repos/o/r/pulls?state=open HTTP/1.1");
-    assert_eq!(
-        header(&seen[0].1, "accept"),
-        Some("application/vnd.github+json")
-    );
-    assert_eq!(
-        header(&seen[0].1, "authorization"),
-        Some("Bearer secret-token")
-    );
-    assert_eq!(
-        header(&seen[0].1, "x-github-api-version"),
-        Some("2022-11-28")
-    );
-    assert_eq!(header(&seen[0].1, "user-agent"), Some("hydra-auto-merge"));
-    assert_eq!(header(&seen[1].1, "if-none-match"), Some("\"abc\""));
-    assert_eq!(seen[2].0, "PATCH /repos/o/r/git/refs/heads/main HTTP/1.1");
-    assert_eq!(header(&seen[2].1, "content-type"), Some("application/json"));
-    assert_eq!(
-        serde_json::from_str::<Value>(&seen[2].2).expect("patch json"),
-        patch_body
-    );
+        .expect("recover");
+    assert_eq!(merger.phase(), WatchPhase::Watching);
 }
 
 #[test]
-fn encoding_and_parent_helpers_behave_as_expected() {
+fn github_client_headers_encoding_and_decode_error() {
+    let mut gh = MockGitHub::new();
+    let (client, token) = (gh.client(), SecretString::from("secret-token"));
+    let list = gh
+        .mock_pulls_builder("release/v1.0_rc~1+a b", &json!([]), Some("\"abc\""))
+        .match_header("accept", "application/vnd.github+json")
+        .match_header("authorization", "Bearer secret-token")
+        .match_header("x-github-api-version", "2022-11-28")
+        .match_header("user-agent", "hydra-auto-merge")
+        .expect(1)
+        .create();
     assert_eq!(
-        encode_query_value("release/v1.0_rc~1+a b"),
-        "release%2Fv1.0_rc~1%2Ba%20b"
+        client
+            .list_open_pulls(&token, "release/v1.0_rc~1+a b", None)
+            .expect("200"),
+        PullsPage::Modified {
+            pulls: Vec::new(),
+            etag: Some("\"abc\"".to_owned())
+        }
     );
+    list.assert();
+
+    let ref_mock = gh.mock_head_sha("release/v1.0", "cafebabe");
     assert_eq!(
-        encode_ref_path("release/v1.0_rc~1+a b"),
-        "release/v1.0_rc~1%2Ba%20b"
+        client.get_head_sha(&token, "release/v1.0").expect("sha"),
+        "cafebabe"
     );
-    assert_eq!(
-        parse_commit_parents("tree 111\nparent aaa\nparent bbb\n\nparent fake\n"),
-        vec!["aaa", "bbb"]
-    );
+    ref_mock.assert();
+
+    let bad = gh
+        .server
+        .mock("GET", "/repos/owner/repo/commits/badjson/status")
+        .with_status(200)
+        .with_body("{not-json")
+        .create();
+    assert!(client.commit_statuses(&token, "badjson").is_err());
+    bad.assert();
+}
+
+#[test]
+fn repo_parsing_secret_redaction_and_short_sha() {
+    let repo: Repo = "sebastianrasor/nix-config".parse().expect("valid repo");
+    assert_eq!(repo.to_string(), "sebastianrasor/nix-config");
+    for invalid in [
+        "",
+        "no-slash",
+        "/repo",
+        "owner/",
+        "a/b/c",
+        "../repo",
+        "owner/..",
+        "owner/.",
+        "ow ner/repo",
+    ] {
+        assert!(
+            invalid.parse::<Repo>().is_err(),
+            "expected err for {invalid:?}"
+        );
+    }
+    assert!(!format!("{:?}", SecretString::from("ghs_super_secret")).contains("ghs_super_secret"));
     assert_eq!(short_sha("0123456789abcdef"), "0123456789ab");
     assert_eq!(short_sha("short"), "short");
 }
