@@ -28,6 +28,7 @@ class MonitorConfig:
     tier2_clearance_ttl_seconds: float = 21600.0
     tier1_timeout_seconds: float = 60.0
     tier2_timeout_seconds: float = 180.0
+    audit_timeout_seconds: float = 600.0
     journal_max_bytes: int = 5 * 1024 * 1024
     max_saved_transcripts: int = 100
 
@@ -132,6 +133,7 @@ class MonitorConfig:
             ),
             tier1_timeout_seconds=float(source.get("TIER1_TIMEOUT_SECONDS", "60")),
             tier2_timeout_seconds=float(source.get("TIER2_TIMEOUT_SECONDS", "180")),
+            audit_timeout_seconds=float(source.get("AUDIT_TIMEOUT_SECONDS", "600")),
             journal_max_bytes=int(source.get("JOURNAL_MAX_BYTES", str(5 * 1024 * 1024))),
             max_saved_transcripts=int(source.get("MAX_SAVED_TRANSCRIPTS", "100")),
         )

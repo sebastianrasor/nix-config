@@ -187,6 +187,7 @@ let
     - Never call `ha_manage_*` (e.g., `ha_manage_backup`, `ha_manage_updates`, `ha_manage_logs`, `ha_manage_blueprints`), `ha_call_*`, `ha_set_*`, `ha_remove_*`, `ha_config_set_*`, `ha_config_remove_*`, `ha_config_delete_*`, `ha_write_file`, `ha_delete_file`, `ha_reload_core`, `ha_restart`, or `ha_report_issue` — they are permission-denied in this sandbox and calling one aborts the run.
     - Do not duplicate alerts already handled by existing native Home Assistant automations unless the automation itself appears broken or silent.
     - Return concise, evidence-backed structured JSON matching the provided schema.
+    - In user-facing `title` and `message` text, refer to power circuits and devices by their human-recognizable alias or load name from `home-baseline.md` or the entity registry (e.g., "Kitchen GFCI / Peninsula circuit" instead of bare "CT Clamp 3").
     - When `alert: true` and a safe-direction one-tap action directly resolves the issue, include up to 2 `proposed_actions` (short <=20 char `title`, allowlisted `service`, exact `entity_id`); otherwise return `proposed_actions: []`.
     - When an escalation turns out to be benign or expected, set `alert: false`, `severity: "none"`, `proposed_actions: []`, and provide a one-line `suggested_baseline_note` describing the normal pattern (for autonomous, thermostatic, or scheduled systems, describe them as state-independent — do not qualify them with "while Asleep", "while Awake", or time of day).
   '';
@@ -204,6 +205,7 @@ let
     HA_MONITOR_DIR = haMonitorDir;
     TIER2_MODEL = cfg.haMonitor.tier2Model;
     AUDIT_MODEL = cfg.haMonitor.auditModel;
+    AUDIT_TIMEOUT_SECONDS = toString cfg.haMonitor.auditTimeoutSeconds;
     CURATOR_MODEL = cfg.haMonitor.curatorModel;
     AGY_BIN = lib.getExe' pkgs.antigravity-cli "agy";
   };
@@ -521,6 +523,12 @@ in
         type = lib.types.str;
         default = "*-*-* 08:00:00";
         description = "systemd OnCalendar schedule for the deep audit.";
+      };
+
+      auditTimeoutSeconds = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 600;
+        description = "Timeout in seconds for scheduled deep audits.";
       };
 
       curatorModel = lib.mkOption {

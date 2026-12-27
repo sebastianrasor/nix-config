@@ -43,6 +43,7 @@ def _build_components(
         tier2_model=config.tier2_model,
         audit_model=config.audit_model,
         timeout_seconds=config.tier2_timeout_seconds,
+        audit_timeout_seconds=config.audit_timeout_seconds,
     )
     alerts = AlertManager(
         state_file=config.state_file,

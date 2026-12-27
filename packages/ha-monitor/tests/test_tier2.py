@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
+from ha_monitor.config import MonitorConfig
 from ha_monitor.filter import SemanticEvent
 from ha_monitor.tier1 import Tier1Verdict
 from ha_monitor.tier2 import (
@@ -158,6 +159,10 @@ class Tier2Test(unittest.TestCase):
             self.assertIn("state-independent", prompt_text)
             self.assertIn("while Asleep", prompt_text)
             self.assertIn("never call ha_manage_*", prompt_text)
+            self.assertIn("human-recognizable alias or load name", prompt_text)
+            self.assertEqual(
+                captured_cmd[captured_cmd.index("--print-timeout") + 1], "180s"
+            )
 
     def test_parse_agy_output_error_raises(self) -> None:
         with self.assertRaises(RuntimeError):
@@ -309,6 +314,57 @@ class Tier2Test(unittest.TestCase):
                     "[... prompt truncated to stay within OS argv size limit ...]"
                 )
             )
+
+    def test_run_deep_audit_uses_audit_timeout_and_readable_alias_guidance(self) -> None:
+        seen_cmds: list[list[str]] = []
+        seen_timeouts: list[float] = []
+
+        def fake_run(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[str]:
+            del cwd
+            seen_cmds.append(cmd)
+            seen_timeouts.append(timeout)
+            payload = {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "alert": False,
+                    "severity": "none",
+                    "fingerprint": "audit_ok",
+                    "title": "OK",
+                    "message": "All clean.",
+                    "evidence": [],
+                    "suggested_baseline_note": "",
+                    "proposed_actions": [],
+                },
+            }
+            return subprocess.CompletedProcess(
+                cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Tier2Investigator(
+                agy_bin="agy",
+                workspace_dir=Path(tmp),
+                settings_file=Path(tmp) / "monitor-settings.json",
+                schema_file=Path(tmp) / "verdict-schema.json",
+                timeout_seconds=180.0,
+                audit_timeout_seconds=600.0,
+                run_fn=fake_run,
+            )
+            inv.run_deep_audit(journal_excerpt="sample", active_alerts=[])
+
+        self.assertEqual(len(seen_cmds), 1)
+        cmd = seen_cmds[0]
+        self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "600s")
+        self.assertEqual(seen_timeouts, [630.0])
+        prompt_text = cmd[cmd.index("-p") + 1]
+        self.assertIn("human-recognizable alias or load name", prompt_text)
+
+        default_cfg = MonitorConfig.from_env({"HA_BASE_URL": "https://ha.invalid"})
+        self.assertEqual(default_cfg.audit_timeout_seconds, 600.0)
+        custom_cfg = MonitorConfig.from_env(
+            {"HA_BASE_URL": "https://ha.invalid", "AUDIT_TIMEOUT_SECONDS": "720"}
+        )
+        self.assertEqual(custom_cfg.audit_timeout_seconds, 720.0)
 
 
 if __name__ == "__main__":

@@ -292,6 +292,7 @@ class Tier2Investigator:
         tier2_model: str = "gemini-4-neon-medium",
         audit_model: str = "gemini-4-neon-high",
         timeout_seconds: float = 180.0,
+        audit_timeout_seconds: float = 600.0,
         run_fn: Callable[[list[str], Path, float], subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
         self.agy_bin = agy_bin
@@ -301,9 +302,18 @@ class Tier2Investigator:
         self.tier2_model = tier2_model
         self.audit_model = audit_model
         self.timeout_seconds = timeout_seconds
+        self.audit_timeout_seconds = audit_timeout_seconds
         self._run_fn = run_fn or _default_run_subprocess
 
-    def _invoke(self, prompt: str, model: str) -> Tier2Verdict:
+    def _invoke(
+        self,
+        prompt: str,
+        model: str,
+        timeout_seconds: float | None = None,
+    ) -> Tier2Verdict:
+        effective_timeout = (
+            self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
         safe_prompt = _clamp_prompt_bytes(prompt)
         if safe_prompt != prompt:
             logger.warning(
@@ -324,9 +334,9 @@ class Tier2Investigator:
             "--json-schema",
             str(self.schema_file),
             "--print-timeout",
-            f"{int(self.timeout_seconds)}s",
+            f"{int(effective_timeout)}s",
         ]
-        result = self._run_fn(cmd, self.workspace_dir, self.timeout_seconds + 30.0)
+        result = self._run_fn(cmd, self.workspace_dir, effective_timeout + 30.0)
         if result.returncode != 0:
             raise RuntimeError(
                 f"agy failed (rc={result.returncode}): {(result.stderr or result.stdout)[:400]}"
@@ -355,6 +365,7 @@ class Tier2Investigator:
             "Only call strictly read-only ha-mcp tools (ha_get_*, ha_list_*, ha_search, ha_eval_template, ha_config_get_*, ha_config_list_*, ha_read_file); never call ha_manage_* or mutating tools (they are permission-denied and abort the run). "
             "If this turns out to be benign or expected, set alert=false, severity='none', "
             "proposed_actions=[], and propose a concise one-line `suggested_baseline_note` so Tier 1 stops escalating it (for autonomous, thermostatic, or scheduled systems, state them as state-independent — do NOT qualify them with 'while Asleep', 'while Awake', or time of day).\n"
+            "In user-facing title and message text, refer to power circuits and devices by their human-recognizable alias or load name from home-baseline.md / the entity registry rather than bare clamp numbers (e.g., 'Kitchen GFCI / Peninsula circuit' instead of 'CT Clamp 3').\n"
             "When alert=true, you may include up to 2 `proposed_actions` (short <=20 char `title`, "
             "`service`, and exact `entity_id`) ONLY from these safe-direction services when one-tap "
             "remediation directly helps: cover.close_cover, lock.lock, light.turn_off, switch.turn_off, "
@@ -383,6 +394,7 @@ class Tier2Investigator:
             "Only call strictly read-only ha-mcp tools (ha_get_*, ha_list_*, ha_search, ha_eval_template, ha_config_get_*, ha_config_list_*, ha_read_file); never call ha_manage_* (e.g. ha_manage_backup, ha_manage_updates) or any mutating tool, as they are permission-denied and abort this run.\n"
             "Look for slow-burn anomalies, repeating integration errors, sensor drift/flatlines, "
             "unusual energy creep, or automation gaps that haven't been automated yet.\n"
+            "In user-facing title and message text, refer to power circuits and devices by their human-recognizable alias or load name from home-baseline.md / the entity registry (e.g., 'Kitchen GFCI / Peninsula circuit' instead of bare 'CT Clamp 3').\n"
             "Set alert=true (severity='info' for digest/recommendations, 'warning' for real issues needing attention) "
             "only if there is something actionable to surface. Include `proposed_actions` (max 2, safe-direction "
             "services only: cover.close_cover, lock.lock, light.turn_off, switch.turn_off, fan.turn_off, "
@@ -390,7 +402,9 @@ class Tier2Investigator:
             f"## Active Monitor Alerts\n{alerts_block}\n\n"
             f"## Recent Watch Journal\n{journal_excerpt or '(empty)'}\n"
         )
-        return self._invoke(prompt, self.audit_model)
+        return self._invoke(
+            prompt, self.audit_model, timeout_seconds=self.audit_timeout_seconds
+        )
 
     def run_baseline_review(
         self,
