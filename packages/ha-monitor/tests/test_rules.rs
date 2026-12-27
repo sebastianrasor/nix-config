@@ -4,12 +4,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::{Duration, SystemTime};
 
+use chrono::{DateTime, Utc};
 use ha_monitor::filter::TelemetryFilter;
 use ha_monitor::rules::{MonitorRules, RulesError, RulesLoader};
 use ha_monitor::state::{EntityState, HouseholdContext, ShadowState, StateChange};
 use ha_monitor::watchdog::SyntheticWatchdog;
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
+
+const fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).unwrap()
+}
 
 #[test]
 fn partial_json_overrides_preserve_defaults_and_reject_unknown_or_invalid_values() {
@@ -115,8 +120,8 @@ fn rules_loader_hot_reloads_and_preserves_filter_and_watchdog_state() {
         entity_id: "sensor.room_temp".to_owned(),
         state: "70.0".to_owned(),
         attributes: attrs.clone(),
-        last_changed: 100.0,
-        last_updated: 100.0,
+        last_changed: ts(100),
+        last_updated: ts(100),
         aliases: vec![],
     };
     let seed_change = StateChange {
@@ -124,8 +129,8 @@ fn rules_loader_hot_reloads_and_preserves_filter_and_watchdog_state() {
         old_state: None,
         new_state: "70.0".to_owned(),
         added: true,
-        timestamp: 100.0,
-        attribute: String::new(),
+        timestamp: ts(100),
+        attribute: None,
     };
     assert!(
         filter
@@ -168,29 +173,23 @@ fn rules_loader_hot_reloads_and_preserves_filter_and_watchdog_state() {
 
     // Apply custom household sleep entity and watchdog dwell.
     let mut shadow = ShadowState::with_rules(updated.household);
-    shadow.entities.insert(
-        "input_select.my_sleep".to_owned(),
-        EntityState::new("input_select.my_sleep", "Asleep"),
-    );
+    shadow.insert_entity(EntityState::new("input_select.my_sleep", "Asleep"));
     assert_eq!(shadow.household_context().sleep_state, "Asleep");
 
     let mut wd = SyntheticWatchdog::with_rules(updated.watchdog);
     let mut door_attrs = Map::new();
     door_attrs.insert("device_class".to_owned(), Value::String("door".to_owned()));
-    shadow.entities.insert(
-        "binary_sensor.front_door".to_owned(),
-        EntityState {
-            entity_id: "binary_sensor.front_door".to_owned(),
-            state: "on".to_owned(),
-            attributes: door_attrs,
-            last_changed: 1000.0,
-            last_updated: 1000.0,
-            aliases: vec![],
-        },
-    );
+    shadow.insert_entity(EntityState {
+        entity_id: "binary_sensor.front_door".to_owned(),
+        state: "on".to_owned(),
+        attributes: door_attrs,
+        last_changed: ts(1000),
+        last_updated: ts(1000),
+        aliases: vec![],
+    });
     // 800s open < 1200s custom dwell -> no event yet; 1250s -> fires.
-    assert_eq!(wd.scan(&shadow, 1800.0), []);
-    assert_eq!(wd.scan(&shadow, 2250.0).len(), 1);
+    assert_eq!(wd.scan(&shadow, ts(1800)), []);
+    assert_eq!(wd.scan(&shadow, ts(2250)).len(), 1);
 
     // Invalid file edit is safely ignored on hot reload.
     fs::write(&rules_path, "{ not valid json").unwrap();

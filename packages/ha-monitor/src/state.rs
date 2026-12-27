@@ -1,37 +1,43 @@
 //! In-memory shadow state tracking Home Assistant `subscribe_entities` diffs.
 
+use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
-use chrono::Local;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Map, Value};
+use tracing::warn;
 
 use crate::rules::HouseholdRules;
 use crate::{
-    datetime_from_unix_secs, entity_domain, entity_object_id, now_unix_secs, truncate_with_ellipsis,
+    datetime_from_unix_secs, entity_domain, entity_object_id, format_local_time,
+    json_scalar_to_str, truncate_with_ellipsis,
 };
 
 /// Snapshot of a single Home Assistant entity.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityState {
     pub entity_id: String,
     pub state: String,
     pub attributes: Map<String, Value>,
-    pub last_changed: f64,
-    pub last_updated: f64,
+    pub last_changed: DateTime<Utc>,
+    pub last_updated: DateTime<Utc>,
     pub aliases: Vec<String>,
 }
 
 impl EntityState {
-    /// Construct an entity state with empty attributes/aliases and zero timestamps.
+    /// Construct an entity state with empty attributes/aliases and Unix epoch timestamps.
     #[must_use]
     pub fn new(entity_id: impl Into<String>, state: impl Into<String>) -> Self {
         Self {
             entity_id: entity_id.into(),
             state: state.into(),
             attributes: Map::new(),
-            last_changed: 0.0,
-            last_updated: 0.0,
+            last_changed: DateTime::UNIX_EPOCH,
+            last_updated: DateTime::UNIX_EPOCH,
             aliases: Vec::new(),
         }
     }
@@ -42,32 +48,44 @@ impl EntityState {
     }
 
     #[must_use]
-    pub fn friendly_name(&self) -> String {
-        attr_or(&self.attributes, "friendly_name", &self.entity_id)
+    pub fn friendly_name(&self) -> Cow<'_, str> {
+        self.attributes
+            .get("friendly_name")
+            .filter(|val| is_present_attr(val))
+            .map_or_else(
+                || Cow::Borrowed(self.entity_id.as_str()),
+                json_scalar_to_str,
+            )
     }
 
     #[must_use]
-    pub fn device_class(&self) -> String {
-        attr_or(&self.attributes, "device_class", "")
+    pub fn device_class(&self) -> &str {
+        self.attributes
+            .get("device_class")
+            .and_then(Value::as_str)
+            .unwrap_or("")
     }
 
     #[must_use]
-    pub fn unit(&self) -> String {
-        attr_or(&self.attributes, "unit_of_measurement", "")
+    pub fn unit(&self) -> &str {
+        self.attributes
+            .get("unit_of_measurement")
+            .and_then(Value::as_str)
+            .unwrap_or("")
     }
 }
 
 /// Lightweight record of a state or tracked-attribute transition emitted by [`ShadowState::apply_event`].
 ///
 /// Does not clone the owning [`EntityState`] so filtered-out updates avoid per-event map/alias clones.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateChange {
     pub entity_id: String,
     pub old_state: Option<String>,
     pub new_state: String,
     pub added: bool,
-    pub timestamp: f64,
-    pub attribute: String,
+    pub timestamp: DateTime<Utc>,
+    pub attribute: Option<String>,
 }
 
 /// Lightweight household context consumed by telemetry filtering.
@@ -79,7 +97,92 @@ pub struct HouseholdContext {
     pub climate_actions: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
+/// Typed Home Assistant `subscribe_entities` diff event (`a`, `c`, `r`).
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+pub struct EntitiesEvent {
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    a: BTreeMap<String, EntityPatch>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    c: BTreeMap<String, EntityDiff>,
+    #[serde(default, deserialize_with = "deserialize_lossy_strings")]
+    r: Vec<String>,
+}
+
+fn deserialize_lossy_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    match value {
+        Value::Object(map) => {
+            for (entity_id, entry) in map {
+                match T::deserialize(entry) {
+                    Ok(parsed) => {
+                        out.insert(entity_id, parsed);
+                    }
+                    Err(err) => {
+                        warn!(
+                            entity_id = %entity_id,
+                            error = %err,
+                            "Ignoring malformed entity entry in subscribe_entities event"
+                        );
+                    }
+                }
+            }
+        }
+        Value::Null => {}
+        other => {
+            warn!(
+                kind = %other,
+                "Ignoring non-object map field in subscribe_entities event"
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn deserialize_lossy_strings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    let mut out = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Value::String(s) = item {
+                    out.push(s);
+                } else {
+                    warn!(
+                        entry = %item,
+                        "Ignoring non-string entry in subscribe_entities removal list"
+                    );
+                }
+            }
+        }
+        Value::Null => {}
+        other => {
+            warn!(
+                kind = %other,
+                "Ignoring non-array removal list in subscribe_entities event"
+            );
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ignored;
+
+impl<'de> Deserialize<'de> for Ignored {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        IgnoredAny::deserialize(deserializer).map(|_| Self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct EntityPatch {
     #[serde(default, deserialize_with = "present_value")]
     s: Option<Value>,
@@ -91,7 +194,7 @@ struct EntityPatch {
     lu: Option<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct EntityDiff {
     #[serde(rename = "+", default)]
     plus: Option<EntityPatch>,
@@ -99,7 +202,7 @@ struct EntityDiff {
     minus: Option<RemovedDiff>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 enum RemovedDiff {
     Attrs {
@@ -107,7 +210,7 @@ enum RemovedDiff {
         a: Vec<Value>,
     },
     List(Vec<Value>),
-    Other(#[allow(dead_code)] Value),
+    Other(Ignored),
 }
 
 fn present_value<'de, D: serde::Deserializer<'de>>(
@@ -116,22 +219,7 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
     Value::deserialize(deserializer).map(Some)
 }
 
-/// Convert a JSON value to string matching Python `str(value)` for scalar types.
-#[must_use]
-pub fn py_value_to_str(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Python-like truthiness check used for optional entity attributes.
-#[must_use]
-pub fn is_truthy(value: &Value) -> bool {
+fn is_present_attr(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -142,24 +230,18 @@ pub fn is_truthy(value: &Value) -> bool {
     }
 }
 
-fn as_float(value: Option<&Value>, fallback: f64) -> f64 {
-    match value {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(fallback),
-        Some(Value::Bool(true)) => 1.0,
-        Some(Value::Bool(false)) => 0.0,
-        _ => fallback,
-    }
-}
-
-fn attr_or(attrs: &Map<String, Value>, key: &str, fallback: &str) -> String {
-    attrs
-        .get(key)
-        .filter(|val| is_truthy(val))
-        .map_or_else(|| fallback.to_owned(), py_value_to_str)
+fn as_datetime(value: Option<&Value>, fallback: DateTime<Utc>) -> DateTime<Utc> {
+    value
+        .and_then(Value::as_f64)
+        .and_then(datetime_from_unix_secs)
+        .unwrap_or(fallback)
 }
 
 fn attr_trimmed(attrs: &Map<String, Value>, key: &str) -> String {
-    attr_or(attrs, key, "").trim().to_owned()
+    attrs
+        .get(key)
+        .filter(|val| is_present_attr(val))
+        .map_or_else(String::new, |val| json_scalar_to_str(val).trim().to_owned())
 }
 
 fn short_label<'a>(entity_id: &'a str, strip_suffixes: &[&str]) -> &'a str {
@@ -195,13 +277,51 @@ fn compact_primary_alias(aliases: &[String], strip_suffixes: &[&str], max_len: u
     truncate_with_ellipsis(text, max_len)
 }
 
+fn apply_entity_patch(
+    entity: &mut EntityState,
+    plus: EntityPatch,
+    old_state: Option<&str>,
+    ts: DateTime<Utc>,
+) {
+    let state_patched = plus.s.is_some();
+    if let Some(s) = &plus.s {
+        entity.state = json_scalar_to_str(s).into_owned();
+    }
+    let attrs_changed = plus.a.as_ref().is_some_and(|pa| !pa.is_empty());
+    if let Some(pa) = plus.a {
+        entity.attributes.extend(pa);
+    }
+    match (plus.lc.as_ref(), plus.lu.as_ref()) {
+        (Some(lc), Some(lu)) => {
+            entity.last_changed = as_datetime(Some(lc), entity.last_changed);
+            entity.last_updated = as_datetime(Some(lu), entity.last_changed);
+        }
+        (Some(lc), None) => {
+            let changed_ts = as_datetime(Some(lc), ts);
+            entity.last_changed = changed_ts;
+            entity.last_updated = changed_ts;
+        }
+        (None, Some(lu)) => {
+            entity.last_updated = as_datetime(Some(lu), ts);
+        }
+        (None, None) => {
+            if state_patched && old_state != Some(entity.state.as_str()) {
+                entity.last_changed = ts;
+                entity.last_updated = ts;
+            } else if attrs_changed {
+                entity.last_updated = ts;
+            }
+        }
+    }
+}
+
 /// Maintains a live mirror of Home Assistant entities from compressed diffs.
 #[derive(Debug, Default, Clone)]
 pub struct ShadowState {
-    pub entities: BTreeMap<String, EntityState>,
-    pub entity_aliases: HashMap<String, Vec<String>>,
-    pub rules: HouseholdRules,
-    hvac_last_active: HashMap<String, (String, f64)>,
+    entities: BTreeMap<String, EntityState>,
+    entity_aliases: HashMap<String, Vec<String>>,
+    rules: HouseholdRules,
+    hvac_last_active: HashMap<String, (String, DateTime<Utc>)>,
 }
 
 impl ShadowState {
@@ -216,6 +336,41 @@ impl ShadowState {
             rules,
             ..Self::default()
         }
+    }
+
+    /// Insert or replace an entity snapshot keyed by its `entity_id`.
+    pub fn insert_entity(&mut self, entity: EntityState) {
+        self.entities.insert(entity.entity_id.clone(), entity);
+    }
+
+    #[must_use]
+    pub fn entity(&self, entity_id: &str) -> Option<&EntityState> {
+        self.entities.get(entity_id)
+    }
+
+    #[must_use]
+    pub fn entity_mut(&mut self, entity_id: &str) -> Option<&mut EntityState> {
+        self.entities.get_mut(entity_id)
+    }
+
+    #[must_use]
+    pub const fn entities(&self) -> &BTreeMap<String, EntityState> {
+        &self.entities
+    }
+
+    #[must_use]
+    pub fn entity_count(&self) -> usize {
+        self.entities.len()
+    }
+
+    #[must_use]
+    pub fn alias_count(&self) -> usize {
+        self.entity_aliases.len()
+    }
+
+    #[must_use]
+    pub fn feedback_entity(&self) -> &str {
+        &self.rules.feedback_entity
     }
 
     /// Hot-swap household entity rules while preserving tracked entity state.
@@ -238,154 +393,156 @@ impl ShadowState {
     }
 
     /// Apply a compressed `subscribe_entities` event (`a`, `c`, `r`) and return emitted changes.
-    pub fn apply_event(&mut self, event: &Value, now: Option<f64>) -> Vec<StateChange> {
-        let ts = now.unwrap_or_else(now_unix_secs);
+    pub fn apply_event(
+        &mut self,
+        event: EntitiesEvent,
+        now: Option<DateTime<Utc>>,
+    ) -> Vec<StateChange> {
+        let ts = now.unwrap_or_else(Utc::now);
         let mut changes = Vec::new();
-        self.apply_added(event, ts, &mut changes);
-        self.apply_changed(event, ts, &mut changes);
-        self.apply_removed(event);
+        self.apply_added(event.a, ts, &mut changes);
+        self.apply_changed(event.c, ts, &mut changes);
+        self.apply_removed(&event.r);
         changes
     }
 
-    fn apply_added(&mut self, event: &Value, ts: f64, changes: &mut Vec<StateChange>) {
-        let Some(added) = event.get("a").and_then(Value::as_object) else {
-            return;
-        };
-        for (entity_id, raw_val) in added {
-            let Ok(raw) = EntityPatch::deserialize(raw_val) else {
-                continue;
-            };
-            let lc = as_float(raw.lc.as_ref(), ts);
-            let lu = as_float(raw.lu.as_ref(), lc);
-            let state = raw.s.as_ref().map_or_else(String::new, py_value_to_str);
+    fn aliases_for(&self, entity_id: &str) -> Vec<String> {
+        self.entity_aliases
+            .get(entity_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn apply_added(
+        &mut self,
+        added: BTreeMap<String, EntityPatch>,
+        ts: DateTime<Utc>,
+        changes: &mut Vec<StateChange>,
+    ) {
+        for (entity_id, raw) in added {
+            let lc = as_datetime(raw.lc.as_ref(), ts);
+            let lu = as_datetime(raw.lu.as_ref(), lc);
+            let state = raw
+                .s
+                .as_ref()
+                .map_or_else(String::new, |v| json_scalar_to_str(v).into_owned());
+            let aliases = self.aliases_for(&entity_id);
             let entity = EntityState {
                 entity_id: entity_id.clone(),
                 state: state.clone(),
                 attributes: raw.a.unwrap_or_default(),
                 last_changed: lc,
                 last_updated: lu,
-                aliases: self
-                    .entity_aliases
-                    .get(entity_id)
-                    .cloned()
-                    .unwrap_or_default(),
+                aliases,
             };
             self.entities.insert(entity_id.clone(), entity);
             changes.push(StateChange {
-                entity_id: entity_id.clone(),
+                entity_id,
                 old_state: None,
                 new_state: state,
                 added: true,
                 timestamp: lu,
-                attribute: String::new(),
+                attribute: None,
             });
         }
     }
 
-    fn apply_changed(&mut self, event: &Value, ts: f64, changes: &mut Vec<StateChange>) {
-        let Some(diff_entries) = event.get("c").and_then(Value::as_object) else {
-            return;
-        };
-        for (entity_id, diff_val) in diff_entries {
-            let Ok(diff) = EntityDiff::deserialize(diff_val) else {
-                continue;
+    fn apply_changed(
+        &mut self,
+        diff_entries: BTreeMap<String, EntityDiff>,
+        ts: DateTime<Utc>,
+        changes: &mut Vec<StateChange>,
+    ) {
+        for (entity_id, diff) in diff_entries {
+            let is_climate = entity_domain(&entity_id) == "climate";
+            let (entity, existed, old_state) = match self.entities.entry(entity_id.clone()) {
+                Entry::Occupied(entry) => {
+                    let entity = entry.into_mut();
+                    let old_state = entity.state.clone();
+                    (entity, true, Some(old_state))
+                }
+                Entry::Vacant(entry) => {
+                    let aliases = self
+                        .entity_aliases
+                        .get(&entity_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let entity = entry.insert(EntityState {
+                        entity_id: entity_id.clone(),
+                        state: String::new(),
+                        attributes: Map::new(),
+                        last_changed: ts,
+                        last_updated: ts,
+                        aliases,
+                    });
+                    (entity, false, None)
+                }
             };
-            let existing = self.entities.get(entity_id);
-            let existed = existing.is_some();
-            let old_state = existing.map(|e| e.state.clone());
-            let mut attrs = existing.map(|e| e.attributes.clone()).unwrap_or_default();
-            let prev_attrs =
-                (entity_domain(entity_id) == "climate" && existed).then(|| attrs.clone());
-            let prev_changed_at = existing.map_or(ts, |e| e.last_changed);
-            let prev_updated_at = existing.map_or(ts, |e| e.last_updated);
 
-            let mut new_state = old_state.clone().unwrap_or_default();
-            let mut new_changed_at = prev_changed_at;
-            let mut new_updated_at = prev_updated_at;
+            let prev_climate = (is_climate && existed).then(|| {
+                (
+                    attr_trimmed(&entity.attributes, "hvac_action"),
+                    attr_trimmed(&entity.attributes, "fan_mode"),
+                )
+            });
 
             if let Some(plus) = diff.plus {
-                if let Some(s) = &plus.s {
-                    new_state = py_value_to_str(s);
-                }
-                let attrs_changed = plus.a.as_ref().is_some_and(|pa| !pa.is_empty());
-                if let Some(pa) = plus.a {
-                    attrs.extend(pa);
-                }
-                let has_lc = plus.lc.is_some();
-                if has_lc {
-                    new_changed_at = as_float(plus.lc.as_ref(), prev_changed_at);
-                }
-                if plus.lu.is_some() {
-                    let fallback = if has_lc { new_changed_at } else { ts };
-                    new_updated_at = as_float(plus.lu.as_ref(), fallback);
-                } else if has_lc {
-                    new_changed_at = as_float(plus.lc.as_ref(), ts);
-                    new_updated_at = new_changed_at;
-                } else if plus.s.is_some() && old_state.as_deref() != Some(new_state.as_str()) {
-                    new_changed_at = ts;
-                    new_updated_at = ts;
-                } else if attrs_changed {
-                    new_updated_at = ts;
-                }
+                apply_entity_patch(entity, plus, old_state.as_deref(), ts);
             }
 
             match diff.minus {
                 Some(RemovedDiff::Attrs { a } | RemovedDiff::List(a)) => {
                     for key in a {
-                        attrs.remove(&py_value_to_str(&key));
+                        entity.attributes.remove(json_scalar_to_str(&key).as_ref());
                     }
                 }
                 Some(RemovedDiff::Other(_)) | None => {}
             }
 
-            let entity = EntityState {
-                entity_id: entity_id.clone(),
-                state: new_state.clone(),
-                attributes: attrs,
-                last_changed: new_changed_at,
-                last_updated: new_updated_at,
-                aliases: self
-                    .entity_aliases
-                    .get(entity_id)
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            let state_changed = old_state.as_deref() != Some(new_state.as_str());
-            if state_changed {
+            let new_updated_at = entity.last_updated;
+            let state_changed = old_state.as_deref() != Some(entity.state.as_str());
+            let new_state = state_changed.then(|| entity.state.clone());
+            let next_climate = prev_climate.as_ref().map(|_| {
+                (
+                    attr_trimmed(&entity.attributes, "hvac_action"),
+                    attr_trimmed(&entity.attributes, "fan_mode"),
+                )
+            });
+            if let Some(new_state) = new_state {
                 changes.push(StateChange {
                     entity_id: entity_id.clone(),
                     old_state,
                     new_state,
                     added: !existed,
                     timestamp: new_updated_at,
-                    attribute: String::new(),
+                    attribute: None,
                 });
             }
-            if let Some(prev) = prev_attrs {
+            if let (Some((prev_hvac, prev_fan)), Some((next_hvac, next_fan))) =
+                (prev_climate, next_climate)
+            {
                 self.record_climate_transitions(
-                    entity_id,
-                    &prev,
-                    &entity.attributes,
+                    &entity_id,
+                    [
+                        ("hvac_action", prev_hvac, next_hvac),
+                        ("fan_mode", prev_fan, next_fan),
+                    ],
                     new_updated_at,
                     changes,
                 );
             }
-            self.entities.insert(entity_id.clone(), entity);
         }
     }
 
     fn record_climate_transitions(
         &mut self,
         entity_id: &str,
-        prev_attrs: &Map<String, Value>,
-        attrs: &Map<String, Value>,
-        new_lu: f64,
+        transitions: [(&str, String, String); 2],
+        new_lu: DateTime<Utc>,
         changes: &mut Vec<StateChange>,
     ) {
-        for attr in ["hvac_action", "fan_mode"] {
-            let old_val = attr_trimmed(prev_attrs, attr);
-            let new_val = attr_trimmed(attrs, attr);
-            if old_val == new_val || (old_val.is_empty() && new_val.is_empty()) {
+        for (attr, old_val, new_val) in transitions {
+            if old_val == new_val {
                 continue;
             }
             if attr == "hvac_action" {
@@ -412,19 +569,15 @@ impl ShadowState {
                 },
                 added: false,
                 timestamp: new_lu,
-                attribute: attr.to_owned(),
+                attribute: Some(attr.to_owned()),
             });
         }
     }
 
-    fn apply_removed(&mut self, event: &Value) {
-        let Some(removed) = event.get("r").and_then(Value::as_array) else {
-            return;
-        };
+    fn apply_removed(&mut self, removed: &[String]) {
         for entity_id in removed {
-            let key = py_value_to_str(entity_id);
-            self.entities.remove(&key);
-            self.hvac_last_active.remove(&key);
+            self.entities.remove(entity_id);
+            self.hvac_last_active.remove(entity_id);
         }
     }
 
@@ -457,7 +610,7 @@ impl ShadowState {
 
     /// Format a compact home snapshot suitable for Tier-1 and Tier-2 prompts.
     #[must_use]
-    pub fn build_context_summary(&self, now: f64) -> String {
+    pub fn build_context_summary(&self, now: DateTime<Utc>) -> String {
         let mut lines = vec![format!(
             "Time: {}",
             format_local_time(now, "%Y-%m-%d %H:%M:%S %Z (%A)")
@@ -482,7 +635,7 @@ impl ShadowState {
         lines.join("\n")
     }
 
-    fn build_climate_parts(&self, now: f64) -> Vec<String> {
+    fn build_climate_parts(&self, now: DateTime<Utc>) -> Vec<String> {
         let mut parts = Vec::new();
         for (eid, e) in &self.entities {
             if e.domain() != "climate" {
@@ -491,7 +644,7 @@ impl ShadowState {
             let cur = e
                 .attributes
                 .get("current_temperature")
-                .map_or_else(|| "None".to_owned(), py_value_to_str);
+                .map_or(Cow::Borrowed("none"), json_scalar_to_str);
             let action = attr_trimmed(&e.attributes, "hvac_action");
             let fan_mode = attr_trimmed(&e.attributes, "fan_mode");
             let attr_nn = |k| e.attributes.get(k).filter(|v| !v.is_null());
@@ -500,8 +653,10 @@ impl ShadowState {
                 attr_nn("target_temp_high"),
                 attr_nn("temperature"),
             ) {
-                (Some(l), Some(h), _) => format!("{}-{}", py_value_to_str(l), py_value_to_str(h)),
-                (_, _, Some(t)) => py_value_to_str(t),
+                (Some(l), Some(h), _) => {
+                    format!("{}-{}", json_scalar_to_str(l), json_scalar_to_str(h))
+                }
+                (_, _, Some(t)) => json_scalar_to_str(t).into_owned(),
                 _ => "?".to_owned(),
             };
             let mut details = vec![
@@ -513,18 +668,15 @@ impl ShadowState {
                 details.push(format!("fan={fan_mode}"));
             }
             if !matches!(action.as_str(), "heating" | "cooling")
-                && let Some((prev_act, ended_ts)) = self.hvac_last_active.get(eid)
-                && (now - ended_ts).is_finite()
+                && let Some((prev_act, ended_at)) = self.hvac_last_active.get(eid)
+                && let Ok(elapsed) = (now - *ended_at).to_std()
+                && elapsed <= Duration::from_mins(5)
             {
-                #[allow(clippy::cast_possible_truncation)]
-                let ago = (now - ended_ts) as i64;
-                if (0..=300).contains(&ago) {
-                    details.push(format!("stopped_{prev_act}={ago}s_ago"));
-                }
+                details.push(format!("stopped_{prev_act}={}s_ago", elapsed.as_secs()));
             }
             parts.push(format!(
                 "{}={}({})",
-                short_label(eid, &[]),
+                entity_object_id(eid),
                 e.state,
                 details.join(", ")
             ));
@@ -561,7 +713,7 @@ impl<'a> SummaryBuckets<'a> {
                     | "alarm_control_panel"
                     | "sensor"
             )
-            && (dom != "sensor" || matches!(dc.as_str(), "temperature" | "humidity" | "power"))
+            && (dom != "sensor" || matches!(dc, "temperature" | "humidity" | "power"))
             && !["_battery", "_voltage", "_current"]
                 .iter()
                 .any(|s| eid.ends_with(s))
@@ -574,17 +726,17 @@ impl<'a> SummaryBuckets<'a> {
                 if eid.contains("_bypassable") || eid.contains("_fast") {
                     return;
                 }
-                if matches!(dc.as_str(), "door" | "window" | "garage_door")
+                if matches!(dc, "door" | "window" | "garage_door")
                     || eid.ends_with("_fridge_door")
                     || eid.ends_with("_freezer_door")
                 {
-                    self.open_items.push(short_label(eid, &[]).to_owned());
+                    self.open_items.push(entity_object_id(eid).to_owned());
                 } else if matches!(
-                    dc.as_str(),
+                    dc,
                     "moisture" | "smoke" | "gas" | "problem" | "safety" | "tamper"
                 ) {
                     self.active_alerts
-                        .push(format!("{}=on", short_label(eid, &[])));
+                        .push(format!("{}=on", entity_object_id(eid)));
                 }
             }
             "cover"
@@ -594,35 +746,28 @@ impl<'a> SummaryBuckets<'a> {
                         .any(|suffix| eid.ends_with(suffix.as_str())) =>
             {
                 self.open_items
-                    .push(format!("{}({st})", short_label(eid, &[])));
+                    .push(format!("{}({st})", entity_object_id(eid)));
             }
             "lock" if !matches!(st, "locked" | "unavailable" | "unknown") => {
                 self.unlocked
-                    .push(format!("{}({st})", short_label(eid, &[])));
+                    .push(format!("{}({st})", entity_object_id(eid)));
             }
             "alert" if !matches!(st, "idle" | "off" | "unavailable" | "unknown") => {
                 self.active_alerts
-                    .push(format!("{}={st}", short_label(eid, &[])));
+                    .push(format!("{}={st}", entity_object_id(eid)));
             }
             "vacuum" if !matches!(st, "docked" | "unavailable" | "unknown") => {
-                self.running.push(format!("{}={st}", short_label(eid, &[])));
+                self.running.push(format!("{}={st}", entity_object_id(eid)));
             }
             "input_boolean" if st == "on" && eid.ends_with("_running") => {
-                self.running.push(short_label(eid, &[]).to_owned());
+                self.running.push(entity_object_id(eid).to_owned());
             }
-            "fan" if st == "on" => self.running.push(short_label(eid, &[]).to_owned()),
+            "fan" if st == "on" => self.running.push(entity_object_id(eid).to_owned()),
             "media_player" if matches!(st, "playing" | "on") => {
-                self.running.push(format!("{}={st}", short_label(eid, &[])));
+                self.running.push(format!("{}={st}", entity_object_id(eid)));
             }
             "sensor" => {
-                collect_sensor_summary(
-                    eid,
-                    e,
-                    st,
-                    dc.as_str(),
-                    &mut self.temps,
-                    &mut self.power_readings,
-                );
+                collect_sensor_summary(eid, e, st, dc, &mut self.temps, &mut self.power_readings);
             }
             _ => {}
         }
@@ -723,13 +868,4 @@ fn join_capped(items: &[String], max_items: usize) -> String {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Format a Unix timestamp in seconds using the local timezone.
-#[must_use]
-pub fn format_local_time(ts: f64, fmt: &str) -> String {
-    datetime_from_unix_secs(ts).map_or_else(
-        || "?".to_owned(),
-        |dt| dt.with_timezone(&Local).format(fmt).to_string(),
-    )
 }

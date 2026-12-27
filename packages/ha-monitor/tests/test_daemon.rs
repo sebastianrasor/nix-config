@@ -3,22 +3,34 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ha_monitor::Severity;
+use chrono::{DateTime, Utc};
 use ha_monitor::alerts::AlertManager;
 use ha_monitor::coalescer::EpisodeCoalescer;
 use ha_monitor::config::MonitorConfig;
-use ha_monitor::daemon::{StateEngine, process_episode, run_audit_with};
+use ha_monitor::daemon::{EpisodeProcessor, FlushedEpisode, StateEngine, run_audit_with};
 use ha_monitor::filter::{EventKind, SemanticEvent};
+use ha_monitor::journal::{JournalEntry, JournalEventRef};
 use ha_monitor::ops::LiveAuditContext;
-use ha_monitor::state::{EntityState, ShadowState};
+use ha_monitor::state::{EntitiesEvent, EntityState, ShadowState};
 use ha_monitor::storage::MonitorStore;
 use ha_monitor::tier1::{Tier1Action, Tier1Error, Tier1Evaluator, Tier1Verdict};
 use ha_monitor::tier2::{Tier2Error, Tier2Runner, Tier2Verdict};
+use ha_monitor::ws_client::SyncPhase;
+use ha_monitor::{Severity, build_http_client};
 use regex::Regex;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
+use url::Url;
+
+const fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).unwrap()
+}
+
+fn ev(val: Value) -> EntitiesEvent {
+    serde_json::from_value(val).unwrap()
+}
 
 struct StubTier1 {
     verdict: Tier1Verdict,
@@ -123,6 +135,10 @@ impl Tier2Runner for BlockingTier2 {
     }
 }
 
+fn test_config(dir: &std::path::Path) -> MonitorConfig {
+    MonitorConfig::with_defaults(Url::parse("https://ha.invalid").unwrap(), dir)
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -130,15 +146,15 @@ impl Tier2Runner for BlockingTier2 {
 )]
 async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
     let tmp = tempdir().unwrap();
-    let cfg = MonitorConfig::with_defaults("https://ha.invalid", tmp.path());
+    let cfg = Arc::new(test_config(tmp.path()));
 
     let mut shadow = ShadowState::new();
-    shadow.entities.insert(
-        "sensor.garage_power_monitor_ct_clamp_11_power".to_owned(),
-        EntityState::new("sensor.garage_power_monitor_ct_clamp_11_power", "60.0"),
-    );
+    shadow.insert_entity(EntityState::new(
+        "sensor.garage_power_monitor_ct_clamp_11_power",
+        "60.0",
+    ));
 
-    let tier1 = StubTier1 {
+    let tier1 = Arc::new(StubTier1 {
         verdict: Tier1Verdict {
             action: Tier1Action::Escalate,
             reason: "Test escalation".to_owned(),
@@ -147,32 +163,32 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
             raw_content: String::new(),
         },
         seen_contexts: Mutex::new(Vec::new()),
-    };
+    });
     let tier2 = Arc::new(BlockingTier2 {
         started: AsyncGate::new(),
         release: AsyncGate::new(),
         calls: Mutex::new(Vec::new()),
     });
     let store = MonitorStore::open(cfg.db_file()).unwrap();
-    let alerts = Arc::new(AlertManager::new(
-        store,
-        cfg.suggested_notes_file(),
-        cfg.notify_webhook_url_file.clone(),
-        Some(cfg.baseline_file()),
-        cfg.alert_cooldown,
-        cfg.journal_max_rows,
-    ));
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let (_ws_tx, ws_rx) = watch::channel(true);
-    let engine = StateEngine::new(Arc::clone(&alerts), ws_rx).with_shadow(shadow);
+    let engine = StateEngine::new(alerts.clone(), ws_rx).with_shadow(shadow);
     let (handle, _ep_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
 
-    let sem = Arc::new(Semaphore::new(2));
+    let processor = EpisodeProcessor::new(
+        Arc::clone(&cfg),
+        handle.clone(),
+        Arc::clone(&tier1),
+        Arc::clone(&tier2),
+        alerts.clone(),
+        Some(Arc::new(Semaphore::new(2))),
+    );
     let mut tasks = JoinSet::new();
 
     let ev_non_urgent = SemanticEvent {
-        timestamp: 100.0,
+        timestamp: ts(100),
         entity_id: "sensor.garage_power_monitor_ct_clamp_11_power".to_owned(),
         friendly_name: "CT Clamp 11".to_owned(),
         kind: EventKind::StateChange,
@@ -185,40 +201,34 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
 
     let flush_snapshot = "Climate: hallway_2_thermostat=heat_cool(hvac_action=heating)";
 
-    process_episode(
-        &cfg,
-        vec![ev_non_urgent.clone()],
-        flush_snapshot.to_owned(),
-        &handle,
-        &tier1,
-        &tier2,
-        &alerts,
-        100.0,
-        Some(&sem),
-        Some(&mut tasks),
-    )
-    .await;
+    processor
+        .process_episode(
+            FlushedEpisode {
+                events: vec![ev_non_urgent.clone()],
+                context_summary: flush_snapshot.to_owned(),
+                flush_ts: ts(100),
+            },
+            Some(&mut tasks),
+        )
+        .await;
     assert_eq!(tasks.len(), 1);
     assert!(tier2.started.wait_timeout(Duration::from_secs(2)).await);
     assert_eq!(tier1.seen_contexts.lock().unwrap()[0], flush_snapshot);
     assert_eq!(tier2.calls.lock().unwrap()[0], flush_snapshot);
 
     // Duplicate non-urgent episode while Tier 2 is in flight is suppressed.
-    process_episode(
-        &cfg,
-        vec![ev_non_urgent],
-        flush_snapshot.to_owned(),
-        &handle,
-        &tier1,
-        &tier2,
-        &alerts,
-        105.0,
-        Some(&sem),
-        Some(&mut tasks),
-    )
-    .await;
+    processor
+        .process_episode(
+            FlushedEpisode {
+                events: vec![ev_non_urgent],
+                context_summary: flush_snapshot.to_owned(),
+                flush_ts: ts(105),
+            },
+            Some(&mut tasks),
+        )
+        .await;
     assert_eq!(tasks.len(), 1);
-    let ctx = handle.tier1_context(105.0).await.unwrap();
+    let ctx = handle.tier1_context(ts(105)).await.unwrap();
     assert!(
         ctx.recent_episodes
             .iter()
@@ -227,7 +237,7 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
 
     // Urgent event for the same entity bypasses in-flight suppression.
     let ev_urgent = SemanticEvent {
-        timestamp: 106.0,
+        timestamp: ts(106),
         entity_id: "sensor.garage_power_monitor_ct_clamp_11_power".to_owned(),
         friendly_name: "CT Clamp 11".to_owned(),
         kind: EventKind::StateChange,
@@ -237,25 +247,32 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
         urgent: true,
         aliases: vec![],
     };
-    process_episode(
-        &cfg,
-        vec![ev_urgent],
-        flush_snapshot.to_owned(),
-        &handle,
-        &tier1,
-        &tier2,
-        &alerts,
-        106.0,
-        Some(&sem),
-        Some(&mut tasks),
-    )
-    .await;
+    processor
+        .process_episode(
+            FlushedEpisode {
+                events: vec![ev_urgent],
+                context_summary: flush_snapshot.to_owned(),
+                flush_ts: ts(106),
+            },
+            Some(&mut tasks),
+        )
+        .await;
     assert_eq!(tasks.len(), 2);
 
     tier2.release.set();
     while let Some(res) = tasks.join_next().await {
         res.unwrap();
     }
+
+    // Verify benign clearance used injected flush_ts (106s) rather than wall-clock time
+    // before daemon_status() calls active_notes(Utc::now()) and prunes 1970 timestamps.
+    let active_at_120 = handle.tier1_context(ts(120)).await.unwrap();
+    assert_eq!(active_at_120.cleared_notes, vec!["Benign test note"]);
+    let expired_later = handle
+        .tier1_context(ts(106) + cfg.tier2_clearance_ttl + Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(expired_later.cleared_notes, [] as [String; 0]);
 
     // Query live status from actor and confirm in-flight count drained to zero.
     let status = handle.daemon_status().await.unwrap();
@@ -268,14 +285,14 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
 
     let _ = stop_tx.send(true);
     let final_engine = engine_task.await.unwrap();
-    assert!(final_engine.in_flight_entities.is_empty());
+    assert!(final_engine.in_flight_is_empty());
 }
 
 #[tokio::test]
 async fn ignore_records_compact_factual_summary_not_tier1_prose() {
     let tmp = tempdir().unwrap();
-    let cfg = MonitorConfig::with_defaults("https://ha.invalid", tmp.path());
-    let tier1 = StubTier1 {
+    let cfg = Arc::new(test_config(tmp.path()));
+    let tier1 = Arc::new(StubTier1 {
         verdict: Tier1Verdict {
             action: Tier1Action::Ignore,
             reason: "known pattern during the night when the resident is awake".to_owned(),
@@ -284,28 +301,22 @@ async fn ignore_records_compact_factual_summary_not_tier1_prose() {
             raw_content: String::new(),
         },
         seen_contexts: Mutex::new(Vec::new()),
-    };
+    });
     let tier2 = Arc::new(BlockingTier2 {
         started: AsyncGate::new(),
         release: AsyncGate::new(),
         calls: Mutex::new(Vec::new()),
     });
     let store = MonitorStore::open(cfg.db_file()).unwrap();
-    let alerts = Arc::new(AlertManager::new(
-        store,
-        cfg.suggested_notes_file(),
-        cfg.notify_webhook_url_file.clone(),
-        Some(cfg.baseline_file()),
-        cfg.alert_cooldown,
-        cfg.journal_max_rows,
-    ));
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
     let (stop_tx, stop_rx) = watch::channel(false);
     let (_ws_tx, ws_rx) = watch::channel(true);
-    let engine = StateEngine::new(Arc::clone(&alerts), ws_rx);
+    let engine = StateEngine::new(alerts.clone(), ws_rx);
     let (handle, _ep_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
 
+    let processor = EpisodeProcessor::new(cfg, handle.clone(), tier1, tier2, alerts, None);
     let ev = SemanticEvent {
-        timestamp: 1_798_361_459.0,
+        timestamp: ts(1_798_361_459),
         entity_id: "sensor.garage_power_monitor_ct_clamp_4_power".to_owned(),
         friendly_name: "CT Clamp 4".to_owned(),
         kind: EventKind::StateChange,
@@ -315,21 +326,18 @@ async fn ignore_records_compact_factual_summary_not_tier1_prose() {
         urgent: false,
         aliases: vec![],
     };
-    process_episode(
-        &cfg,
-        vec![ev],
-        "sleep_state=Awake".to_owned(),
-        &handle,
-        &tier1,
-        &tier2,
-        &alerts,
-        1_798_361_459.0,
-        None,
-        None,
-    )
-    .await;
+    processor
+        .process_episode(
+            FlushedEpisode {
+                events: vec![ev],
+                context_summary: "sleep_state=Awake".to_owned(),
+                flush_ts: ts(1_798_361_459),
+            },
+            None,
+        )
+        .await;
 
-    let ctx = handle.tier1_context(1_798_361_459.0).await.unwrap();
+    let ctx = handle.tier1_context(ts(1_798_361_459)).await.unwrap();
     assert_eq!(ctx.recent_episodes.len(), 1);
     let entry = &ctx.recent_episodes[0];
     let re = Regex::new(
@@ -347,16 +355,9 @@ async fn ignore_records_compact_factual_summary_not_tier1_prose() {
 #[tokio::test(start_paused = true)]
 async fn state_engine_flushes_at_exact_coalescer_deadline_without_polling() {
     let tmp = tempdir().unwrap();
-    let cfg = MonitorConfig::with_defaults("https://ha.invalid", tmp.path());
+    let cfg = test_config(tmp.path());
     let store = MonitorStore::open(cfg.db_file()).unwrap();
-    let alerts = Arc::new(AlertManager::new(
-        store,
-        cfg.suggested_notes_file(),
-        cfg.notify_webhook_url_file.clone(),
-        Some(cfg.baseline_file()),
-        cfg.alert_cooldown,
-        cfg.journal_max_rows,
-    ));
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
     let (stop_tx, stop_rx) = watch::channel(false);
     let (_ws_tx, ws_rx) = watch::channel(true);
     let engine = StateEngine::new(alerts, ws_rx).with_coalescer(EpisodeCoalescer::new(
@@ -368,22 +369,22 @@ async fn state_engine_flushes_at_exact_coalescer_deadline_without_polling() {
 
     // Initial sync seeds shadow state without flushing.
     handle.try_send_ws_event(
-        json!({
+        ev(json!({
             "a": {
                 "lock.back_door": {"s": "locked", "a": {"friendly_name": "Back Door"}, "lc": 100.0},
                 "input_select.sleep_state": {"s": "Asleep", "a": {}, "lc": 100.0},
             }
-        }),
-        true,
+        })),
+        SyncPhase::Initial,
     );
     // Urgent lock unlock while Asleep flushes at the 3s urgent deadline.
     handle.try_send_ws_event(
-        json!({
+        ev(json!({
             "c": {
                 "lock.back_door": {"+": {"s": "unlocked", "lc": 101.0}}
             }
-        }),
-        false,
+        })),
+        SyncPhase::Live,
     );
 
     let batch = ep_rx.recv().await.unwrap();
@@ -451,33 +452,28 @@ impl Tier2Runner for StubAuditTier2 {
 #[tokio::test]
 async fn run_audit_uses_compact_journal_summary() {
     let tmp = tempdir().unwrap();
-    let cfg = MonitorConfig::with_defaults("https://ha.invalid", tmp.path());
+    let cfg = test_config(tmp.path());
     let store = MonitorStore::open(cfg.db_file()).unwrap();
-    let alerts = AlertManager::new(
-        store,
-        cfg.suggested_notes_file(),
-        cfg.notify_webhook_url_file.clone(),
-        Some(cfg.baseline_file()),
-        cfg.alert_cooldown,
-        cfg.journal_max_rows,
-    );
-    let bulk_events: Vec<_> = (0..150)
-        .map(|i| {
-            json!({
-                "entity_id": format!("sensor.bulk_{i}"),
-                "kind": "state_change",
-                "detail": "z".repeat(100),
-            })
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
+    let bulk_ids: Vec<String> = (0..150).map(|i| format!("sensor.bulk_{i}")).collect();
+    let bulk_detail = "z".repeat(100);
+    let bulk_events: Vec<JournalEventRef<'_>> = bulk_ids
+        .iter()
+        .map(|eid| JournalEventRef {
+            entity_id: eid.as_str(),
+            kind: "state_change",
+            detail: &bulk_detail,
         })
         .collect();
-    alerts.append_journal(&json!({
-        "ts": 1_798_380_000.0,
-        "source": "tier1_watch",
-        "entities": [],
-        "events": bulk_events,
-        "reason": "Lots of sensor noise",
-        "note": "Review trend",
-    }));
+    alerts.append_journal_entry(
+        ts(1_798_380_000),
+        &JournalEntry::Tier1Watch {
+            reason: "Lots of sensor noise",
+            note: "Review trend",
+            entities: &[],
+            events: bulk_events,
+        },
+    );
 
     let stub = StubAuditTier2 {
         seen_excerpts: Mutex::new(Vec::new()),
@@ -489,10 +485,9 @@ async fn run_audit_uses_compact_journal_summary() {
         context_summary: "Household: sebastian=home".to_owned(),
         active_clearances: vec![],
     };
-    let rc = run_audit_with(&cfg, &stub, &alerts, Some(&live))
+    run_audit_with(&cfg, &stub, &alerts, Some(&live))
         .await
         .unwrap();
-    assert_eq!(rc, 0);
     let seen = stub.seen_excerpts.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert!(!seen[0].contains(&"z".repeat(20)));

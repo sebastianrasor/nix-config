@@ -2,12 +2,17 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use ha_monitor::state::EntitiesEvent;
 use ha_monitor::ws_client::{
-    WsError, WsFrame, WsSession, drive_ws_session, extract_active_entity_ids,
+    SyncPhase, WsCommand, WsError, WsFrame, WsSession, drive_ws_session, extract_active_entity_ids,
     extract_entity_aliases, should_refresh_aliases,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
+
+fn ev(val: Value) -> EntitiesEvent {
+    serde_json::from_value(val).unwrap()
+}
 
 struct FakeWebSocket<F>
 where
@@ -35,12 +40,13 @@ impl<F> WsSession for FakeWebSocket<F>
 where
     F: FnMut(&Value, &mut VecDeque<WsFrame>) + Send,
 {
-    fn send_json(
+    fn send_command(
         &mut self,
-        payload: &Value,
+        command: &WsCommand<'_>,
     ) -> impl std::future::Future<Output = Result<(), WsError>> + Send {
-        self.sent.push(payload.clone());
-        (self.on_send)(payload, &mut self.frames);
+        let payload = serde_json::to_value(command).unwrap();
+        (self.on_send)(&payload, &mut self.frames);
+        self.sent.push(payload);
         std::future::ready(Ok(()))
     }
 
@@ -144,10 +150,13 @@ fn test_should_refresh_aliases() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end WebSocket handshake, batching, and live refresh scenario"
+)]
 async fn drive_ws_session_syncs_refreshes_and_coalesces() {
     let mut seen_aliases: Vec<HashMap<String, Vec<String>>> = Vec::new();
-    let mut seen_events: Vec<(Value, bool)> = Vec::new();
+    let mut seen_events: Vec<(EntitiesEvent, SyncPhase)> = Vec::new();
     let mut refresh_list_ids: Vec<u64> = Vec::new();
     let mut refresh_batch_calls: Vec<Vec<String>> = Vec::new();
 
@@ -269,7 +278,7 @@ async fn drive_ws_session_syncs_refreshes_and_coalesces() {
     drive_ws_session(
         &mut ws,
         "tok",
-        |ev, is_initial| seen_events.push((ev, is_initial)),
+        |ev, phase| seen_events.push((ev, phase)),
         &mut stop_rx,
         Some(&mut on_aliases),
         2,
@@ -323,8 +332,8 @@ async fn drive_ws_session_syncs_refreshes_and_coalesces() {
     assert_eq!(
         seen_events,
         vec![
-            (json!({"a": {"sensor.ct_1": {}}}), true),
-            (json!({"c": {"sensor.ct_1": {}}}), false),
+            (ev(json!({"a": {"sensor.ct_1": {}}})), SyncPhase::Initial),
+            (ev(json!({"c": {"sensor.ct_1": {}}})), SyncPhase::Live),
         ]
     );
 }
@@ -350,7 +359,7 @@ async fn drive_ws_session_falls_back_when_registry_list_fails() {
     drive_ws_session(
         &mut ws,
         "tok",
-        |ev, is_initial| seen_events.push((ev, is_initial)),
+        |ev, phase| seen_events.push((ev, phase)),
         &mut stop_rx,
         Some(&mut on_aliases),
         250,
@@ -358,7 +367,10 @@ async fn drive_ws_session_falls_back_when_registry_list_fails() {
     .await
     .unwrap();
     assert_eq!(seen_aliases, [] as [HashMap<String, Vec<String>>; 0]);
-    assert_eq!(seen_events, vec![(json!({"a": {"sensor.x": {}}}), true)]);
+    assert_eq!(
+        seen_events,
+        vec![(ev(json!({"a": {"sensor.x": {}}})), SyncPhase::Initial)]
+    );
 }
 
 #[tokio::test]
@@ -433,7 +445,7 @@ async fn drive_ws_session_skips_partial_aliases_when_get_entries_fails() {
     drive_ws_session(
         &mut ws,
         "tok",
-        |ev, is_initial| seen_events.push((ev, is_initial)),
+        |ev, phase| seen_events.push((ev, phase)),
         &mut stop_rx,
         Some(&mut on_aliases),
         1,
@@ -444,18 +456,41 @@ async fn drive_ws_session_skips_partial_aliases_when_get_entries_fails() {
     assert_eq!(
         seen_events,
         vec![
-            (json!({"a": {"sensor.ct_1": {}}}), true),
-            (json!({"c": {"sensor.ct_1": {}}}), false),
+            (ev(json!({"a": {"sensor.ct_1": {}}})), SyncPhase::Initial),
+            (ev(json!({"c": {"sensor.ct_1": {}}})), SyncPhase::Live),
         ]
     );
+}
+
+#[tokio::test]
+async fn drive_ws_session_returns_error_on_ws_frame_error() {
+    let frames = vec![
+        text(&json!({"type": "auth_required"})),
+        text(&json!({"type": "auth_ok"})),
+        text(&json!({"id": 1, "type": "result", "success": true, "result": null})),
+        WsFrame::Error("protocol reset".to_owned()),
+    ];
+    let mut ws = FakeWebSocket::new(frames, |_, _| {});
+    let (_tx, mut stop_rx) = watch::channel(false);
+    let err = drive_ws_session(
+        &mut ws,
+        "tok",
+        |_, _| {},
+        &mut stop_rx,
+        None::<&mut fn(HashMap<String, Vec<String>>)>,
+        250,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, WsError::Frame(msg) if msg == "protocol reset"));
 }
 
 struct HangingWs;
 
 impl WsSession for HangingWs {
-    fn send_json(
+    fn send_command(
         &mut self,
-        _payload: &Value,
+        _command: &WsCommand<'_>,
     ) -> impl std::future::Future<Output = Result<(), WsError>> + Send {
         std::future::ready(Ok(()))
     }
@@ -471,8 +506,70 @@ impl WsSession for HangingWs {
 async fn drive_ws_session_times_out_when_handshake_hangs() {
     let mut ws = HangingWs;
     let (_tx, mut stop_rx) = watch::channel(false);
-    let err = drive_ws_session(&mut ws, "tok", |_, _| {}, &mut stop_rx, None, 250)
-        .await
-        .unwrap_err();
+    let err = drive_ws_session(
+        &mut ws,
+        "tok",
+        |_, _| {},
+        &mut stop_rx,
+        None::<&mut fn(HashMap<String, Vec<String>>)>,
+        250,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, WsError::Timeout(_)));
+}
+
+#[tokio::test]
+async fn drive_ws_session_isolates_malformed_entities_and_advances_initial_phase() {
+    let frames = vec![
+        text(&json!({"type": "auth_required"})),
+        text(&json!({"type": "auth_ok"})),
+        text(&json!({"id": 1, "type": "result", "success": true, "result": null})),
+        text(&json!({
+            "id": 1,
+            "type": "event",
+            "event": {
+                "a": {
+                    "sensor.ok": {"s": "on"},
+                    "sensor.bad": {"a": "not-a-map"}
+                },
+                "r": [null, "sensor.gone"]
+            }
+        })),
+        text(&json!({
+            "id": 1,
+            "type": "event",
+            "event": {
+                "c": {
+                    "sensor.ok": {"+": {"s": "off"}}
+                }
+            }
+        })),
+    ];
+    let mut seen_events = Vec::new();
+    let mut ws = FakeWebSocket::new(frames, |_, _| {});
+    let (_tx, mut stop_rx) = watch::channel(false);
+    drive_ws_session(
+        &mut ws,
+        "tok",
+        |ev, phase| seen_events.push((ev, phase)),
+        &mut stop_rx,
+        None::<&mut fn(HashMap<String, Vec<String>>)>,
+        250,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        seen_events,
+        vec![
+            (
+                ev(json!({"a": {"sensor.ok": {"s": "on"}}, "r": ["sensor.gone"]})),
+                SyncPhase::Initial
+            ),
+            (
+                ev(json!({"c": {"sensor.ok": {"+": {"s": "off"}}}})),
+                SyncPhase::Live
+            ),
+        ]
+    );
 }

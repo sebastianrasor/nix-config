@@ -99,7 +99,7 @@ impl EpisodeCoalescer {
 
     pub fn flush(&mut self) -> Vec<SemanticEvent> {
         let mut events = std::mem::take(&mut self.buffer);
-        events.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
+        events.sort_by_key(|e| e.timestamp);
         self.first_at = None;
         self.last_at = None;
         self.urgent_deadline = None;

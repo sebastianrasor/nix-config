@@ -2,14 +2,23 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ha_monitor::state::ShadowState;
-use serde_json::json;
+use chrono::{DateTime, Utc};
+use ha_monitor::state::{EntitiesEvent, ShadowState};
+use serde_json::{Value, json};
+
+const fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).unwrap()
+}
+
+fn ev(val: Value) -> EntitiesEvent {
+    serde_json::from_value(val).unwrap()
+}
 
 #[test]
 fn added_changed_removed_and_attr_removal() {
     let mut shadow = ShadowState::new();
     let added = shadow.apply_event(
-        &json!({
+        ev(json!({
             "a": {
                 "person.sebastian": {"s": "home", "a": {"friendly_name": "Sebastian"}, "lc": 100.0},
                 "binary_sensor.front_door": {
@@ -24,60 +33,66 @@ fn added_changed_removed_and_attr_removal() {
                     "lc": 100.0,
                 },
             }
-        }),
-        Some(200.0),
+        })),
+        Some(ts(200)),
     );
     assert_eq!(added.len(), 3);
     assert_eq!(
-        shadow.entities["binary_sensor.front_door"].last_updated,
-        105.0
+        shadow
+            .entity("binary_sensor.front_door")
+            .unwrap()
+            .last_updated,
+        ts(105)
     );
-    assert_eq!(shadow.entities["sensor.kitchen_temp"].last_updated, 100.0);
+    assert_eq!(
+        shadow.entity("sensor.kitchen_temp").unwrap().last_updated,
+        ts(100)
+    );
 
     let changed = shadow.apply_event(
-        &json!({
+        ev(json!({
             "c": {
                 "binary_sensor.front_door": {
                     "+": {"s": "on", "lc": 210.0},
                     "-": {"a": ["extra"]},
                 }
             }
-        }),
-        Some(220.0),
+        })),
+        Some(ts(220)),
     );
     assert_eq!(changed.len(), 1);
-    let door = &shadow.entities["binary_sensor.front_door"];
+    let door = shadow.entity("binary_sensor.front_door").unwrap();
     assert_eq!(door.state, "on");
     assert!(!door.attributes.contains_key("extra"));
-    assert_eq!(door.last_changed, 210.0);
-    assert_eq!(door.last_updated, 210.0);
+    assert_eq!(door.last_changed, ts(210));
+    assert_eq!(door.last_updated, ts(210));
 
     let changed_attr = shadow.apply_event(
-        &json!({
+        ev(json!({
             "c": {
                 "binary_sensor.front_door": {
                     "+": {"a": {"note": "ajar"}, "lu": 230.0},
                     "-": ["note"],
                 }
             }
-        }),
-        Some(230.0),
+        })),
+        Some(ts(230)),
     );
     assert_eq!(changed_attr, []);
-    let door = &shadow.entities["binary_sensor.front_door"];
-    assert_eq!(door.last_changed, 210.0);
-    assert_eq!(door.last_updated, 230.0);
+    let door = shadow.entity("binary_sensor.front_door").unwrap();
+    assert_eq!(door.last_changed, ts(210));
+    assert_eq!(door.last_updated, ts(230));
     assert!(!door.attributes.contains_key("note"));
 
-    shadow.apply_event(&json!({"r": ["sensor.kitchen_temp"]}), Some(240.0));
-    assert!(!shadow.entities.contains_key("sensor.kitchen_temp"));
+    shadow.apply_event(ev(json!({"r": ["sensor.kitchen_temp"]})), Some(ts(240)));
+    assert!(shadow.entity("sensor.kitchen_temp").is_none());
 }
 
 #[test]
 fn context_summary_includes_key_household_fields() {
     let mut shadow = ShadowState::new();
     shadow.apply_event(
-        &json!({
+        ev(json!({
             "a": {
                 "person.sebastian": {"s": "home", "a": {}, "lc": 1.0},
                 "input_select.sleep_state": {"s": "Asleep", "a": {}, "lc": 1.0},
@@ -122,10 +137,10 @@ fn context_summary_includes_key_household_fields() {
                     "lc": 1.0,
                 },
             }
-        }),
-        Some(1_700_000_000.0),
+        })),
+        Some(ts(1_700_000_000)),
     );
-    let summary = shadow.build_context_summary(1_700_000_000.0);
+    let summary = shadow.build_context_summary(ts(1_700_000_000));
     assert!(summary.contains("sleep_state=Asleep"));
     assert!(summary.contains("alarmo=armed_home"));
     assert!(summary.contains("hvac_action=heating"));
@@ -153,7 +168,7 @@ fn aliases_persist_across_reset_update_live_and_format_top_power() {
     shadow.set_aliases(aliases);
     shadow.reset();
     shadow.apply_event(
-        &json!({
+        ev(json!({
             "a": {
                 "sensor.garage_power_monitor_ct_clamp_10_power": {
                     "s": "287.4",
@@ -171,17 +186,20 @@ fn aliases_persist_across_reset_update_live_and_format_top_power() {
                     "lc": 10.0,
                 },
             }
-        }),
-        Some(10.0),
+        })),
+        Some(ts(10)),
     );
     assert_eq!(
-        shadow.entities["sensor.garage_power_monitor_ct_clamp_10_power"].aliases,
+        shadow
+            .entity("sensor.garage_power_monitor_ct_clamp_10_power")
+            .unwrap()
+            .aliases,
         vec![
             "Bedroom 1, Closet 1 Receptacles Power".to_owned(),
             "Breaker 32 Power".to_owned(),
         ]
     );
-    let summary = shadow.build_context_summary(20.0);
+    let summary = shadow.build_context_summary(ts(20));
     assert!(
         summary.contains("garage_power_monitor_ct_clamp_10(Bedroom 1, Closet 1 Receptacles)=287W")
     );
@@ -191,17 +209,20 @@ fn aliases_persist_across_reset_update_live_and_format_top_power() {
     assert!(summary.contains("closet_1_rack_outlet=263W"));
 
     shadow.apply_event(
-        &json!({
+        ev(json!({
             "c": {
                 "sensor.garage_power_monitor_ct_clamp_10_power": {
                     "+": {"s": "301.0"}
                 }
             }
-        }),
-        Some(25.0),
+        })),
+        Some(ts(25)),
     );
     assert_eq!(
-        shadow.entities["sensor.garage_power_monitor_ct_clamp_10_power"].aliases,
+        shadow
+            .entity("sensor.garage_power_monitor_ct_clamp_10_power")
+            .unwrap()
+            .aliases,
         vec![
             "Bedroom 1, Closet 1 Receptacles Power".to_owned(),
             "Breaker 32 Power".to_owned(),
@@ -215,14 +236,20 @@ fn aliases_persist_across_reset_update_live_and_format_top_power() {
     );
     shadow.set_aliases(updated_aliases);
     assert_eq!(
-        shadow.entities["sensor.garage_power_monitor_ct_clamp_10_power"].aliases,
+        shadow
+            .entity("sensor.garage_power_monitor_ct_clamp_10_power")
+            .unwrap()
+            .aliases,
         vec!["Homelab Rack Power".to_owned()]
     );
     assert_eq!(
-        shadow.entities["sensor.garage_power_monitor_ct_clamp_5_power"].aliases,
+        shadow
+            .entity("sensor.garage_power_monitor_ct_clamp_5_power")
+            .unwrap()
+            .aliases,
         [] as [String; 0]
     );
-    let updated_summary = shadow.build_context_summary(30.0);
+    let updated_summary = shadow.build_context_summary(ts(30));
     assert!(updated_summary.contains("garage_power_monitor_ct_clamp_10(Homelab Rack)=301W"));
     assert!(updated_summary.contains("garage_power_monitor_ct_clamp_5=120W"));
 }
@@ -231,7 +258,7 @@ fn aliases_persist_across_reset_update_live_and_format_top_power() {
 fn climate_attribute_transitions_stopped_heating_desk_and_reset() {
     let mut shadow = ShadowState::new();
     shadow.apply_event(
-        &json!({
+        ev(json!({
             "a": {
                 "climate.hallway_2_thermostat": {
                     "s": "heat_cool",
@@ -256,28 +283,28 @@ fn climate_attribute_transitions_stopped_heating_desk_and_reset() {
                     "lc": 100.0,
                 },
             }
-        }),
-        Some(100.0),
+        })),
+        Some(ts(100)),
     );
-    let summary_initial = shadow.build_context_summary(100.0);
+    let summary_initial = shadow.build_context_summary(ts(100));
     assert!(!summary_initial.contains("bedroom_2_desk"));
     assert!(summary_initial.contains("garage_door(open)"));
 
     let changes = shadow.apply_event(
-        &json!({
+        ev(json!({
             "c": {
                 "climate.hallway_2_thermostat": {
                     "+": {"a": {"hvac_action": "heating", "fan_mode": "on"}}
                 }
             }
-        }),
-        Some(150.0),
+        })),
+        Some(ts(150)),
     );
     let attr_map: HashSet<(&str, Option<&str>, &str)> = changes
         .iter()
         .map(|c| {
             (
-                c.attribute.as_str(),
+                c.attribute.as_deref().unwrap_or(""),
                 c.old_state.as_deref(),
                 c.new_state.as_str(),
             )
@@ -289,32 +316,32 @@ fn climate_attribute_transitions_stopped_heating_desk_and_reset() {
         shadow.household_context().climate_actions["climate.hallway_2_thermostat"],
         "heating"
     );
-    let summary_heating = shadow.build_context_summary(160.0);
+    let summary_heating = shadow.build_context_summary(ts(160));
     assert!(summary_heating.contains("hvac_action=heating"));
     assert!(summary_heating.contains("fan=on"));
 
     let stop_changes = shadow.apply_event(
-        &json!({
+        ev(json!({
             "c": {
                 "climate.hallway_2_thermostat": {
                     "+": {"a": {"hvac_action": "idle", "fan_mode": "off"}, "lu": 200.0}
                 }
             }
-        }),
-        Some(200.0),
+        })),
+        Some(ts(200)),
     );
     assert_eq!(stop_changes.len(), 2);
-    let summary_after_85s = shadow.build_context_summary(285.0);
+    let summary_after_85s = shadow.build_context_summary(ts(285));
     assert!(summary_after_85s.contains("hvac_action=idle, stopped_heating=85s_ago"));
     assert!(!summary_after_85s.contains("fan="));
-    let summary_after_301s = shadow.build_context_summary(501.0);
+    let summary_after_301s = shadow.build_context_summary(ts(501));
     assert!(!summary_after_301s.contains("stopped_heating"));
 
     shadow.reset();
-    assert!(shadow.entities.is_empty());
+    assert!(shadow.entities().is_empty());
     assert!(
         !shadow
-            .build_context_summary(285.0)
+            .build_context_summary(ts(285))
             .contains("stopped_heating")
     );
 }

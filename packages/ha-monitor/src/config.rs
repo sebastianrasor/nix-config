@@ -1,27 +1,70 @@
 //! Configuration loaded from environment variables.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::hash::BuildHasher;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::Deserialize;
+use url::Url;
+
+const DEFAULT_MONITOR_DIR: &str = "/var/lib/antigravity/home/ha-monitor";
+const DEFAULT_LLAMA_URL: &str = "http://172.30.0.1:11435";
+/// Maximum allowed config duration (100 years), keeping `chrono::DateTime<Utc>` arithmetic overflow-free.
+const MAX_CONFIG_DURATION_SECS: f64 = 100.0 * 365.0 * 86_400.0;
+
 /// Errors produced when loading or validating [`MonitorConfig`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("HA_BASE_URL environment variable is required")]
     MissingHaBaseUrl,
-    #[error("Unsupported HA_BASE_URL scheme: '{0}'")]
+    #[error("Invalid URL for {key}: {source}")]
+    InvalidUrl {
+        key: &'static str,
+        #[source]
+        source: url::ParseError,
+    },
+    #[error("Unsupported URL scheme: '{0}'")]
     UnsupportedScheme(String),
-    #[error("Invalid duration seconds for {key}: '{value}'")]
-    InvalidFloat { key: &'static str, value: String },
-    #[error("Invalid integer for {key}: '{value}'")]
-    InvalidInt { key: &'static str, value: String },
+    #[error("Invalid duration seconds for {key}: {value}")]
+    InvalidDuration { key: &'static str, value: f64 },
+    #[error("Environment parsing error: {0}")]
+    Env(#[from] envy::Error),
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawEnvConfig {
+    ha_base_url: Option<String>,
+    llama_url: Option<String>,
+    ha_monitor_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
+    ha_token_file: Option<PathBuf>,
+    notify_webhook_url_file: Option<PathBuf>,
+    global_mcp_config_file: Option<PathBuf>,
+    tier2_model: Option<String>,
+    audit_model: Option<String>,
+    curator_model: Option<String>,
+    agy_bin: Option<PathBuf>,
+    episode_quiet_seconds: Option<f64>,
+    episode_max_seconds: Option<f64>,
+    urgent_flush_seconds: Option<f64>,
+    watchdog_interval_seconds: Option<f64>,
+    alert_cooldown_seconds: Option<f64>,
+    tier2_benign_cooldown_seconds: Option<f64>,
+    tier2_clearance_ttl_seconds: Option<f64>,
+    tier1_timeout_seconds: Option<f64>,
+    tier2_timeout_seconds: Option<f64>,
+    audit_timeout_seconds: Option<f64>,
+    journal_max_bytes: Option<u64>,
+    journal_max_rows: Option<usize>,
+    max_saved_transcripts: Option<usize>,
 }
 
 /// Runtime configuration for `ha-monitor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorConfig {
-    pub ha_base_url: String,
-    pub llama_url: String,
+    pub ha_base_url: Url,
+    pub llama_url: Url,
     pub monitor_dir: PathBuf,
     pub ha_token_file: PathBuf,
     pub notify_webhook_url_file: PathBuf,
@@ -29,7 +72,7 @@ pub struct MonitorConfig {
     pub tier2_model: String,
     pub audit_model: String,
     pub curator_model: String,
-    pub agy_bin: String,
+    pub agy_bin: PathBuf,
     pub episode_quiet: Duration,
     pub episode_max: Duration,
     pub urgent_flush: Duration,
@@ -45,25 +88,49 @@ pub struct MonitorConfig {
     pub max_saved_transcripts: usize,
 }
 
+fn parse_http_url(key: &'static str, raw: &str) -> Result<Url, ConfigError> {
+    let url = Url::parse(raw).map_err(|source| ConfigError::InvalidUrl { key, source })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ConfigError::UnsupportedScheme(url.scheme().to_owned()));
+    }
+    Ok(url)
+}
+
+fn parse_positive_duration(
+    key: &'static str,
+    raw: Option<f64>,
+    default: Duration,
+) -> Result<Duration, ConfigError> {
+    let Some(value) = raw else {
+        return Ok(default);
+    };
+    if !value.is_finite() || value <= 0.0 || value > MAX_CONFIG_DURATION_SECS {
+        return Err(ConfigError::InvalidDuration { key, value });
+    }
+    Duration::try_from_secs_f64(value).map_err(|_| ConfigError::InvalidDuration { key, value })
+}
+
 impl MonitorConfig {
     /// Construct a configuration with standard defaults derived from `monitor_dir`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the compiled-in default `LLAMA_URL` constant is malformed.
     #[must_use]
-    pub fn with_defaults(ha_base_url: impl Into<String>, monitor_dir: impl Into<PathBuf>) -> Self {
+    pub fn with_defaults(ha_base_url: Url, monitor_dir: impl Into<PathBuf>) -> Self {
         let dir = monitor_dir.into();
-        let ha_token_file = dir.join("secrets").join("ha-token");
-        let notify_webhook_url_file = dir.join("secrets").join("notify-webhook-url");
-        let global_mcp_config_file = PathBuf::from(".gemini/config/mcp_config.json");
+        let secrets = dir.join("secrets");
         Self {
-            ha_base_url: ha_base_url.into(),
-            llama_url: "http://172.30.0.1:11435".to_owned(),
+            ha_base_url,
+            llama_url: Url::parse(DEFAULT_LLAMA_URL).expect("valid default LLAMA_URL"),
+            ha_token_file: secrets.join("ha-token"),
+            notify_webhook_url_file: secrets.join("notify-webhook-url"),
+            global_mcp_config_file: PathBuf::from(".gemini/config/mcp_config.json"),
             monitor_dir: dir,
-            ha_token_file,
-            notify_webhook_url_file,
-            global_mcp_config_file,
             tier2_model: "gemini-4-neon-medium".to_owned(),
             audit_model: "gemini-4-neon-high".to_owned(),
             curator_model: "gemini-4-neon-low".to_owned(),
-            agy_bin: "agy".to_owned(),
+            agy_bin: PathBuf::from("agy"),
             episode_quiet: Duration::from_secs(15),
             episode_max: Duration::from_secs(45),
             urgent_flush: Duration::from_secs(3),
@@ -84,155 +151,175 @@ impl MonitorConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if `HA_BASE_URL` is missing/empty or a numeric variable cannot parse.
+    /// Returns [`ConfigError`] if `HA_BASE_URL` is missing/invalid or any variable fails parsing.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_env_lookup(|key| std::env::var(key).ok())
+        Self::from_env_iter(
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+        )
     }
 
     /// Load configuration from an explicit map without mutating process environment variables.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if `HA_BASE_URL` is missing/empty or a numeric variable cannot parse.
-    pub fn from_env_map<S: std::hash::BuildHasher>(
+    /// Returns [`ConfigError`] if `HA_BASE_URL` is missing/invalid or any variable fails parsing.
+    pub fn from_env_map<S: BuildHasher>(
         env: &HashMap<String, String, S>,
     ) -> Result<Self, ConfigError> {
-        Self::from_env_lookup(|key| env.get(key).cloned())
+        Self::from_env_iter(env.iter().map(|(k, v)| (k.clone(), v.clone())))
     }
 
-    /// Load configuration using an arbitrary lookup closure.
+    /// Load configuration from an iterator of `(key, value)` environment pairs.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if `HA_BASE_URL` is missing/empty or a numeric variable cannot parse.
-    pub fn from_env_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let monitor_dir = PathBuf::from(
-            get("HA_MONITOR_DIR")
-                .unwrap_or_else(|| "/var/lib/antigravity/home/ha-monitor".to_owned()),
-        );
-        let ha_base_url = get("HA_BASE_URL").unwrap_or_default().trim().to_owned();
-        if ha_base_url.is_empty() {
-            return Err(ConfigError::MissingHaBaseUrl);
+    /// Returns [`ConfigError`] if `HA_BASE_URL` is missing/invalid or any variable fails parsing.
+    pub fn from_env_iter(
+        vars: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, ConfigError> {
+        let non_empty = vars
+            .into_iter()
+            .map(|(k, v)| (k, v.trim().to_owned()))
+            .filter(|(_, v)| !v.is_empty());
+        let raw: RawEnvConfig = envy::from_iter(non_empty)?;
+
+        let ha_raw = raw.ha_base_url.ok_or(ConfigError::MissingHaBaseUrl)?;
+        let monitor_dir = raw
+            .ha_monitor_dir
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MONITOR_DIR));
+        let mut cfg = Self::with_defaults(parse_http_url("HA_BASE_URL", &ha_raw)?, monitor_dir);
+
+        if let Some(llama_raw) = raw.llama_url {
+            cfg.llama_url = parse_http_url("LLAMA_URL", &llama_raw)?;
         }
-        let llama_url = get("LLAMA_URL")
-            .unwrap_or_else(|| "http://172.30.0.1:11435".to_owned())
-            .trim()
-            .trim_end_matches('/')
-            .to_owned();
-        let home_dir = get("HOME")
-            .filter(|h| !h.is_empty())
-            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let home_dir = raw.home.unwrap_or_else(|| PathBuf::from("."));
+        cfg.global_mcp_config_file = raw
+            .global_mcp_config_file
+            .unwrap_or_else(|| home_dir.join(".gemini/config/mcp_config.json"));
+        cfg.ha_token_file = raw.ha_token_file.unwrap_or(cfg.ha_token_file);
+        cfg.notify_webhook_url_file = raw
+            .notify_webhook_url_file
+            .unwrap_or(cfg.notify_webhook_url_file);
+        cfg.tier2_model = raw.tier2_model.unwrap_or(cfg.tier2_model);
+        cfg.audit_model = raw.audit_model.unwrap_or(cfg.audit_model);
+        cfg.curator_model = raw.curator_model.unwrap_or(cfg.curator_model);
+        cfg.agy_bin = raw.agy_bin.unwrap_or(cfg.agy_bin);
+        cfg.journal_max_bytes = raw.journal_max_bytes.unwrap_or(cfg.journal_max_bytes);
+        cfg.journal_max_rows = raw.journal_max_rows.unwrap_or(cfg.journal_max_rows);
+        cfg.max_saved_transcripts = raw
+            .max_saved_transcripts
+            .unwrap_or(cfg.max_saved_transcripts);
 
-        let invalid_int = |key, value| ConfigError::InvalidInt { key, value };
-        let env_or = |key, default: &str| get(key).unwrap_or_else(|| default.to_owned());
-        let path_or = |key, default: PathBuf| get(key).map_or(default, PathBuf::from);
-
-        Ok(Self {
-            ha_base_url: ha_base_url.trim_end_matches('/').to_owned(),
-            llama_url,
-            ha_token_file: path_or("HA_TOKEN_FILE", monitor_dir.join("secrets/ha-token")),
-            notify_webhook_url_file: path_or(
-                "NOTIFY_WEBHOOK_URL_FILE",
-                monitor_dir.join("secrets/notify-webhook-url"),
+        for (key, value, slot) in [
+            (
+                "EPISODE_QUIET_SECONDS",
+                raw.episode_quiet_seconds,
+                &mut cfg.episode_quiet,
             ),
-            global_mcp_config_file: path_or(
-                "GLOBAL_MCP_CONFIG_FILE",
-                home_dir.join(".gemini/config/mcp_config.json"),
+            (
+                "EPISODE_MAX_SECONDS",
+                raw.episode_max_seconds,
+                &mut cfg.episode_max,
             ),
-            monitor_dir,
-            tier2_model: env_or("TIER2_MODEL", "gemini-4-neon-medium"),
-            audit_model: env_or("AUDIT_MODEL", "gemini-4-neon-high"),
-            curator_model: env_or("CURATOR_MODEL", "gemini-4-neon-low"),
-            agy_bin: env_or("AGY_BIN", "agy"),
-            episode_quiet: parse_duration_secs(&get, "EPISODE_QUIET_SECONDS", 15.0)?,
-            episode_max: parse_duration_secs(&get, "EPISODE_MAX_SECONDS", 45.0)?,
-            urgent_flush: parse_duration_secs(&get, "URGENT_FLUSH_SECONDS", 3.0)?,
-            watchdog_interval: parse_duration_secs(&get, "WATCHDOG_INTERVAL_SECONDS", 300.0)?,
-            alert_cooldown: parse_duration_secs(&get, "ALERT_COOLDOWN_SECONDS", 21_600.0)?,
-            tier2_benign_cooldown: parse_duration_secs(
-                &get,
+            (
+                "URGENT_FLUSH_SECONDS",
+                raw.urgent_flush_seconds,
+                &mut cfg.urgent_flush,
+            ),
+            (
+                "WATCHDOG_INTERVAL_SECONDS",
+                raw.watchdog_interval_seconds,
+                &mut cfg.watchdog_interval,
+            ),
+            (
+                "ALERT_COOLDOWN_SECONDS",
+                raw.alert_cooldown_seconds,
+                &mut cfg.alert_cooldown,
+            ),
+            (
                 "TIER2_BENIGN_COOLDOWN_SECONDS",
-                7_200.0,
-            )?,
-            tier2_clearance_ttl: parse_duration_secs(
-                &get,
+                raw.tier2_benign_cooldown_seconds,
+                &mut cfg.tier2_benign_cooldown,
+            ),
+            (
                 "TIER2_CLEARANCE_TTL_SECONDS",
-                21_600.0,
-            )?,
-            tier1_timeout: parse_duration_secs(&get, "TIER1_TIMEOUT_SECONDS", 60.0)?,
-            tier2_timeout: parse_duration_secs(&get, "TIER2_TIMEOUT_SECONDS", 180.0)?,
-            audit_timeout: parse_duration_secs(&get, "AUDIT_TIMEOUT_SECONDS", 600.0)?,
-            journal_max_bytes: parse_env(&get, "JOURNAL_MAX_BYTES", 5 * 1024 * 1024, invalid_int)?,
-            journal_max_rows: parse_env(&get, "JOURNAL_MAX_ROWS", 10_000, invalid_int)?,
-            max_saved_transcripts: parse_env(&get, "MAX_SAVED_TRANSCRIPTS", 100, invalid_int)?,
-        })
+                raw.tier2_clearance_ttl_seconds,
+                &mut cfg.tier2_clearance_ttl,
+            ),
+            (
+                "TIER1_TIMEOUT_SECONDS",
+                raw.tier1_timeout_seconds,
+                &mut cfg.tier1_timeout,
+            ),
+            (
+                "TIER2_TIMEOUT_SECONDS",
+                raw.tier2_timeout_seconds,
+                &mut cfg.tier2_timeout,
+            ),
+            (
+                "AUDIT_TIMEOUT_SECONDS",
+                raw.audit_timeout_seconds,
+                &mut cfg.audit_timeout,
+            ),
+        ] {
+            *slot = parse_positive_duration(key, value, *slot)?;
+        }
+        Ok(cfg)
     }
 
     #[must_use]
     pub fn workspace_dir(&self) -> PathBuf {
         self.monitor_dir.join("workspace")
     }
-
     #[must_use]
     pub fn data_dir(&self) -> PathBuf {
         self.monitor_dir.join("data")
     }
-
     #[must_use]
     pub fn baseline_file(&self) -> PathBuf {
         self.workspace_dir().join("home-baseline.md")
     }
-
     #[must_use]
     pub fn monitor_settings_file(&self) -> PathBuf {
         self.workspace_dir().join("monitor-settings.json")
     }
-
     #[must_use]
     pub fn rules_file(&self) -> PathBuf {
         self.workspace_dir().join("monitor-rules.json")
     }
-
     #[must_use]
     pub fn verdict_schema_file(&self) -> PathBuf {
         self.workspace_dir().join("verdict-schema.json")
     }
-
     #[must_use]
     pub fn workspace_mcp_config_file(&self) -> PathBuf {
         self.workspace_dir().join(".agents").join("mcp_config.json")
     }
-
     #[must_use]
     pub fn db_file(&self) -> PathBuf {
         self.data_dir().join("ha-monitor.db")
     }
-
     #[must_use]
     pub fn status_socket_file(&self) -> PathBuf {
         self.data_dir().join("ha-monitor.sock")
     }
-
     #[must_use]
     pub fn state_file(&self) -> PathBuf {
         self.data_dir().join("state.json")
     }
-
     #[must_use]
     pub fn journal_file(&self) -> PathBuf {
         self.data_dir().join("journal.jsonl")
     }
-
     #[must_use]
     pub fn suggested_notes_file(&self) -> PathBuf {
         self.data_dir().join("suggested-baseline-notes.md")
     }
-
     #[must_use]
     pub fn curator_conversation_id_file(&self) -> PathBuf {
         self.data_dir().join("curator-conversation-id")
     }
-
     #[must_use]
     pub fn transcripts_dir(&self) -> PathBuf {
         self.data_dir().join("transcripts")
@@ -242,51 +329,41 @@ impl MonitorConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::UnsupportedScheme`] if `ha_base_url` does not start with
-    /// `https://` or `http://`.
-    pub fn ha_websocket_url(&self) -> Result<String, ConfigError> {
-        let base = self.ha_base_url.trim_end_matches('/');
-        if let Some(rest) = base.strip_prefix("https://") {
-            return Ok(format!("wss://{rest}/api/websocket"));
-        }
-        if let Some(rest) = base.strip_prefix("http://") {
-            return Ok(format!("ws://{rest}/api/websocket"));
-        }
-        Err(ConfigError::UnsupportedScheme(self.ha_base_url.clone()))
-    }
-
-    /// Helper returning the configured monitor directory path.
-    #[must_use]
-    pub fn monitor_dir(&self) -> &Path {
-        &self.monitor_dir
+    /// Returns [`ConfigError::UnsupportedScheme`] if `ha_base_url` is not `http` or `https`.
+    pub fn ha_websocket_url(&self) -> Result<Url, ConfigError> {
+        let ws_scheme = match self.ha_base_url.scheme() {
+            "https" => "wss",
+            "http" => "ws",
+            other => return Err(ConfigError::UnsupportedScheme(other.to_owned())),
+        };
+        let mut ws = self.ha_base_url.clone();
+        ws.set_scheme(ws_scheme)
+            .map_err(|()| ConfigError::UnsupportedScheme(ws_scheme.to_owned()))?;
+        ws.set_query(None);
+        ws.set_fragment(None);
+        let ws_path = format!("{}/api/websocket", ws.path().trim_end_matches('/'));
+        ws.set_path(&ws_path);
+        Ok(ws)
     }
 }
 
-fn parse_duration_secs(
-    get: &impl Fn(&str) -> Option<String>,
-    key: &'static str,
-    default_secs: f64,
-) -> Result<Duration, ConfigError> {
-    let Some(raw) = get(key) else {
-        return Ok(Duration::from_secs_f64(default_secs));
-    };
-    let parsed: f64 = raw.trim().parse().map_err(|_| ConfigError::InvalidFloat {
-        key,
-        value: raw.clone(),
-    })?;
-    if !parsed.is_finite() || parsed <= 0.0 {
-        return Err(ConfigError::InvalidFloat { key, value: raw });
-    }
-    Ok(Duration::from_secs_f64(parsed))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn parse_env<T: std::str::FromStr>(
-    get: &impl Fn(&str) -> Option<String>,
-    key: &'static str,
-    default: T,
-    make_err: fn(&'static str, String) -> ConfigError,
-) -> Result<T, ConfigError> {
-    get(key).map_or(Ok(default), |raw| {
-        raw.trim().parse().map_err(|_| make_err(key, raw))
-    })
+    #[test]
+    fn rejects_extreme_duration_seconds() {
+        let env = HashMap::from([
+            ("HA_BASE_URL".to_owned(), "http://127.0.0.1:8123".to_owned()),
+            ("ALERT_COOLDOWN_SECONDS".to_owned(), "1e20".to_owned()),
+        ]);
+        let err = MonitorConfig::from_env_map(&env).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidDuration {
+                key: "ALERT_COOLDOWN_SECONDS",
+                ..
+            }
+        ));
+    }
 }

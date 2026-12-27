@@ -1,10 +1,12 @@
 //! Command-line entry point for `ha-monitor`.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::bail;
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::error;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::EnvFilter;
 
 use ha_monitor::config::MonitorConfig;
 use ha_monitor::daemon::{run_audit, run_baseline_review, run_daemon};
@@ -18,7 +20,11 @@ enum Command {
     /// Execute a scheduled deep audit
     Audit,
     /// Review staged baseline notes
-    ReviewNotes,
+    ReviewNotes {
+        /// Force review-notes even if staged notes are unchanged since the last review
+        #[arg(long)]
+        force: bool,
+    },
     /// Sync read-only MCP config
     SyncMcp,
     /// Query live status from the running daemon
@@ -34,17 +40,18 @@ enum Command {
 enum LogLevel {
     Debug,
     Info,
+    #[value(alias = "WARN")]
     Warning,
     Error,
 }
 
 impl LogLevel {
-    const fn to_filter(self) -> LevelFilter {
+    const fn as_filter_str(self) -> &'static str {
         match self {
-            Self::Debug => LevelFilter::DEBUG,
-            Self::Info => LevelFilter::INFO,
-            Self::Warning => LevelFilter::WARN,
-            Self::Error => LevelFilter::ERROR,
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warning => "warn",
+            Self::Error => "error",
         }
     }
 }
@@ -60,65 +67,65 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 
-    /// Force review-notes even if staged notes are unchanged since the last review
-    #[arg(long, global = true)]
-    force: bool,
-
-    /// Logging verbosity level
+    /// Logging verbosity level (overridden by `RUST_LOG` when set)
     #[arg(long = "log-level", default_value = "INFO", value_enum, global = true)]
     log_level: LogLevel,
 }
 
-async fn dispatch(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
+async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     if let Command::Status { json } = cli.command {
-        let monitor_dir = std::env::var("HA_MONITOR_DIR")
-            .unwrap_or_else(|_| "/var/lib/antigravity/home/ha-monitor".to_owned());
-        let sock = std::path::PathBuf::from(monitor_dir)
-            .join("data")
-            .join("ha-monitor.sock");
+        let monitor_dir = std::env::var_os("HA_MONITOR_DIR").map_or_else(
+            || PathBuf::from("/var/lib/antigravity/home/ha-monitor"),
+            PathBuf::from,
+        );
+        let sock = monitor_dir.join("data").join("ha-monitor.sock");
         let status = query_daemon_status(&sock).await?;
         if json {
             println!("{}", serde_json::to_string_pretty(&status)?);
         } else {
             print!("{status}");
         }
-        return Ok(true);
+        return Ok(());
     }
 
     let config = MonitorConfig::from_env()?;
-    Ok(match cli.command {
-        Command::SyncMcp => sync_readonly_mcp_config(
-            &config.global_mcp_config_file,
-            &config.workspace_mcp_config_file(),
-        )?,
-        Command::Audit => run_audit(&config).await? == 0,
-        Command::ReviewNotes => run_baseline_review(&config, cli.force).await? == 0,
-        Command::Run => {
-            run_daemon(&config).await?;
-            true
+    match cli.command {
+        Command::SyncMcp => {
+            if !sync_readonly_mcp_config(
+                &config.global_mcp_config_file,
+                config.workspace_mcp_config_file(),
+            )? {
+                bail!(
+                    "Global MCP config at {} did not contain ha-mcp",
+                    config.global_mcp_config_file.display()
+                );
+            }
         }
+        Command::Audit => run_audit(&config).await?,
+        Command::ReviewNotes { force } => run_baseline_review(&config, force).await?,
+        Command::Run => run_daemon(&config).await?,
         Command::Status { .. } => unreachable!(),
-    })
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(cli.log_level.as_filter_str()));
     tracing_subscriber::fmt()
-        .with_max_level(cli.log_level.to_filter())
+        .with_env_filter(env_filter)
         .with_target(true)
         .init();
 
-    // Explicitly use the ring crypto provider to avoid pulling in aws-lc-sys/cmake in Nix builds.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ha_monitor::install_crypto_provider();
 
     match dispatch(cli).await {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            error!("{err}");
+            error!(error = %err, "ha-monitor failed");
             ExitCode::FAILURE
         }
     }

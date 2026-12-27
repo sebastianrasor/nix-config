@@ -4,12 +4,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::time::Duration;
 
+use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tracing::{info, warn};
+use url::Url;
+
+use crate::state::EntitiesEvent;
 
 pub const ENTITY_REGISTRY_BATCH_SIZE: usize = 250;
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -17,8 +21,30 @@ pub const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Callback invoked whenever a complete entity registry alias snapshot is fetched.
-pub type AliasCallback<'a> = &'a mut (dyn FnMut(HashMap<String, Vec<String>>) + Send);
+/// Distinguishes the initial `subscribe_entities` snapshot from subsequent live diffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyncPhase {
+    Initial,
+    Live,
+}
+
+/// Reconnection and batching parameters for [`run_websocket_loop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsLoopConfig {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub batch_size: usize,
+}
+
+impl Default for WsLoopConfig {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(60),
+            batch_size: ENTITY_REGISTRY_BATCH_SIZE,
+        }
+    }
+}
 
 /// Errors raised while connecting to or driving a Home Assistant WebSocket session.
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +59,8 @@ pub enum WsError {
     Json(#[from] serde_json::Error),
     #[error("WebSocket transport error: {0}")]
     Transport(#[from] tokio_tungstenite::tungstenite::Error),
+    #[error("WebSocket frame error: {0}")]
+    Frame(String),
     #[error("WebSocket timed out: {0}")]
     Timeout(String),
     #[error("WebSocket connection closed unexpectedly")]
@@ -47,9 +75,28 @@ pub enum WsFrame {
     Error(String),
 }
 
+/// Outbound Home Assistant WebSocket command payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type")]
+pub enum WsCommand<'a> {
+    #[serde(rename = "auth")]
+    Auth { access_token: &'a str },
+    #[serde(rename = "subscribe_entities")]
+    SubscribeEntities { id: u64 },
+    #[serde(rename = "subscribe_events")]
+    SubscribeEvents { id: u64, event_type: &'a str },
+    #[serde(rename = "config/entity_registry/list")]
+    EntityRegistryList { id: u64 },
+    #[serde(rename = "config/entity_registry/get_entries")]
+    EntityRegistryGetEntries { id: u64, entity_ids: &'a [String] },
+}
+
 /// Minimal async WebSocket session interface enabling deterministic unit tests.
 pub trait WsSession: Send {
-    fn send_json(&mut self, payload: &Value) -> impl Future<Output = Result<(), WsError>> + Send;
+    fn send_command(
+        &mut self,
+        command: &WsCommand<'_>,
+    ) -> impl Future<Output = Result<(), WsError>> + Send;
     fn recv_frame(&mut self) -> impl Future<Output = Result<Option<WsFrame>, WsError>> + Send;
 }
 
@@ -67,19 +114,23 @@ struct WsIncoming {
     result: Option<Value>,
 }
 
-fn list_msg(id: u64) -> Value {
-    json!({"id": id, "type": "config/entity_registry/list"})
-}
-
-fn get_entries_msg(id: u64, entity_ids: &[String]) -> Value {
-    json!({"id": id, "type": "config/entity_registry/get_entries", "entity_ids": entity_ids})
-}
-
 fn is_entries_result(msg: &WsIncoming) -> Option<&Value> {
     msg.success
         .then_some(msg.result.as_ref())
         .flatten()
         .filter(|v| v.is_object() || v.is_array())
+}
+
+fn clean_aliases(raw: Option<&Value>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    raw.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Extract ordered, unique `entity_id`s for non-disabled registry entries.
@@ -101,51 +152,53 @@ pub fn extract_active_entity_ids(registry_entries: &Value) -> Vec<String> {
 /// Extract ordered, deduplicated non-empty voice aliases per `entity_id`.
 #[must_use]
 pub fn extract_entity_aliases(registry_entries: &Value) -> HashMap<String, Vec<String>> {
-    let items: Box<dyn Iterator<Item = (Option<&str>, &Value)>> = match registry_entries {
-        Value::Object(map) => Box::new(map.iter().map(|(k, v)| (Some(k.as_str()), v))),
-        Value::Array(arr) => Box::new(arr.iter().map(|v| (None, v))),
-        _ => return HashMap::new(),
+    let mut out = HashMap::new();
+    let mut insert_entry = |fallback_key: Option<&str>, entry: &Value| {
+        let Some(obj) = entry.as_object() else {
+            return;
+        };
+        let Some(eid) = obj
+            .get("entity_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_key.filter(|s| !s.is_empty()))
+        else {
+            return;
+        };
+        let cleaned = clean_aliases(obj.get("aliases"));
+        if !cleaned.is_empty() {
+            out.insert(eid.to_owned(), cleaned);
+        }
     };
-
-    items
-        .filter_map(|(key, entry)| {
-            let obj = entry.as_object()?;
-            let eid = obj
-                .get("entity_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .or(key)
-                .filter(|s| !s.is_empty())?;
-            let mut seen = HashSet::new();
-            let cleaned: Vec<String> = obj
-                .get("aliases")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty() && seen.insert(*text))
-                .map(str::to_owned)
-                .collect();
-            (!cleaned.is_empty()).then(|| (eid.to_owned(), cleaned))
-        })
-        .collect()
+    match registry_entries {
+        Value::Object(map) => {
+            for (key, entry) in map {
+                insert_entry(Some(key), entry);
+            }
+        }
+        Value::Array(list) => {
+            for entry in list {
+                insert_entry(None, entry);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 #[must_use]
 pub fn should_refresh_aliases(event: &Value) -> bool {
-    let Some(ev_data) = event.get("data").and_then(Value::as_object) else {
+    let Some(data) = event.get("data").and_then(Value::as_object) else {
         return false;
     };
-    match ev_data.get("action").and_then(Value::as_str) {
+    match data.get("action").and_then(Value::as_str) {
         Some("create" | "remove") => true,
         Some("update") => {
-            ev_data.contains_key("old_entity_id")
-                || ev_data
+            data.get("old_entity_id").is_some_and(|v| !v.is_null())
+                || data
                     .get("changes")
                     .and_then(Value::as_object)
-                    .is_some_and(|changes| {
-                        changes.contains_key("aliases") || changes.contains_key("entity_id")
-                    })
+                    .is_some_and(|c| c.contains_key("aliases") || c.contains_key("entity_id"))
         }
         _ => false,
     }
@@ -159,6 +212,14 @@ fn chunk_entity_ids(entity_ids: &[String], batch_size: usize) -> VecDeque<Vec<St
         .chunks(batch_size)
         .map(<[String]>::to_vec)
         .collect()
+}
+
+struct FrameContext<'a, FE, FA> {
+    entities_sub_id: u64,
+    phase: SyncPhase,
+    batch_size: usize,
+    on_event: &'a mut FE,
+    on_aliases: Option<&'a mut FA>,
 }
 
 struct SessionState {
@@ -196,6 +257,16 @@ impl SessionState {
         self.pending_list_req_id.is_some() || self.pending_batch_req_id.is_some()
     }
 
+    fn begin_alias_batches(
+        list_result: &Value,
+        batch_size: usize,
+    ) -> (HashMap<String, Vec<String>>, VecDeque<Vec<String>>) {
+        let active_ids = extract_active_entity_ids(list_result);
+        let aliases = extract_entity_aliases(list_result);
+        let chunks = chunk_entity_ids(&active_ids, batch_size);
+        (aliases, chunks)
+    }
+
     async fn await_result<W: WsSession>(
         &mut self,
         ws: &mut W,
@@ -227,7 +298,8 @@ impl SessionState {
         }
         let req_id = self.alloc_id();
         self.pending_list_req_id = Some(req_id);
-        ws.send_json(&list_msg(req_id)).await
+        ws.send_command(&WsCommand::EntityRegistryList { id: req_id })
+            .await
     }
 
     async fn maybe_flush_refresh_queue<W: WsSession>(&mut self, ws: &mut W) -> Result<(), WsError> {
@@ -238,40 +310,57 @@ impl SessionState {
         Ok(())
     }
 
-    async fn send_next_batch_or_finish<W: WsSession>(
+    async fn send_next_batch_or_finish<W, FA>(
         &mut self,
         ws: &mut W,
-        on_aliases: &mut Option<AliasCallback<'_>>,
-    ) -> Result<(), WsError> {
+        on_aliases: Option<&mut FA>,
+    ) -> Result<(), WsError>
+    where
+        W: WsSession,
+        FA: FnMut(HashMap<String, Vec<String>>) + Send,
+    {
         if let Some(chunk) = self.pending_remaining_chunks.pop_front() {
             let req_id = self.alloc_id();
             self.pending_batch_req_id = Some(req_id);
-            return ws.send_json(&get_entries_msg(req_id, &chunk)).await;
+            return ws
+                .send_command(&WsCommand::EntityRegistryGetEntries {
+                    id: req_id,
+                    entity_ids: &chunk,
+                })
+                .await;
         }
         let completed = std::mem::take(&mut self.pending_aliases_acc);
-        if let Some(cb) = on_aliases.as_deref_mut() {
+        if let Some(cb) = on_aliases {
             cb(completed);
         }
         self.maybe_flush_refresh_queue(ws).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_text_frame<W: WsSession, FE: FnMut(Value, bool) + Send>(
+    async fn handle_text_frame<W, FE, FA>(
         &mut self,
         ws: &mut W,
         text: &str,
-        entities_sub_id: u64,
-        first_event: &mut bool,
-        on_event: &mut FE,
-        on_aliases: &mut Option<AliasCallback<'_>>,
-        batch_size: usize,
-    ) -> Result<(), WsError> {
+        ctx: &mut FrameContext<'_, FE, FA>,
+    ) -> Result<(), WsError>
+    where
+        W: WsSession,
+        FE: FnMut(EntitiesEvent, SyncPhase) + Send,
+        FA: FnMut(HashMap<String, Vec<String>>) + Send,
+    {
         let msg: WsIncoming = serde_json::from_str(text)?;
         match (msg.msg_type.as_deref(), msg.id) {
-            (Some("event"), Some(id)) if id == entities_sub_id => {
-                if let Some(ev) = msg.event.filter(Value::is_object) {
-                    on_event(ev, *first_event);
-                    *first_event = false;
+            (Some("event"), Some(id)) if id == ctx.entities_sub_id => {
+                if let Some(ev_val) = msg.event.filter(Value::is_object) {
+                    let phase = ctx.phase;
+                    ctx.phase = SyncPhase::Live;
+                    match serde_json::from_value::<EntitiesEvent>(ev_val) {
+                        Ok(ev) => {
+                            (ctx.on_event)(ev, phase);
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Ignoring malformed subscribe_entities event");
+                        }
+                    }
                 }
             }
             (Some("event"), id)
@@ -288,12 +377,16 @@ impl SessionState {
                 if msg.success
                     && let Some(res) = msg.result.as_ref().filter(|v| v.is_array())
                 {
-                    let active_ids = extract_active_entity_ids(res);
-                    self.pending_aliases_acc = extract_entity_aliases(res);
-                    self.pending_remaining_chunks = chunk_entity_ids(&active_ids, batch_size);
-                    self.send_next_batch_or_finish(ws, on_aliases).await?;
+                    let (aliases, chunks) = Self::begin_alias_batches(res, ctx.batch_size);
+                    self.pending_aliases_acc = aliases;
+                    self.pending_remaining_chunks = chunks;
+                    self.send_next_batch_or_finish(ws, ctx.on_aliases.as_deref_mut())
+                        .await?;
                 } else {
-                    warn!("config/entity_registry/list refresh failed: {text}");
+                    warn!(
+                        response = text,
+                        "config/entity_registry/list refresh failed"
+                    );
                     self.maybe_flush_refresh_queue(ws).await?;
                 }
             }
@@ -303,9 +396,13 @@ impl SessionState {
                 self.pending_batch_req_id = None;
                 if let Some(res) = is_entries_result(&msg) {
                     self.pending_aliases_acc.extend(extract_entity_aliases(res));
-                    self.send_next_batch_or_finish(ws, on_aliases).await?;
+                    self.send_next_batch_or_finish(ws, ctx.on_aliases.as_deref_mut())
+                        .await?;
                 } else {
-                    warn!("config/entity_registry/get_entries refresh failed: {text}");
+                    warn!(
+                        response = text,
+                        "config/entity_registry/get_entries refresh failed"
+                    );
                     self.pending_remaining_chunks.clear();
                     self.pending_aliases_acc.clear();
                     self.maybe_flush_refresh_queue(ws).await?;
@@ -322,18 +419,18 @@ impl SessionState {
 /// # Errors
 ///
 /// Returns [`WsError`] if authentication, initial subscription, or transport fails.
-#[allow(clippy::implicit_hasher)]
-pub async fn drive_ws_session<W, FE>(
+pub async fn drive_ws_session<W, FE, FA>(
     ws: &mut W,
     token: &str,
     mut on_event: FE,
     stop_rx: &mut watch::Receiver<bool>,
-    mut on_aliases: Option<AliasCallback<'_>>,
+    mut on_aliases: Option<&mut FA>,
     batch_size: usize,
 ) -> Result<(), WsError>
 where
     W: WsSession,
-    FE: FnMut(Value, bool) + Send,
+    FE: FnMut(EntitiesEvent, SyncPhase) + Send,
+    FA: FnMut(HashMap<String, Vec<String>>) + Send,
 {
     let mut state = SessionState::new(on_aliases.is_some());
     let entities_sub_id = tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, async {
@@ -342,18 +439,22 @@ where
             return Err(WsError::UnexpectedGreeting(prompt_raw));
         }
 
-        ws.send_json(&json!({"type": "auth", "access_token": token}))
-            .await?;
+        ws.send_command(&WsCommand::Auth {
+            access_token: token,
+        })
+        .await?;
         let (auth_reply, auth_raw) = recv_json_frame(ws).await?;
         if auth_reply.msg_type.as_deref() != Some("auth_ok") {
             return Err(WsError::AuthFailed(auth_raw));
         }
 
-        sync_initial_aliases(&mut state, ws, &mut on_aliases, batch_size).await?;
+        sync_initial_aliases(&mut state, ws, on_aliases.as_deref_mut(), batch_size).await?;
 
         let entities_sub_id = state.alloc_id();
-        ws.send_json(&json!({"id": entities_sub_id, "type": "subscribe_entities"}))
-            .await?;
+        ws.send_command(&WsCommand::SubscribeEntities {
+            id: entities_sub_id,
+        })
+        .await?;
         let (sub_reply, sub_raw) = state.await_result(ws, entities_sub_id).await?;
         if !sub_reply.success {
             return Err(WsError::SubscribeFailed(sub_raw));
@@ -364,7 +465,13 @@ where
     .await
     .map_err(|_| WsError::Timeout("initial auth/subscribe handshake".to_owned()))??;
 
-    let mut first_event = true;
+    let mut ctx = FrameContext {
+        entities_sub_id,
+        phase: SyncPhase::Initial,
+        batch_size,
+        on_event: &mut on_event,
+        on_aliases,
+    };
     while !*stop_rx.borrow() {
         let frame_opt = tokio::select! {
             _ = stop_rx.changed() => break,
@@ -374,80 +481,81 @@ where
             break;
         };
         match frame {
-            WsFrame::Text(text) => {
-                state
-                    .handle_text_frame(
-                        ws,
-                        &text,
-                        entities_sub_id,
-                        &mut first_event,
-                        &mut on_event,
-                        &mut on_aliases,
-                        batch_size,
-                    )
-                    .await?;
-            }
+            WsFrame::Text(text) => state.handle_text_frame(ws, &text, &mut ctx).await?,
             WsFrame::Closed => {
                 warn!("WebSocket closed");
                 break;
             }
             WsFrame::Error(err) => {
-                warn!("WebSocket errored: {err}");
-                break;
+                warn!(error = %err, "WebSocket frame error");
+                return Err(WsError::Frame(err));
             }
         }
     }
     Ok(())
 }
 
-async fn sync_initial_aliases<W: WsSession>(
+async fn sync_initial_aliases<W, FA>(
     state: &mut SessionState,
     ws: &mut W,
-    on_aliases: &mut Option<AliasCallback<'_>>,
+    on_aliases: Option<&mut FA>,
     batch_size: usize,
-) -> Result<(), WsError> {
+) -> Result<(), WsError>
+where
+    W: WsSession,
+    FA: FnMut(HashMap<String, Vec<String>>) + Send,
+{
     if !state.has_alias_cb {
         return Ok(());
     }
     let list_id = state.alloc_id();
-    ws.send_json(&list_msg(list_id)).await?;
+    ws.send_command(&WsCommand::EntityRegistryList { id: list_id })
+        .await?;
     let (list_reply, list_raw) = state.await_result(ws, list_id).await?;
     if list_reply.success
         && let Some(result) = list_reply.result.as_ref().filter(|v| v.is_array())
     {
-        let active_ids = extract_active_entity_ids(result);
-        let mut aliases = extract_entity_aliases(result);
+        let (mut aliases, chunks) = SessionState::begin_alias_batches(result, batch_size);
         let mut batches_ok = true;
-        for chunk in chunk_entity_ids(&active_ids, batch_size) {
+        for chunk in chunks {
             let batch_id = state.alloc_id();
-            ws.send_json(&get_entries_msg(batch_id, &chunk)).await?;
+            ws.send_command(&WsCommand::EntityRegistryGetEntries {
+                id: batch_id,
+                entity_ids: &chunk,
+            })
+            .await?;
             let (batch_reply, batch_raw) = state.await_result(ws, batch_id).await?;
             if let Some(res) = is_entries_result(&batch_reply) {
                 aliases.extend(extract_entity_aliases(res));
             } else {
-                warn!("config/entity_registry/get_entries failed: {batch_raw}");
+                warn!(
+                    response = batch_raw,
+                    "config/entity_registry/get_entries failed"
+                );
                 batches_ok = false;
                 break;
             }
         }
-        if batches_ok && let Some(cb) = on_aliases.as_deref_mut() {
+        if batches_ok && let Some(cb) = on_aliases {
             cb(aliases);
         }
     } else {
-        warn!("config/entity_registry/list failed: {list_raw}");
+        warn!(response = list_raw, "config/entity_registry/list failed");
     }
 
     let reg_sub_id = state.alloc_id();
     state.registry_sub_id = Some(reg_sub_id);
-    ws.send_json(&json!({
-        "id": reg_sub_id,
-        "type": "subscribe_events",
-        "event_type": "entity_registry_updated",
-    }))
+    ws.send_command(&WsCommand::SubscribeEvents {
+        id: reg_sub_id,
+        event_type: "entity_registry_updated",
+    })
     .await?;
     let (reg_reply, reg_raw) = state.await_result(ws, reg_sub_id).await?;
     if !reg_reply.success {
-        warn!("subscribe_events(entity_registry_updated) failed: {reg_raw}");
+        warn!(
+            response = reg_raw,
+            "subscribe_events(entity_registry_updated) failed"
+        );
         state.registry_sub_id = None;
     }
     Ok(())
@@ -459,7 +567,8 @@ async fn recv_json_frame<W: WsSession>(ws: &mut W) -> Result<(WsIncoming, String
             let parsed = serde_json::from_str(&text)?;
             Ok((parsed, text))
         }
-        Some(WsFrame::Closed | WsFrame::Error(_)) | None => Err(WsError::Closed),
+        Some(WsFrame::Error(err)) => Err(WsError::Frame(err)),
+        Some(WsFrame::Closed) | None => Err(WsError::Closed),
     }
 }
 
@@ -505,9 +614,9 @@ impl<S: WsStream> TungsteniteSession<S> {
 }
 
 impl<S: WsStream> WsSession for TungsteniteSession<S> {
-    async fn send_json(&mut self, payload: &Value) -> Result<(), WsError> {
+    async fn send_command(&mut self, command: &WsCommand<'_>) -> Result<(), WsError> {
         self.stream
-            .send(Message::Text(serde_json::to_string(payload)?.into()))
+            .send(Message::Text(serde_json::to_string(command)?.into()))
             .await?;
         Ok(())
     }
@@ -548,79 +657,84 @@ impl<S: WsStream> WsSession for TungsteniteSession<S> {
 }
 
 /// Connect to Home Assistant WebSocket, authenticate, subscribe to entities, and reconnect with
-/// exponential backoff (`initial_backoff` up to `max_backoff`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "WebSocket reconnection loop accepts explicit callbacks and backoff bounds"
-)]
+/// jittered exponential backoff via `backon`.
 pub async fn run_websocket_loop<FE, FA>(
-    ws_url: &str,
+    ws_url: &Url,
     token: &str,
-    mut on_event: FE,
+    cfg: WsLoopConfig,
     stop_rx: &mut watch::Receiver<bool>,
-    mut on_aliases: Option<FA>,
     connected_tx: Option<&watch::Sender<bool>>,
-    initial_backoff: Duration,
-    max_backoff: Duration,
+    mut on_event: FE,
+    mut on_aliases: Option<FA>,
 ) where
-    FE: FnMut(Value, bool) + Send,
+    FE: FnMut(EntitiesEvent, SyncPhase) + Send,
     FA: FnMut(HashMap<String, Vec<String>>) + Send,
 {
-    let mut backoff = initial_backoff;
+    let builder = ExponentialBuilder::default()
+        .with_min_delay(cfg.initial_backoff)
+        .with_max_delay(cfg.max_backoff)
+        .with_jitter()
+        .without_max_times();
+    let mut backoff = builder.build();
 
     while !*stop_rx.borrow() {
         let connect_result = tokio::select! {
             _ = stop_rx.changed() => break,
-            res = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(ws_url)) => res,
+            res = tokio::time::timeout(
+                DEFAULT_CONNECT_TIMEOUT,
+                tokio_tungstenite::connect_async(ws_url.as_str()),
+            ) => res,
         };
+        let mut reset_backoff = false;
         match connect_result {
             Ok(Ok((ws_stream, _))) => {
-                info!("Connected to {ws_url}");
+                info!(url = %ws_url, "Connected to Home Assistant WebSocket");
                 if let Some(tx) = connected_tx {
                     let _ = tx.send(true);
                 }
                 let mut session = TungsteniteSession::new(ws_stream);
-                let alias_ref: Option<AliasCallback<'_>> =
-                    on_aliases.as_mut().map(|f| f as AliasCallback<'_>);
                 match drive_ws_session(
                     &mut session,
                     token,
                     &mut on_event,
                     stop_rx,
-                    alias_ref,
-                    ENTITY_REGISTRY_BATCH_SIZE,
+                    on_aliases.as_mut(),
+                    cfg.batch_size,
                 )
                 .await
                 {
-                    Ok(()) => backoff = initial_backoff,
-                    Err(err) => warn!(
-                        "WebSocket loop error ({err}); retrying in {}s",
-                        backoff.as_secs()
-                    ),
+                    Ok(()) => reset_backoff = true,
+                    Err(err) => warn!(error = %err, "WebSocket session ended with error"),
                 }
                 if let Some(tx) = connected_tx {
                     let _ = tx.send(false);
                 }
             }
-            Ok(Err(err)) => warn!(
-                "WebSocket loop error ({err}); retrying in {}s",
-                backoff.as_secs()
-            ),
+            Ok(Err(err)) => warn!(error = %err, "WebSocket connect failed"),
             Err(_) => warn!(
-                "WebSocket connect timed out after {}s; retrying in {}s",
-                DEFAULT_CONNECT_TIMEOUT.as_secs(),
-                backoff.as_secs()
+                timeout_secs = DEFAULT_CONNECT_TIMEOUT.as_secs(),
+                "WebSocket connect timed out"
             ),
         }
 
         if *stop_rx.borrow() {
             break;
         }
+        if reset_backoff {
+            backoff = builder.build();
+        }
+        let delay = backoff
+            .next()
+            .unwrap_or(cfg.max_backoff)
+            .max(Duration::from_millis(50));
+        warn!(
+            retry_in_ms = delay.as_millis(),
+            "Scheduling WebSocket reconnect"
+        );
         tokio::select! {
             _ = stop_rx.changed() => break,
-            () = tokio::time::sleep(backoff.max(Duration::from_millis(50))) => {}
+            () = tokio::time::sleep(delay) => {}
         }
-        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
 }
 

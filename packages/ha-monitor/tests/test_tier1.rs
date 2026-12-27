@@ -1,9 +1,9 @@
 //! Integration tests for `Tier1Watcher`.
 
 use std::fs;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::tier1::{
     SYSTEM_PROMPT_HEADER, Tier1Action, Tier1Watcher, format_aliases, format_episode,
@@ -11,8 +11,13 @@ use ha_monitor::tier1::{
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use url::Url;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).unwrap()
+}
 
 #[tokio::test]
 async fn payload_and_baseline_caching_and_verdict_parsing() {
@@ -20,36 +25,31 @@ async fn payload_and_baseline_caching_and_verdict_parsing() {
     let baseline = tmp.path().join("home-baseline.md");
     fs::write(&baseline, "Desk cover stays open normally.").unwrap();
 
-    let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-    let cap_clone = Arc::clone(&captured);
-    let watcher = Tier1Watcher::with_post_fn(
-        "http://172.30.0.1:11435/",
-        &baseline,
-        Duration::from_secs(60),
-        move |url, payload, _timeout| {
-            cap_clone
-                .lock()
-                .unwrap()
-                .push((url.to_owned(), payload.clone()));
-            Ok(json!({
-                "choices": [
-                    {
-                        "message": {
-                            "content": json!({
-                                "action": "escalate",
-                                "reason": "Back door unlocked while asleep",
-                                "note": "Check lock history",
-                                "entities_of_interest": ["lock.back_door"],
-                            }).to_string()
-                        }
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": json!({
+                            "action": "escalate",
+                            "reason": "Back door unlocked while asleep",
+                            "note": "Check lock history",
+                            "entities_of_interest": ["lock.back_door"],
+                        }).to_string()
                     }
-                ]
-            }))
-        },
-    );
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let base_url = Url::parse(&format!("{}/", server.uri())).unwrap();
+    let watcher = Tier1Watcher::new(&base_url, &baseline, Duration::from_secs(60)).unwrap();
 
     let ev = SemanticEvent {
-        timestamp: 1_700_000_000.0,
+        timestamp: ts(1_700_000_000),
         entity_id: "lock.back_door".to_owned(),
         friendly_name: "Back Door Lock".to_owned(),
         kind: EventKind::StateChange,
@@ -72,31 +72,43 @@ async fn payload_and_baseline_caching_and_verdict_parsing() {
     assert_eq!(verdict.action, Tier1Action::Escalate);
     assert_eq!(verdict.entities_of_interest, vec!["lock.back_door"]);
 
-    let cap = captured.lock().unwrap();
-    assert_eq!(cap[0].0, "http://172.30.0.1:11435/v1/chat/completions");
-    let sys_msg = cap[0].1["messages"][0]["content"].as_str().unwrap();
-    let user_msg = cap[0].1["messages"][1]["content"].as_str().unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].url.path(), "/v1/chat/completions");
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let sys_msg = body["messages"][0]["content"].as_str().unwrap();
+    let user_msg = body["messages"][1]["content"].as_str().unwrap();
     assert!(sys_msg.contains("Desk cover stays open normally."));
     assert!(user_msg.contains("CT Clamp 4 is normal kitchen cooking."));
     assert_eq!(
-        cap[0].1["chat_template_kwargs"],
+        body["chat_template_kwargs"],
         json!({"enable_thinking": true})
     );
-    assert_eq!(cap[0].1["max_tokens"], json!(768));
-    assert_eq!(cap[0].1["reasoning_budget_tokens"], json!(256));
-    assert!(cap[0].1.get("temperature").is_none());
-    drop(cap);
+    assert_eq!(body["max_tokens"], json!(768));
+    assert_eq!(body["reasoning_budget_tokens"], json!(256));
+    assert!(body.get("temperature").is_none());
+
+    // Cached baseline returns the same content asynchronously.
+    assert_eq!(
+        watcher.load_baseline().await,
+        "Desk cover stays open normally."
+    );
+    let payload = watcher
+        .build_payload(&[], "sleep_state=Awake", &[], &[], &[])
+        .await;
+    assert!(
+        payload.messages[0]
+            .content
+            .contains("Desk cover stays open normally.")
+    );
 }
 
 #[tokio::test]
-async fn real_http_post_to_localhost_server() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 8192];
-        let _ = socket.read(&mut buf).await.unwrap();
-        let body = json!({
+async fn real_http_post_to_mock_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "choices": [{
                 "message": {
                     "content": json!({
@@ -107,18 +119,14 @@ async fn real_http_post_to_localhost_server() {
                     }).to_string()
                 }
             }]
-        })
-        .to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        socket.write_all(resp.as_bytes()).await.unwrap();
-    });
+        })))
+        .mount(&server)
+        .await;
 
     let tmp = tempdir().unwrap();
+    let base_url = Url::parse(&server.uri()).unwrap();
     let watcher = Tier1Watcher::new(
-        &format!("http://{addr}"),
+        &base_url,
         tmp.path().join("missing.md"),
         Duration::from_secs(5),
     )
@@ -129,14 +137,13 @@ async fn real_http_post_to_localhost_server() {
         .unwrap();
     assert_eq!(verdict.action, Tier1Action::Ignore);
     assert_eq!(verdict.reason, "Routine cycle.");
-    server.await.unwrap();
 }
 
 #[test]
 fn malformed_json_falls_back_to_log_watch() {
     let tmp = tempdir().unwrap();
     let watcher = Tier1Watcher::new(
-        "http://127.0.0.1:11435",
+        &Url::parse("http://127.0.0.1:11435").unwrap(),
         tmp.path().join("missing.md"),
         Duration::from_secs(60),
     )
@@ -151,7 +158,7 @@ fn malformed_json_falls_back_to_log_watch() {
 fn extract_json_strips_thinking_blocks() {
     let tmp = tempdir().unwrap();
     let watcher = Tier1Watcher::new(
-        "http://127.0.0.1:11435",
+        &Url::parse("http://127.0.0.1:11435").unwrap(),
         tmp.path().join("missing.md"),
         Duration::from_secs(60),
     )
@@ -185,28 +192,22 @@ fn extract_json_strips_thinking_blocks() {
 #[test]
 fn schema_order_and_causal_prompt() {
     let schema = tier1_json_schema();
-    let prop_keys: Vec<&str> = schema["properties"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    let req_keys: Vec<&str> = schema["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
+    // Raw JSON schema keeps field declaration order without `preserve_order`.
+    let raw = serde_json::to_string(schema).unwrap();
+    let i_reason = raw.find("\"reason\":{").unwrap();
+    let i_action = raw.find("\"action\":{").unwrap();
+    let i_note = raw.find("\"note\":{").unwrap();
+    let i_eoi = raw.find("\"entities_of_interest\":{").unwrap();
+    assert!(i_reason < i_action);
+    assert!(i_action < i_note);
+    assert!(i_note < i_eoi);
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(
-        prop_keys,
-        vec!["reason", "action", "note", "entities_of_interest"]
+        parsed["required"],
+        json!(["reason", "action", "note", "entities_of_interest"])
     );
     assert_eq!(
-        req_keys,
-        vec!["reason", "action", "note", "entities_of_interest"]
-    );
-    assert_eq!(
-        schema["properties"]["entities_of_interest"]["maxItems"],
+        parsed["properties"]["entities_of_interest"]["maxItems"],
         json!(8)
     );
     assert!(SYSTEM_PROMPT_HEADER.contains("stopped_heating"));
@@ -244,7 +245,7 @@ fn format_aliases_and_episode_lines() {
 
     let events = vec![
         SemanticEvent {
-            timestamp: 1_700_000_000.0,
+            timestamp: ts(1_700_000_000),
             entity_id: "sensor.garage_power_monitor_ct_clamp_1_power".to_owned(),
             friendly_name: "Power Monitor CT Clamp 1 Power".to_owned(),
             kind: EventKind::StateChange,
@@ -259,7 +260,7 @@ fn format_aliases_and_episode_lines() {
             ],
         },
         SemanticEvent {
-            timestamp: 1_700_000_001.0,
+            timestamp: ts(1_700_000_001),
             entity_id: "lock.back_door".to_owned(),
             friendly_name: "Back Door Lock".to_owned(),
             kind: EventKind::DwellExceeded,
@@ -270,7 +271,7 @@ fn format_aliases_and_episode_lines() {
             aliases: vec![],
         },
         SemanticEvent {
-            timestamp: 1_700_000_002.0,
+            timestamp: ts(1_700_000_002),
             entity_id: "sensor.garage_power_monitor_ct_clamp_1_power".to_owned(),
             friendly_name: "Power Monitor CT Clamp 1 Power".to_owned(),
             kind: EventKind::SensorFlatlined,

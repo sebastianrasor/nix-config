@@ -1,17 +1,22 @@
 //! Tier-1 local semantic watcher backed by llama.cpp OpenAI-compatible HTTP API.
 
-use std::future::Future;
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
+use url::Url;
 
 use crate::filter::{EventKind, SemanticEvent};
-use crate::state::{format_local_time, py_value_to_str};
-use crate::{format_bullets, format_str_list, lock_unpoisoned, truncate_chars};
+use crate::{
+    build_http_client, format_bullets, format_local_time, format_str_list, json_scalar_to_str,
+    truncate_chars,
+};
 
 pub const SYSTEM_PROMPT_HEADER: &str = "\
 You are Tier 1 of a two-tier Home Assistant anomaly monitor running continuously on local hardware.
@@ -33,6 +38,18 @@ Reasoning guidelines:
 ## Home Baseline
 ";
 
+/// Raw JSON schema keeping `reason` before `action` without requiring `preserve_order`.
+pub const TIER1_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"reason":{"type":"string"},"action":{"type":"string","enum":["ignore","log_watch","escalate"]},"note":{"type":"string"},"entities_of_interest":{"type":"array","maxItems":8,"items":{"type":"string"}}},"required":["reason","action","note","entities_of_interest"],"additionalProperties":false}"#;
+
+static TIER1_SCHEMA_RAW: LazyLock<Box<RawValue>> =
+    LazyLock::new(|| RawValue::from_string(TIER1_JSON_SCHEMA.to_owned()).expect("valid schema"));
+static TIER1_RESPONSE_FORMAT: LazyLock<Box<RawValue>> = LazyLock::new(|| {
+    RawValue::from_string(format!(
+        r#"{{"type":"json_schema","json_schema":{{"name":"tier1_verdict","strict":true,"schema":{TIER1_JSON_SCHEMA}}}}}"#
+    ))
+    .expect("valid response_format")
+});
+
 static CHANNEL_THOUGHT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<\|channel>thought\b.*?<channel\|>").expect("valid channel thought regex")
 });
@@ -49,12 +66,11 @@ pub enum Tier1Error {
     Http(#[from] reqwest::Error),
     #[error("Tier-1 HTTP error {status}: {body}")]
     HttpStatus { status: u16, body: String },
-    #[error("Tier-1 transport error: {0}")]
-    Transport(String),
 }
 
 /// Valid Tier-1 triage actions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tier1Action {
     Ignore,
     LogWatch,
@@ -81,6 +97,12 @@ impl Tier1Action {
     }
 }
 
+impl fmt::Display for Tier1Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Structured verdict produced by Tier-1 evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tier1Verdict {
@@ -101,45 +123,27 @@ impl Tier1Verdict {
     }
 }
 
-#[derive(Deserialize)]
-struct ChatResponse {
-    #[serde(default)]
-    choices: Vec<ChatChoice>,
+#[derive(Debug, Serialize)]
+pub struct ChatMessagePayload {
+    pub role: &'static str,
+    pub content: String,
 }
 
-#[derive(Deserialize)]
-struct ChatChoice {
-    #[serde(default)]
-    message: ChatMessage,
+/// Request body sent to `/v1/chat/completions`.
+#[derive(Debug, Serialize)]
+pub struct Tier1ChatRequest {
+    pub model: &'static str,
+    pub messages: [ChatMessagePayload; 2],
+    pub max_tokens: u32,
+    pub reasoning_budget_tokens: u32,
+    pub chat_template_kwargs: Value,
+    pub response_format: &'static RawValue,
 }
 
-#[derive(Default, Deserialize)]
-struct ChatMessage {
-    #[serde(default)]
-    content: Option<Value>,
-}
-
-/// Build the Tier-1 JSON schema with `reason` strictly preceding `action`.
+/// Return the Tier-1 JSON schema as a raw JSON slice preserving field order.
 #[must_use]
-pub fn tier1_json_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "reason": {"type": "string"},
-            "action": {
-                "type": "string",
-                "enum": ["ignore", "log_watch", "escalate"]
-            },
-            "note": {"type": "string"},
-            "entities_of_interest": {
-                "type": "array",
-                "maxItems": 8,
-                "items": {"type": "string"}
-            }
-        },
-        "required": ["reason", "action", "note", "entities_of_interest"],
-        "additionalProperties": false
-    })
+pub fn tier1_json_schema() -> &'static RawValue {
+    &TIER1_SCHEMA_RAW
 }
 
 /// Extract a JSON object from model output, stripping thinking tags and markdown fences.
@@ -227,7 +231,7 @@ pub fn format_episode(events: &[SemanticEvent]) -> String {
             let kind_part = if ev.kind == EventKind::StateChange {
                 String::new()
             } else {
-                format!(" [{}]", ev.kind.as_str())
+                format!(" [{}]", ev.kind)
             };
             let alias_str = format_aliases(&ev.friendly_name, &ev.aliases, 120);
             let alias_part = if alias_str.is_empty() {
@@ -256,109 +260,93 @@ pub trait Tier1Evaluator: Send + Sync {
     ) -> impl Future<Output = Result<Tier1Verdict, Tier1Error>> + Send;
 }
 
-type PostJsonFn = Arc<dyn Fn(&str, &Value, Duration) -> Result<Value, Tier1Error> + Send + Sync>;
-
 #[derive(Debug)]
 struct BaselineCache {
     mtime: Option<SystemTime>,
     content: String,
 }
 
+fn map_trimmed(map: &Map<String, Value>, key: &str) -> String {
+    map.get(key)
+        .filter(|v| !v.is_null())
+        .map_or_else(String::new, |v| json_scalar_to_str(v).trim().to_owned())
+}
+
+fn completions_endpoint(llama_url: &Url) -> Url {
+    let mut endpoint = llama_url.clone();
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    let path = format!(
+        "{}/v1/chat/completions",
+        endpoint.path().trim_end_matches('/')
+    );
+    endpoint.set_path(&path);
+    endpoint
+}
+
 /// Calls local `llama-server` with a KV-cache-friendly stable system prompt.
+#[derive(Debug, Clone)]
 pub struct Tier1Watcher {
-    endpoint: String,
+    endpoint: Url,
     baseline_file: PathBuf,
     timeout: Duration,
     client: reqwest::Client,
-    post_fn: Option<PostJsonFn>,
-    cache: Mutex<BaselineCache>,
-}
-
-impl std::fmt::Debug for Tier1Watcher {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tier1Watcher")
-            .field("endpoint", &self.endpoint)
-            .field("baseline_file", &self.baseline_file)
-            .field("timeout", &self.timeout)
-            .finish_non_exhaustive()
-    }
+    cache: Arc<Mutex<BaselineCache>>,
 }
 
 impl Tier1Watcher {
-    fn create(
-        llama_url: &str,
-        baseline_file: impl Into<PathBuf>,
-        timeout: Duration,
-        client: reqwest::Client,
-        post_fn: Option<PostJsonFn>,
-    ) -> Self {
-        Self {
-            endpoint: format!("{}/v1/chat/completions", llama_url.trim_end_matches('/')),
-            baseline_file: baseline_file.into(),
-            timeout,
-            client,
-            post_fn,
-            cache: Mutex::new(BaselineCache {
-                mtime: None,
-                content: "(No home baseline file found yet.)".to_owned(),
-            }),
-        }
-    }
-
     /// Construct a watcher targeting `<llama_url>/v1/chat/completions`.
     ///
     /// # Errors
     ///
     /// Returns [`Tier1Error::Http`] if the underlying `reqwest::Client` fails to build.
     pub fn new(
-        llama_url: &str,
+        llama_url: &Url,
         baseline_file: impl Into<PathBuf>,
         timeout: Duration,
     ) -> Result<Self, Tier1Error> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
-        Ok(Self::create(
+        Ok(Self::with_client(
             llama_url,
             baseline_file,
             timeout,
-            client,
-            None,
+            build_http_client()?,
         ))
     }
 
-    /// Construct a watcher using a custom synchronous POST hook (for offline tests).
     #[must_use]
-    pub fn with_post_fn(
-        llama_url: &str,
+    pub fn with_client(
+        llama_url: &Url,
         baseline_file: impl Into<PathBuf>,
         timeout: Duration,
-        post_fn: impl Fn(&str, &Value, Duration) -> Result<Value, Tier1Error> + Send + Sync + 'static,
+        client: reqwest::Client,
     ) -> Self {
-        Self::create(
-            llama_url,
-            baseline_file,
+        Self {
+            endpoint: completions_endpoint(llama_url),
+            baseline_file: baseline_file.into(),
             timeout,
-            reqwest::Client::new(),
-            Some(Arc::new(post_fn)),
-        )
+            client,
+            cache: Arc::new(Mutex::new(BaselineCache {
+                mtime: None,
+                content: "(No home baseline file found yet.)".to_owned(),
+            })),
+        }
     }
 
     #[must_use]
-    pub fn endpoint(&self) -> &str {
+    pub const fn endpoint(&self) -> &Url {
         &self.endpoint
     }
 
-    /// Load and mtime-cache `home-baseline.md`.
+    /// Load and mtime-cache `home-baseline.md` without blocking Tokio worker threads.
     #[must_use]
-    pub fn load_baseline(&self) -> String {
-        let mut guard = lock_unpoisoned(&self.cache);
-        let Ok(meta) = std::fs::metadata(&self.baseline_file) else {
+    pub async fn load_baseline(&self) -> String {
+        let mut guard = self.cache.lock().await;
+        let Ok(meta) = tokio::fs::metadata(&self.baseline_file).await else {
             return guard.content.clone();
         };
         let modified = meta.modified().ok();
         if guard.mtime != modified
-            && let Ok(text) = std::fs::read_to_string(&self.baseline_file)
+            && let Ok(text) = tokio::fs::read_to_string(&self.baseline_file).await
         {
             text.trim().clone_into(&mut guard.content);
             guard.mtime = modified;
@@ -366,17 +354,16 @@ impl Tier1Watcher {
         guard.content.clone()
     }
 
-    /// Build the `/v1/chat/completions` JSON payload.
     #[must_use]
-    pub fn build_payload(
+    pub async fn build_payload(
         &self,
         events: &[SemanticEvent],
         context_summary: &str,
         recent_episodes: &[String],
         active_alerts: &[String],
         recent_clearances: &[String],
-    ) -> Value {
-        let system_content = format!("{SYSTEM_PROMPT_HEADER}{}", self.load_baseline());
+    ) -> Tier1ChatRequest {
+        let system_content = format!("{SYSTEM_PROMPT_HEADER}{}", self.load_baseline().await);
         let user_content = format!(
             "## Current Home Snapshot\n{context_summary}\n\n\
              ## Active Alerts\n{}\n\n\
@@ -389,28 +376,26 @@ impl Tier1Watcher {
             events.len(),
             format_episode(events)
         );
-        json!({
-            "model": "local",
-            "messages": [
-                {"role": "system", "content": system_content},
-                {"role": "user", "content": user_content}
+        Tier1ChatRequest {
+            model: "local",
+            messages: [
+                ChatMessagePayload {
+                    role: "system",
+                    content: system_content,
+                },
+                ChatMessagePayload {
+                    role: "user",
+                    content: user_content,
+                },
             ],
-            "max_tokens": 768,
-            "reasoning_budget_tokens": 256,
-            "chat_template_kwargs": {"enable_thinking": true},
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "tier1_verdict",
-                    "strict": true,
-                    "schema": tier1_json_schema()
-                }
-            }
-        })
+            max_tokens: 768,
+            reasoning_budget_tokens: 256,
+            chat_template_kwargs: json!({"enable_thinking": true}),
+            response_format: &TIER1_RESPONSE_FORMAT,
+        }
     }
 
-    /// Parse a `llama-server` response envelope into a [`Tier1Verdict`], falling back to
-    /// `log_watch` on malformed envelopes or invalid JSON.
+    /// Parse a `llama-server` response envelope, falling back to `log_watch` on malformed output.
     #[must_use]
     pub fn parse_response(&self, body: &Value) -> Tier1Verdict {
         let fallback = |reason: &str, raw_text: &str, raw_content: String| Tier1Verdict {
@@ -420,18 +405,7 @@ impl Tier1Watcher {
             entities_of_interest: Vec::new(),
             raw_content,
         };
-        let Ok(envelope) = ChatResponse::deserialize(body) else {
-            return fallback(
-                "Malformed llama-server response envelope",
-                &body.to_string(),
-                String::new(),
-            );
-        };
-        let Some(content_val) = envelope
-            .choices
-            .first()
-            .and_then(|choice| choice.message.content.as_ref())
-        else {
+        let Some(content_val) = body.pointer("/choices/0/message/content") else {
             return fallback(
                 "Malformed llama-server response envelope",
                 &body.to_string(),
@@ -450,30 +424,29 @@ impl Tier1Watcher {
                 content.clone(),
             );
         };
-        let field_trimmed = |key: &str| {
-            parsed
-                .get(key)
-                .map_or_else(String::new, py_value_to_str)
-                .trim()
-                .to_owned()
-        };
+        let action = parsed
+            .get("action")
+            .and_then(Value::as_str)
+            .map_or(Tier1Action::LogWatch, Tier1Action::parse_lossy);
+        let entities_of_interest = parsed
+            .get("entities_of_interest")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .map(|item| json_scalar_to_str(item).into_owned())
+                    .collect()
+            });
         Tier1Verdict {
-            action: parsed
-                .get("action")
-                .and_then(Value::as_str)
-                .map_or(Tier1Action::LogWatch, Tier1Action::parse_lossy),
-            reason: field_trimmed("reason"),
-            note: field_trimmed("note"),
-            entities_of_interest: parsed
-                .get("entities_of_interest")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().map(py_value_to_str).collect())
-                .unwrap_or_default(),
+            action,
+            reason: map_trimmed(&parsed, "reason"),
+            note: map_trimmed(&parsed, "note"),
+            entities_of_interest,
             raw_content: content,
         }
     }
 
-    /// Evaluate an episode against the configured `llama-server` endpoint (or injected test hook).
+    /// Evaluate an episode against the configured `llama-server` endpoint.
     ///
     /// # Errors
     ///
@@ -486,35 +459,31 @@ impl Tier1Watcher {
         active_alerts: &[String],
         recent_clearances: &[String],
     ) -> Result<Tier1Verdict, Tier1Error> {
-        let payload = self.build_payload(
-            events,
-            context_summary,
-            recent_episodes,
-            active_alerts,
-            recent_clearances,
-        );
-        let body = if let Some(post_fn) = &self.post_fn {
-            post_fn(&self.endpoint, &payload, self.timeout)?
-        } else {
-            let timeout = self.timeout.max(Duration::from_millis(1));
-            let resp = self
-                .client
-                .post(&self.endpoint)
-                .timeout(timeout)
-                .json(&payload)
-                .send()
-                .await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                return Err(Tier1Error::HttpStatus {
-                    status: status.as_u16(),
-                    body: truncate_chars(&text, 400).to_owned(),
-                });
-            }
-            resp.json::<Value>().await?
-        };
-        Ok(self.parse_response(&body))
+        let payload = self
+            .build_payload(
+                events,
+                context_summary,
+                recent_episodes,
+                active_alerts,
+                recent_clearances,
+            )
+            .await;
+        let resp = self
+            .client
+            .post(self.endpoint.clone())
+            .timeout(self.timeout.max(Duration::from_millis(1)))
+            .json(&payload)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Tier1Error::HttpStatus {
+                status: status.as_u16(),
+                body: truncate_chars(&text, 400).to_owned(),
+            });
+        }
+        Ok(self.parse_response(&resp.json::<Value>().await?))
     }
 }
 

@@ -7,18 +7,63 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use chrono::DateTime;
 use ha_monitor::Severity;
 use ha_monitor::config::{ConfigError, MonitorConfig};
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::ops::LiveAuditContext;
 use ha_monitor::tier1::{Tier1Action, Tier1Verdict};
 use ha_monitor::tier2::{
-    CommandOutput, CommandRunFn, EAGER_MCP_TOOLS, MAX_ARGV_PROMPT_BYTES, READONLY_MCP_TOOLS,
-    Tier2Error, Tier2Investigator, archive_and_clean_conversation, default_run_subprocess,
+    CommandOutput, CommandRunner, EAGER_MCP_TOOLS, MAX_ARGV_PROMPT_BYTES, ProcessRunner,
+    READONLY_MCP_TOOLS, Tier2Error, Tier2Investigator, archive_and_clean_conversation,
     parse_agy_output, sync_readonly_mcp_config,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use url::Url;
+
+struct FnRunner<F>(F);
+
+impl<F> CommandRunner for FnRunner<F>
+where
+    F: Fn(&[String], &Path, Duration) -> Result<CommandOutput, Tier2Error> + Send + Sync,
+{
+    fn run(
+        &self,
+        args: &[String],
+        cwd: &Path,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<CommandOutput, Tier2Error>> + Send {
+        std::future::ready((self.0)(args, cwd, timeout))
+    }
+}
+
+fn make_inv<R: CommandRunner>(dir: &Path, runner: R) -> Tier2Investigator<R> {
+    Tier2Investigator::new(
+        "agy",
+        dir,
+        dir.join("monitor-settings.json"),
+        dir.join("verdict-schema.json"),
+    )
+    .with_runner(runner)
+}
+
+fn ok_envelope(fp: &str) -> String {
+    json!({
+        "status": "SUCCESS",
+        "structured_output": {
+            "alert": false,
+            "severity": "none",
+            "fingerprint": fp,
+            "title": "OK",
+            "message": "All clean.",
+            "evidence": [],
+            "suggested_baseline_note": "",
+            "proposed_actions": [],
+        },
+    })
+    .to_string()
+}
 
 #[test]
 fn sync_readonly_mcp_config_sets_0600_and_allowlist() {
@@ -136,7 +181,7 @@ async fn parse_agy_output_and_investigate_command() {
     let captured_cmd: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let cap_clone = Arc::clone(&captured_cmd);
     let env_clone = envelope;
-    let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, _timeout| {
+    let runner = FnRunner(move |cmd: &[String], _cwd: &Path, _timeout: Duration| {
         cap_clone.lock().unwrap().extend(cmd.iter().cloned());
         Ok(CommandOutput {
             returncode: 0,
@@ -146,17 +191,11 @@ async fn parse_agy_output_and_investigate_command() {
     });
 
     let tmp = tempdir().unwrap();
-    let inv = Tier2Investigator::new(
-        "agy",
-        tmp.path(),
-        tmp.path().join("monitor-settings.json"),
-        tmp.path().join("verdict-schema.json"),
-    )
-    .with_run_fn(run_fn);
+    let inv = make_inv(tmp.path(), runner);
     let result = inv
         .investigate_escalation(
             &[SemanticEvent {
-                timestamp: 1_700_000_000.0,
+                timestamp: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
                 entity_id: "lock.back_door".to_owned(),
                 friendly_name: "Back Door Lock".to_owned(),
                 kind: EventKind::StateChange,
@@ -201,10 +240,10 @@ fn parse_agy_output_error_raises() {
 }
 
 #[tokio::test]
-async fn run_baseline_review_resumes_and_falls_back() {
+async fn run_baseline_review_resumes_falls_back_and_uses_workspace_baseline_path() {
     let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let calls_clone = Arc::clone(&calls);
-    let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, _timeout| {
+    let runner = FnRunner(move |cmd: &[String], _cwd: &Path, _timeout: Duration| {
         calls_clone.lock().unwrap().push(cmd.to_vec());
         if cmd.iter().any(|a| a == "--resume") {
             return Ok(CommandOutput {
@@ -226,13 +265,7 @@ async fn run_baseline_review_resumes_and_falls_back() {
     });
 
     let tmp = tempdir().unwrap();
-    let inv = Tier2Investigator::new(
-        "agy",
-        tmp.path(),
-        tmp.path().join("monitor-settings.json"),
-        tmp.path().join("verdict-schema.json"),
-    )
-    .with_run_fn(run_fn);
+    let inv = make_inv(tmp.path(), runner);
     let (conv_id, response) = inv
         .run_baseline_review(
             "# Home Baseline",
@@ -249,6 +282,9 @@ async fn run_baseline_review_resumes_and_falls_back() {
     assert!(calls_guard[0].iter().any(|a| a == "--resume"));
     assert!(calls_guard[0].iter().any(|a| a == "stale-id"));
     assert!(!calls_guard[1].iter().any(|a| a == "--resume"));
+    let p_idx = calls_guard[1].iter().position(|a| a == "-p").unwrap();
+    let expected_baseline = tmp.path().join("home-baseline.md");
+    assert!(calls_guard[1][p_idx + 1].contains(&expected_baseline.display().to_string()));
     drop(calls_guard);
 }
 
@@ -256,7 +292,7 @@ async fn run_baseline_review_resumes_and_falls_back() {
 async fn archive_and_clean_conversation_copies_prunes_and_cleans() {
     let cleaned_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let cmds_clone = Arc::clone(&cleaned_cmds);
-    let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, _timeout| {
+    let runner = FnRunner(move |cmd: &[String], _cwd: &Path, _timeout: Duration| {
         cmds_clone.lock().unwrap().push(cmd.to_vec());
         Ok(CommandOutput {
             returncode: 0,
@@ -295,7 +331,7 @@ async fn archive_and_clean_conversation_copies_prunes_and_cleans() {
         &transcripts,
         Some(Path::new(&brain)),
         2,
-        Some(&run_fn),
+        &runner,
     )
     .await
     .unwrap();
@@ -313,33 +349,18 @@ async fn archive_and_clean_conversation_copies_prunes_and_cleans() {
 async fn invoke_and_baseline_review_clamp_oversized_prompts() {
     let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let cap_clone = Arc::clone(&captured);
-    let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, _timeout| {
+    let runner = FnRunner(move |cmd: &[String], _cwd: &Path, _timeout: Duration| {
         let idx = cmd.iter().position(|a| a == "-p").unwrap();
         cap_clone.lock().unwrap().push(cmd[idx + 1].clone());
-        let payload = if cmd.iter().any(|a| a == "--json-schema") {
-            json!({
-                "status": "SUCCESS",
-                "structured_output": {
-                    "alert": false,
-                    "severity": "none",
-                    "fingerprint": "audit_ok",
-                    "title": "OK",
-                    "message": "No issues.",
-                    "evidence": [],
-                    "suggested_baseline_note": "",
-                    "proposed_actions": [],
-                },
-            })
+        let stdout = if cmd.iter().any(|a| a == "--json-schema") {
+            ok_envelope("audit_ok")
         } else {
-            json!({
-                "status": "SUCCESS",
-                "conversation_id": "curator-1",
-                "response": "Looks good.",
-            })
+            json!({"status": "SUCCESS", "conversation_id": "curator-1", "response": "Looks good."})
+                .to_string()
         };
         Ok(CommandOutput {
             returncode: 0,
-            stdout: payload.to_string(),
+            stdout,
             stderr: String::new(),
         })
     });
@@ -348,13 +369,7 @@ async fn invoke_and_baseline_review_clamp_oversized_prompts() {
     assert!(huge.len() > 150_000);
 
     let tmp = tempdir().unwrap();
-    let inv = Tier2Investigator::new(
-        "agy",
-        tmp.path(),
-        tmp.path().join("monitor-settings.json"),
-        tmp.path().join("verdict-schema.json"),
-    )
-    .with_run_fn(run_fn);
+    let inv = make_inv(tmp.path(), runner);
     inv.run_deep_audit(&huge, &[], None).await.unwrap();
     inv.run_baseline_review(
         &huge,
@@ -382,37 +397,18 @@ async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
     let seen_timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
     let cmds_clone = Arc::clone(&seen_cmds);
     let to_clone = Arc::clone(&seen_timeouts);
-    let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, timeout| {
+    let runner = FnRunner(move |cmd: &[String], _cwd: &Path, timeout: Duration| {
         cmds_clone.lock().unwrap().push(cmd.to_vec());
         to_clone.lock().unwrap().push(timeout);
         Ok(CommandOutput {
             returncode: 0,
-            stdout: json!({
-                "status": "SUCCESS",
-                "structured_output": {
-                    "alert": false,
-                    "severity": "none",
-                    "fingerprint": "audit_ok",
-                    "title": "OK",
-                    "message": "All clean.",
-                    "evidence": [],
-                    "suggested_baseline_note": "",
-                    "proposed_actions": [],
-                },
-            })
-            .to_string(),
+            stdout: ok_envelope("audit_ok"),
             stderr: String::new(),
         })
     });
 
     let tmp = tempdir().unwrap();
-    let inv = Tier2Investigator::new(
-        "agy",
-        tmp.path(),
-        tmp.path().join("monitor-settings.json"),
-        tmp.path().join("verdict-schema.json"),
-    )
-    .with_run_fn(run_fn);
+    let inv = make_inv(tmp.path(), runner);
     let live_ctx = LiveAuditContext {
         ws_connected: true,
         entity_count: 42,
@@ -441,10 +437,13 @@ async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
     base_env.insert("HA_BASE_URL".to_owned(), "https://ha.invalid/".to_owned());
     let default_cfg = MonitorConfig::from_env_map(&base_env).unwrap();
     assert_eq!(default_cfg.audit_timeout, Duration::from_secs(600));
-    assert_eq!(default_cfg.ha_base_url, "https://ha.invalid");
+    assert_eq!(
+        default_cfg.ha_base_url,
+        Url::parse("https://ha.invalid/").unwrap()
+    );
     assert_eq!(
         default_cfg.ha_websocket_url().unwrap(),
-        "wss://ha.invalid/api/websocket"
+        Url::parse("wss://ha.invalid/api/websocket").unwrap()
     );
 
     base_env.insert("AUDIT_TIMEOUT_SECONDS".to_owned(), "720".to_owned());
@@ -455,29 +454,57 @@ async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
     assert_eq!(custom_cfg.journal_max_bytes, 1024);
     assert_eq!(custom_cfg.max_saved_transcripts, 42);
 
+    // Empty numeric environment variables fall back to defaults instead of failing envy parsing.
+    let mut empty_num = HashMap::new();
+    empty_num.insert("HA_BASE_URL".to_owned(), "https://ha.invalid".to_owned());
+    empty_num.insert("AUDIT_TIMEOUT_SECONDS".to_owned(), "   ".to_owned());
     assert_eq!(
+        MonitorConfig::from_env_map(&empty_num)
+            .unwrap()
+            .audit_timeout,
+        Duration::from_mins(10)
+    );
+
+    assert!(matches!(
         MonitorConfig::from_env_map(&HashMap::new()).unwrap_err(),
         ConfigError::MissingHaBaseUrl
-    );
+    ));
+
     let mut bad_scheme = HashMap::new();
     bad_scheme.insert("HA_BASE_URL".to_owned(), "ftp://ha.invalid".to_owned());
     assert!(matches!(
-        MonitorConfig::from_env_map(&bad_scheme)
-            .unwrap()
-            .ha_websocket_url(),
-        Err(ConfigError::UnsupportedScheme(_))
+        MonitorConfig::from_env_map(&bad_scheme).unwrap_err(),
+        ConfigError::UnsupportedScheme(_)
     ));
+
+    for bad_dur in ["inf", "NaN", "-5", "0"] {
+        let mut env = HashMap::new();
+        env.insert("HA_BASE_URL".to_owned(), "https://ha.invalid".to_owned());
+        env.insert("AUDIT_TIMEOUT_SECONDS".to_owned(), bad_dur.to_owned());
+        assert!(
+            matches!(
+                MonitorConfig::from_env_map(&env).unwrap_err(),
+                ConfigError::InvalidDuration {
+                    key: "AUDIT_TIMEOUT_SECONDS",
+                    ..
+                }
+            ),
+            "expected InvalidDuration for {bad_dur}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn default_run_subprocess_times_out_and_kills_on_abort() {
+async fn process_runner_times_out_and_kills_on_abort() {
     let tmp = tempdir().unwrap();
+    let runner = ProcessRunner;
     let args = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
         "echo hello; echo err >&2".to_owned(),
     ];
-    let out = default_run_subprocess(&args, tmp.path(), Duration::from_secs(5))
+    let out = runner
+        .run(&args, tmp.path(), Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(out.returncode, 0);
@@ -490,7 +517,8 @@ async fn default_run_subprocess_times_out_and_kills_on_abort() {
         "-c".to_owned(),
         "exec sleep 30".to_owned(),
     ];
-    let err = default_run_subprocess(&slow_args, tmp.path(), Duration::from_millis(100))
+    let err = runner
+        .run(&slow_args, tmp.path(), Duration::from_millis(100))
         .await
         .unwrap_err();
     assert!(matches!(err, Tier2Error::Timeout(_)));
@@ -503,9 +531,8 @@ async fn default_run_subprocess_times_out_and_kills_on_abort() {
         format!("echo $$ > {}; exec sleep 30", pid_file.display()),
     ];
     let dir = tmp.path().to_path_buf();
-    let handle = tokio::spawn(async move {
-        default_run_subprocess(&abort_args, &dir, Duration::from_secs(30)).await
-    });
+    let handle =
+        tokio::spawn(async move { runner.run(&abort_args, &dir, Duration::from_secs(30)).await });
     for _ in 0..50 {
         if pid_file.is_file() {
             break;

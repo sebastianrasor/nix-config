@@ -1,26 +1,22 @@
-//! Alert cooldown tracking, journal persistence, baseline suggestions, and webhook delivery.
+//! Alert cooldown tracking, baseline suggestions, notification actions, and webhook delivery.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use heck::ToTitleCase;
 use serde::Serialize;
-use serde_json::{Map, Value, json};
 use tracing::warn;
 
-use crate::filter::SemanticEvent;
-use crate::state::{format_local_time, is_truthy, py_value_to_str};
-use crate::storage::{ActiveAlertRecord, BenignClearanceSnapshot, MonitorStore, StorageError};
-use crate::tier2::{ProposedAction, Tier2Verdict};
-use crate::{
-    Severity, entity_domain, lock_unpoisoned, normalize_whitespace, sort_json_value,
-    truncate_chars, truncate_utf8_bytes, truncate_with_ellipsis,
-};
-
-pub const NEVER_SUPPRESS_DOMAINS: &[&str] = &["lock", "cover", "alarm_control_panel", "alert"];
+use crate::config::MonitorConfig;
+use crate::journal::{JournalEntry, summarize_audit_journal};
+use crate::storage::{ActiveAlertRecord, MonitorStore, StorageError};
+use crate::tier2::Tier2Verdict;
+use crate::{Severity, entity_domain, normalize_whitespace, truncate_chars};
 
 pub const SAFE_REMEDIATION_SERVICES: &[&str] = &[
     "cover.close_cover",
@@ -35,271 +31,35 @@ pub const SAFE_REMEDIATION_SERVICES: &[&str] = &[
 
 pub const MAX_PROPOSED_ACTIONS: usize = 2;
 pub const MAX_ACTION_TITLE_LEN: usize = 24;
-pub const DEFAULT_AUDIT_JOURNAL_MAX_BYTES: usize = 32_768;
 
 /// Errors returned when delivering webhooks or persisting alert state.
 #[derive(Debug, thiserror::Error)]
 pub enum AlertError {
     #[error("HTTP webhook error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Webhook transport error: {0}")]
-    Transport(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Storage error: {0}")]
     Storage(#[from] StorageError),
 }
 
-/// Typed journal record written to SQLite.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum JournalEntry<'a> {
-    Tier1Watch {
-        ts: f64,
-        reason: &'a str,
-        note: &'a str,
-        entities: &'a [String],
-        events: Vec<JournalEventRef<'a>>,
-    },
-    Tier1Suppressed {
-        ts: f64,
-        reason: &'a str,
-        entities: &'a [String],
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        in_flight: bool,
-    },
-    Tier1Error {
-        ts: f64,
-        event_count: usize,
-        error: &'a str,
-    },
-    Tier2Escalation {
-        ts: f64,
-        tier1_reason: &'a str,
-        alert: bool,
-        severity: Severity,
-        fingerprint: &'a str,
-        title: &'a str,
-        message: &'a str,
-        evidence: &'a [String],
-        proposed_actions: &'a [ProposedAction],
-        conversation_id: &'a str,
-        saved_transcript: Option<&'a str>,
-        notified: bool,
-        suggested_baseline_note: &'a str,
-    },
-    DeepAudit {
-        ts: f64,
-        alert: bool,
-        severity: Severity,
-        fingerprint: &'a str,
-        title: &'a str,
-        message: &'a str,
-        evidence: &'a [String],
-        conversation_id: &'a str,
-        saved_transcript: Option<&'a str>,
-        notified: bool,
-        suggested_baseline_note: &'a str,
-    },
-    Tier2Error {
-        ts: f64,
-        tier1_reason: &'a str,
-        error: &'a str,
-    },
-    BaselineLearned {
-        ts: f64,
-        fingerprint: &'a str,
-        note: &'a str,
-    },
-    BaselineReview {
-        ts: f64,
-        note_count: usize,
-        conversation_id: &'a str,
-        notified: bool,
-    },
+/// Home Assistant `mobile_app` actionable notification button.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotificationAction {
+    pub action: String,
+    pub title: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct JournalEventRef<'a> {
-    pub entity_id: &'a str,
-    pub kind: &'a str,
-    pub detail: &'a str,
-}
-
-impl JournalEntry<'_> {
-    const fn source_name(&self) -> &'static str {
-        match self {
-            Self::Tier1Watch { .. } => "tier1_watch",
-            Self::Tier1Suppressed { .. } => "tier1_suppressed",
-            Self::Tier1Error { .. } => "tier1_error",
-            Self::Tier2Escalation { .. } => "tier2_escalation",
-            Self::DeepAudit { .. } => "deep_audit",
-            Self::Tier2Error { .. } => "tier2_error",
-            Self::BaselineLearned { .. } => "baseline_learned",
-            Self::BaselineReview { .. } => "baseline_review",
-        }
-    }
-
-    const fn timestamp(&self) -> f64 {
-        match self {
-            Self::Tier1Watch { ts, .. }
-            | Self::Tier1Suppressed { ts, .. }
-            | Self::Tier1Error { ts, .. }
-            | Self::Tier2Escalation { ts, .. }
-            | Self::DeepAudit { ts, .. }
-            | Self::Tier2Error { ts, .. }
-            | Self::BaselineLearned { ts, .. }
-            | Self::BaselineReview { ts, .. } => *ts,
-        }
-    }
-}
-
-pub(crate) fn is_never_suppress_domain(entity_id: &str) -> bool {
-    NEVER_SUPPRESS_DOMAINS.contains(&entity_domain(entity_id))
-}
-
-/// Tracks recent Tier-2 benign clearances to feed Tier-1 and stop repeat escalation storms.
-#[derive(Debug, Clone)]
-pub struct BenignClearanceTracker {
-    pub cooldown_seconds: f64,
-    pub context_ttl_seconds: f64,
-    pub max_notes: usize,
-    entity_cooldowns: HashMap<String, f64>,
-    notes: Vec<(f64, BTreeSet<String>, String)>,
-    store: Option<MonitorStore>,
-}
-
-impl Default for BenignClearanceTracker {
-    fn default() -> Self {
-        Self::new(7_200.0, 21_600.0, 6)
-    }
-}
-
-impl BenignClearanceTracker {
-    #[must_use]
-    pub fn new(cooldown_seconds: f64, context_ttl_seconds: f64, max_notes: usize) -> Self {
-        Self {
-            cooldown_seconds,
-            context_ttl_seconds,
-            max_notes,
-            entity_cooldowns: HashMap::new(),
-            notes: Vec::new(),
-            store: None,
-        }
-    }
-
-    /// Attach a SQLite store, loading non-expired clearances from disk so state survives restarts.
-    #[must_use]
-    pub fn with_store(mut self, store: MonitorStore, now: f64) -> Self {
-        match store.load_benign_clearances(now) {
-            Ok(snapshot) => {
-                self.entity_cooldowns = snapshot.entity_cooldowns;
-                self.notes = snapshot.notes;
-                if self.notes.len() > self.max_notes {
-                    let drop_count = self.notes.len() - self.max_notes;
-                    self.notes.drain(0..drop_count);
-                }
-            }
-            Err(err) => warn!("Failed to load persisted benign clearances: {err}"),
-        }
-        self.store = Some(store);
-        self
-    }
-
-    #[must_use]
-    pub fn snapshot(&self) -> BenignClearanceSnapshot {
-        BenignClearanceSnapshot {
-            entity_cooldowns: self.entity_cooldowns.clone(),
-            notes: self.notes.clone(),
-        }
-    }
-
-    fn persist(&self) {
-        if let Some(store) = &self.store
-            && let Err(err) = store.save_benign_clearances(&self.snapshot())
-        {
-            warn!("Failed to persist benign clearances: {err}");
-        }
-    }
-
-    fn prune(&mut self, now: f64) {
-        self.entity_cooldowns.retain(|_, exp| *exp > now);
-        self.notes.retain(|(exp, _, _)| *exp > now);
-    }
-
-    pub fn record<I, S>(&mut self, entities: I, note: &str, now: f64)
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        self.prune(now);
-        let mut recorded_entities = BTreeSet::new();
-        for eid in entities {
-            let clean_eid = eid.as_ref().trim();
-            if !clean_eid.contains('.') || is_never_suppress_domain(clean_eid) {
-                continue;
-            }
-            self.entity_cooldowns
-                .insert(clean_eid.to_owned(), now + self.cooldown_seconds);
-            recorded_entities.insert(clean_eid.to_owned());
-        }
-
-        let cleaned_note = normalize_whitespace(note);
-        if !cleaned_note.is_empty() {
-            self.notes.retain(|(_, ents, existing)| {
-                existing != &cleaned_note
-                    && (recorded_entities.is_empty() || ents != &recorded_entities)
-            });
-            self.notes.push((
-                now + self.context_ttl_seconds,
-                recorded_entities,
-                cleaned_note,
-            ));
-            if self.notes.len() > self.max_notes {
-                let drop_count = self.notes.len() - self.max_notes;
-                self.notes.drain(0..drop_count);
-            }
-        }
-        self.persist();
-    }
-
-    pub fn is_suppressed(
-        &mut self,
-        events: &[SemanticEvent],
-        _entities_of_interest: &[String],
-        now: f64,
-    ) -> bool {
-        let has_urgent = events.iter().any(|ev| ev.urgent);
-        let entities: Vec<String> = events
-            .iter()
-            .filter(|ev| !ev.entity_id.is_empty())
-            .map(|ev| ev.entity_id.clone())
-            .collect();
-        self.is_suppressed_entities(has_urgent, &entities, now)
-    }
-
-    /// Check suppression directly from unique entity IDs and urgency flag without cloning events.
-    pub fn is_suppressed_entities(
-        &mut self,
-        has_urgent: bool,
-        entities: &[String],
-        now: f64,
-    ) -> bool {
-        self.prune(now);
-        if entities.is_empty() || has_urgent {
-            return false;
-        }
-        entities.iter().all(|eid| {
-            !eid.is_empty()
-                && !is_never_suppress_domain(eid)
-                && self.entity_cooldowns.contains_key(eid.as_str())
-        })
-    }
-
-    pub fn active_notes(&mut self, now: f64) -> Vec<String> {
-        self.prune(now);
-        self.notes.iter().map(|(_, _, note)| note.clone()).collect()
-    }
+#[derive(Serialize)]
+struct WebhookPayload<'a> {
+    fingerprint: &'a str,
+    severity: Severity,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    notify_info: bool,
+    title: &'a str,
+    message: &'a str,
+    evidence: &'a [String],
+    actions: &'a [NotificationAction],
 }
 
 fn sanitize_token_segment(value: &str, max_len: usize) -> String {
@@ -311,45 +71,17 @@ fn sanitize_token_segment(value: &str, max_len: usize) -> String {
     truncate_chars(&collapsed, max_len).to_owned()
 }
 
-fn title_case(text: &str) -> String {
-    let mut start_of_word = true;
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_alphabetic() {
-            if start_of_word {
-                out.extend(ch.to_uppercase());
-            } else {
-                out.extend(ch.to_lowercase());
-            }
-            start_of_word = false;
-        } else {
-            out.push(ch);
-            start_of_word = true;
-        }
-    }
-    out
-}
-
-fn action_entry(action: String, title: String) -> Map<String, Value> {
-    let mut entry = Map::new();
-    entry.insert("action".to_owned(), Value::String(action));
-    entry.insert("title".to_owned(), Value::String(title));
-    entry
-}
-
 /// Build validated HA `mobile_app` notification actions (max 2 safe actions + 1 learn button).
 #[must_use]
-#[allow(clippy::implicit_hasher)]
 pub fn build_notification_actions(
     verdict: &Tier2Verdict,
-    valid_entities: Option<&HashSet<String>>,
-    now: f64,
-    ttl_seconds: f64,
-) -> Vec<Map<String, Value>> {
+    valid_entities: Option<&BTreeSet<String>>,
+    now: DateTime<Utc>,
+    ttl: Duration,
+) -> Vec<NotificationAction> {
     let mut actions = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    #[allow(clippy::cast_possible_truncation)]
-    let expires_at = (now + ttl_seconds) as i64;
+    let expires_at = (now + ttl).timestamp();
 
     for proposed in &verdict.proposed_actions {
         if actions.len() >= MAX_PROPOSED_ACTIONS {
@@ -372,210 +104,73 @@ pub fn build_notification_actions(
             .trim()
             .to_owned();
         if title.is_empty() {
-            let fallback = title_case(&service.replace('_', " "));
+            let fallback = service.replace(['.', '_'], " ").to_title_case();
             truncate_chars(&fallback, MAX_ACTION_TITLE_LEN).clone_into(&mut title);
         }
-        actions.push(action_entry(
-            format!("HAMON|{service}|{entity_id}|{expires_at}"),
+        actions.push(NotificationAction {
+            action: format!("HAMON|{service}|{entity_id}|{expires_at}"),
             title,
-        ));
+        });
     }
 
     let safe_fp = sanitize_token_segment(&verdict.fingerprint, 80);
-    if !safe_fp.is_empty() && actions.len() < 3 {
-        actions.push(action_entry(
-            format!("HAMON_LEARN|{safe_fp}"),
-            "Normal (Learn)".to_owned(),
-        ));
+    if !safe_fp.is_empty() {
+        actions.push(NotificationAction {
+            action: format!("HAMON_LEARN|{safe_fp}"),
+            title: "Normal (Learn)".to_owned(),
+        });
     }
     actions
 }
 
-const fn py_bool(value: bool) -> &'static str {
-    if value { "True" } else { "False" }
-}
-
-fn truncate_str(raw: &str, max_chars: usize) -> String {
-    truncate_with_ellipsis(&normalize_whitespace(raw), max_chars)
-}
-
-fn format_entity_preview(entities: &[&str], max_items: usize) -> String {
-    if entities.len() <= max_items {
-        return entities.join(", ");
-    }
-    format!(
-        "{}, +{}",
-        entities[..max_items].join(", "),
-        entities.len() - max_items
-    )
-}
-
-struct JournalRow<'a>(&'a Map<String, Value>);
-
-impl<'a> JournalRow<'a> {
-    fn trunc(&self, key: &str, max_chars: usize) -> String {
-        let raw = self
-            .0
-            .get(key)
-            .filter(|v| is_truthy(v))
-            .map_or_else(String::new, py_value_to_str);
-        truncate_str(&raw, max_chars)
-    }
-
-    fn raw_or(&self, key: &str, default: &str) -> String {
-        self.0
-            .get(key)
-            .map_or_else(|| default.to_owned(), py_value_to_str)
-    }
-
-    fn flag(&self, key: &str) -> bool {
-        self.0.get(key).is_some_and(is_truthy)
-    }
-
-    fn ts(&self) -> String {
-        let parsed = match self.0.get("ts") {
-            Some(Value::Number(n)) => n.as_f64(),
-            Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
-            Some(Value::Bool(b)) => Some(f64::from(*b)),
-            _ => None,
-        };
-        parsed.map_or_else(
-            || "?".to_owned(),
-            |val| format_local_time(val, "%Y-%m-%d %H:%M"),
-        )
-    }
-
-    fn str_list(&self, key: &str) -> Vec<&'a str> {
-        self.0
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect()
-    }
-}
-
-fn summarize_tier1_watch(ts_str: &str, row: &JournalRow<'_>) -> String {
-    let events = row.0.get("events").and_then(Value::as_array);
-    let mut watch_entities = row.str_list("entities");
-    if watch_entities.is_empty()
-        && let Some(ev_list) = events
-    {
-        let mut seen = HashSet::new();
-        for eid in ev_list
-            .iter()
-            .filter_map(|ev| ev.get("entity_id").and_then(Value::as_str).map(str::trim))
-            .filter(|s| !s.is_empty())
-        {
-            if seen.insert(eid) {
-                watch_entities.push(eid);
-            }
-        }
-    }
-    let event_count = events.map_or_else(|| "?".to_owned(), |arr| arr.len().to_string());
-    let mut parts = vec![format!(
-        "- [{ts_str}] tier1_watch entities=[{}] events={event_count}",
-        format_entity_preview(&watch_entities, 6)
-    )];
-    for field in ["reason", "note"] {
-        let val = row.trunc(field, 200);
-        if !val.is_empty() {
-            parts.push(format!("{field}={val}"));
-        }
-    }
-    parts.join(" ")
-}
-
-fn summarize_journal_line(raw_line: &str) -> String {
-    let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(raw_line) else {
-        return format!("- [raw] {}", truncate_str(raw_line, 240));
-    };
-    let row = JournalRow(&entry);
-    let ts_str = row.ts();
-    let source = row.raw_or("source", "unknown");
-
-    match source.as_str() {
-        "tier1_watch" => summarize_tier1_watch(&ts_str, &row),
-        "tier1_suppressed" => {
-            let tag = if row.flag("in_flight") {
-                " (in_flight)"
-            } else {
-                ""
-            };
-            let mut parts = vec![format!(
-                "- [{ts_str}] tier1_suppressed{tag} entities=[{}]",
-                format_entity_preview(&row.str_list("entities"), 6)
-            )];
-            let reason = row.trunc("reason", 200);
-            if !reason.is_empty() {
-                parts.push(format!("reason={reason}"));
-            }
-            parts.join(" ")
-        }
-        "tier1_error" => format!(
-            "- [{ts_str}] tier1_error events={} error={}",
-            row.raw_or("event_count", "?"),
-            row.trunc("error", 200),
-        ),
-        "tier2_escalation" | "deep_audit" => format!(
-            "- [{ts_str}] {source} alert={} severity={} notified={} fp={} title={} msg={}",
-            py_bool(row.flag("alert")),
-            row.raw_or("severity", "none"),
-            py_bool(row.flag("notified")),
-            row.trunc("fingerprint", 80),
-            row.trunc("title", 120),
-            row.trunc("message", 220),
-        ),
-        "tier2_error" => format!(
-            "- [{ts_str}] tier2_error error={} tier1_reason={}",
-            row.trunc("error", 200),
-            row.trunc("tier1_reason", 160),
-        ),
-        "baseline_learned" => format!(
-            "- [{ts_str}] baseline_learned fp={} note={}",
-            row.trunc("fingerprint", 80),
-            row.trunc("note", 200),
-        ),
-        "baseline_review" => format!(
-            "- [{ts_str}] baseline_review notes={} notified={}",
-            row.raw_or("note_count", "?"),
-            py_bool(row.flag("notified")),
-        ),
-        _ => {
-            let sorted = sort_json_value(&Value::Object(entry)).to_string();
-            format!("- [{ts_str}] {source} {}", truncate_str(&sorted, 220))
-        }
-    }
-}
-
-/// Injectable webhook delivery callback returning HTTP status code.
-pub type WebhookPostFn =
-    Arc<dyn Fn(&str, &Value, Duration) -> Result<u16, AlertError> + Send + Sync>;
-
-/// Manages SQLite-backed alert cooldowns, journal persistence, baseline notes, and webhook delivery.
-pub struct AlertManager {
-    store: MonitorStore,
+/// Filesystem paths used by [`AlertManager`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertPaths {
     pub suggested_notes_file: PathBuf,
     pub webhook_url_file: PathBuf,
     pub baseline_file: Option<PathBuf>,
+}
+
+/// Timing and retention settings for [`AlertManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertOptions {
     pub cooldown: Duration,
     pub action_ttl: Duration,
     pub max_journal_rows: usize,
     pub webhook_timeout: Duration,
+}
+
+impl Default for AlertOptions {
+    fn default() -> Self {
+        Self {
+            cooldown: Duration::from_secs(21_600),
+            action_ttl: Duration::from_mins(30),
+            max_journal_rows: 10_000,
+            webhook_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+struct AlertManagerInner {
+    store: MonitorStore,
+    paths: AlertPaths,
+    options: AlertOptions,
     client: reqwest::Client,
-    post_fn: Option<WebhookPostFn>,
     file_lock: Mutex<()>,
+    dispatch_lock: tokio::sync::Mutex<()>,
+}
+
+/// Manages SQLite-backed alert cooldowns, journal persistence, baseline notes, and webhook delivery.
+#[derive(Clone)]
+pub struct AlertManager {
+    inner: Arc<AlertManagerInner>,
 }
 
 impl std::fmt::Debug for AlertManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AlertManager")
-            .field("suggested_notes_file", &self.suggested_notes_file)
-            .field("cooldown", &self.cooldown)
-            .field("max_journal_rows", &self.max_journal_rows)
+            .field("paths", &self.inner.paths)
+            .field("options", &self.inner.options)
             .finish_non_exhaustive()
     }
 }
@@ -584,94 +179,83 @@ impl AlertManager {
     #[must_use]
     pub fn new(
         store: MonitorStore,
-        suggested_notes_file: impl Into<PathBuf>,
-        webhook_url_file: impl Into<PathBuf>,
-        baseline_file: Option<PathBuf>,
-        cooldown: Duration,
-        max_journal_rows: usize,
+        paths: AlertPaths,
+        client: reqwest::Client,
+        options: AlertOptions,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
         Self {
-            store,
-            suggested_notes_file: suggested_notes_file.into(),
-            webhook_url_file: webhook_url_file.into(),
-            baseline_file,
-            cooldown,
-            action_ttl: Duration::from_mins(30),
-            max_journal_rows,
-            webhook_timeout: Duration::from_secs(15),
-            client,
-            post_fn: None,
-            file_lock: Mutex::new(()),
+            inner: Arc::new(AlertManagerInner {
+                store,
+                paths,
+                options,
+                client,
+                file_lock: Mutex::new(()),
+                dispatch_lock: tokio::sync::Mutex::new(()),
+            }),
         }
     }
 
     #[must_use]
-    pub const fn store(&self) -> &MonitorStore {
-        &self.store
+    pub fn from_config(
+        config: &MonitorConfig,
+        store: MonitorStore,
+        client: reqwest::Client,
+    ) -> Self {
+        Self::new(
+            store,
+            AlertPaths {
+                suggested_notes_file: config.suggested_notes_file(),
+                webhook_url_file: config.notify_webhook_url_file.clone(),
+                baseline_file: Some(config.baseline_file()),
+            },
+            client,
+            AlertOptions {
+                cooldown: config.alert_cooldown,
+                max_journal_rows: config.journal_max_rows,
+                ..AlertOptions::default()
+            },
+        )
     }
 
     #[must_use]
-    pub fn with_post_fn(mut self, post_fn: WebhookPostFn) -> Self {
-        self.post_fn = Some(post_fn);
-        self
+    pub fn store(&self) -> &MonitorStore {
+        &self.inner.store
     }
 
     #[must_use]
-    pub const fn with_action_ttl(mut self, ttl: Duration) -> Self {
-        self.action_ttl = ttl;
-        self
-    }
-
-    #[must_use]
-    pub fn active_fingerprints(&self, now: f64) -> Vec<String> {
-        self.store
-            .active_fingerprints(now, self.cooldown.as_secs_f64())
+    pub fn active_fingerprints(&self, now: DateTime<Utc>) -> Vec<String> {
+        self.inner
+            .store
+            .active_fingerprints(now, self.inner.options.cooldown)
             .unwrap_or_else(|err| {
-                warn!("Failed to read active fingerprints from store: {err}");
+                warn!(error = %err, "Failed to read active fingerprints from store");
                 Vec::new()
             })
     }
 
-    pub fn append_journal_entry(&self, entry: &JournalEntry<'_>) {
-        match serde_json::to_string(entry) {
+    pub fn append_journal_entry(&self, ts: DateTime<Utc>, entry: &JournalEntry<'_>) {
+        match entry.to_sorted_json(ts) {
             Ok(payload) => {
-                if let Err(err) = self.store.append_journal(
-                    entry.timestamp(),
+                if let Err(err) = self.inner.store.append_journal(
+                    ts,
                     entry.source_name(),
                     &payload,
-                    self.max_journal_rows,
+                    self.inner.options.max_journal_rows,
                 ) {
-                    warn!("Failed to append journal row: {err}");
+                    warn!(error = %err, source = entry.source_name(), "Failed to append journal row");
                 }
             }
-            Err(err) => warn!("Failed to serialize journal entry: {err}"),
-        }
-    }
-
-    pub fn append_journal(&self, entry: &Value) {
-        let ts = entry.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
-        let source = entry
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let payload = sort_json_value(entry).to_string();
-        if let Err(err) = self
-            .store
-            .append_journal(ts, source, &payload, self.max_journal_rows)
-        {
-            warn!("Failed to append journal row: {err}");
+            Err(err) => {
+                warn!(error = %err, source = entry.source_name(), "Failed to serialize journal entry");
+            }
         }
     }
 
     #[must_use]
     pub fn read_recent_journal(&self, max_lines: usize) -> String {
-        self.store.read_recent_journal(max_lines).map_or_else(
+        self.inner.store.read_recent_journal(max_lines).map_or_else(
             |err| {
-                warn!("Failed to read recent journal: {err}");
+                warn!(error = %err, "Failed to read recent journal");
                 String::new()
             },
             |rows| rows.join("\n"),
@@ -683,100 +267,91 @@ impl AlertManager {
         if max_lines == 0 || max_bytes == 0 {
             return String::new();
         }
-        let Ok(lines) = self.store.read_recent_journal(max_lines) else {
-            return String::new();
+        let lines = match self.inner.store.read_recent_journal(max_lines) {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(error = %err, "Failed to read audit journal rows");
+                return String::new();
+            }
         };
-        if lines.is_empty() {
-            return String::new();
-        }
-        let summaries: Vec<String> = lines
-            .iter()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| summarize_journal_line(line))
-            .collect();
-        let mut kept_rev: Vec<&str> = Vec::new();
-        let mut used_bytes = 0usize;
-        for item in summaries.iter().rev() {
-            let sep = usize::from(!kept_rev.is_empty());
-            if used_bytes + sep + item.len() > max_bytes {
-                break;
-            }
-            kept_rev.push(item.as_str());
-            used_bytes += sep + item.len();
-        }
-
-        let mut omitted = summaries.len() - kept_rev.len();
-        if omitted == 0 {
-            kept_rev.reverse();
-            return kept_rev.join("\n");
-        }
-        loop {
-            let header = format!("... ({omitted} older journal entries omitted to fit budget) ...");
-            let candidate = if kept_rev.is_empty() {
-                header.clone()
-            } else {
-                let mut text = header.clone();
-                for item in kept_rev.iter().rev() {
-                    text.push('\n');
-                    text.push_str(item);
-                }
-                text
-            };
-            if candidate.len() <= max_bytes {
-                return candidate;
-            }
-            if kept_rev.is_empty() {
-                return truncate_utf8_bytes(&header, max_bytes).to_owned();
-            }
-            kept_rev.pop();
-            omitted += 1;
-        }
+        summarize_audit_journal(&lines, max_bytes)
     }
 
+    fn locked_append_file(
+        &self,
+        path: &Path,
+        build: impl FnOnce(&str) -> Option<String>,
+    ) -> std::io::Result<bool> {
+        let _guard = self.inner.file_lock.lock().expect("file mutex poisoned");
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let existing = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err),
+        };
+        let Some(chunk) = build(&existing) else {
+            return Ok(false);
+        };
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(chunk.as_bytes())?;
+        Ok(true)
+    }
+
+    /// Record a suggested baseline note if non-empty and not already present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal file mutex is poisoned.
     pub fn record_baseline_note(&self, note: &str, fingerprint: &str) -> bool {
         let cleaned = normalize_whitespace(note);
         if cleaned.is_empty() {
             return false;
         }
-        let _guard = lock_unpoisoned(&self.file_lock);
-        if let Some(parent) = self.suggested_notes_file.parent() {
-            let _ = fs::create_dir_all(parent);
+        let path = &self.inner.paths.suggested_notes_file;
+        match self.locked_append_file(path, |existing| {
+            if existing.contains(&cleaned) {
+                return None;
+            }
+            let header = if existing.is_empty() {
+                "# Suggested Baseline Notes\n\n"
+            } else {
+                ""
+            };
+            Some(format!("{header}- `{fingerprint}`: {cleaned}\n"))
+        }) {
+            Ok(written) => written,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "Failed to record baseline note");
+                false
+            }
         }
-        let existing = fs::read_to_string(&self.suggested_notes_file).unwrap_or_default();
-        if existing.contains(&cleaned) {
-            return false;
-        }
-        let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.suggested_notes_file)
-        else {
-            return false;
-        };
-        if existing.is_empty() {
-            let _ = write!(file, "# Suggested Baseline Notes\n\n");
-        }
-        let _ = writeln!(file, "- `{fingerprint}`: {cleaned}");
-        true
     }
 
+    /// Read bullet entries currently staged in `suggested-baseline-notes.md`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal file mutex is poisoned.
     #[must_use]
     pub fn read_suggested_notes(&self) -> Vec<String> {
-        let _guard = lock_unpoisoned(&self.file_lock);
-        fs::read_to_string(&self.suggested_notes_file)
-            .map(|text| {
-                text.lines()
-                    .map(str::trim)
-                    .filter(|line| line.starts_with("- "))
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
+        let _guard = self.inner.file_lock.lock().expect("file mutex poisoned");
+        fs::read_to_string(&self.inner.paths.suggested_notes_file).map_or_default(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("- "))
+                .map(str::to_owned)
+                .collect()
+        })
     }
 
     #[must_use]
     pub fn last_reviewed_notes_hash(&self) -> String {
-        self.store
+        self.inner
+            .store
             .get_meta("last_reviewed_notes_hash")
             .ok()
             .flatten()
@@ -784,73 +359,106 @@ impl AlertManager {
     }
 
     pub fn record_reviewed_notes_hash(&self, digest: &str) {
-        if let Err(err) = self.store.set_meta("last_reviewed_notes_hash", digest) {
-            warn!("Failed to persist reviewed notes hash: {err}");
+        if let Err(err) = self
+            .inner
+            .store
+            .set_meta("last_reviewed_notes_hash", digest)
+        {
+            warn!(error = %err, "Failed to persist reviewed notes hash");
         }
     }
 
     #[must_use]
-    pub fn should_notify(&self, verdict: &Tier2Verdict, now: f64) -> bool {
+    pub fn should_notify(&self, verdict: &Tier2Verdict, now: DateTime<Utc>) -> bool {
         if !verdict.alert || !verdict.severity.is_alertable() {
             return false;
         }
-        let existing = self
-            .store
-            .get_active_alert(&verdict.fingerprint)
-            .ok()
-            .flatten();
+        let existing = match self.inner.store.get_active_alert(&verdict.fingerprint) {
+            Ok(opt) => opt,
+            Err(err) => {
+                warn!(error = %err, fingerprint = %verdict.fingerprint, "Failed to query active alert");
+                None
+            }
+        };
         existing.is_none_or(|entry| {
             verdict.severity > entry.severity
-                || now - entry.last_sent_ts >= self.cooldown.as_secs_f64()
+                || (now - entry.last_sent_at)
+                    .to_std()
+                    .is_ok_and(|elapsed| elapsed >= self.inner.options.cooldown)
         })
     }
 
     /// Promote a fingerprint's saved baseline note into `home-baseline.md`.
+    ///
+    /// Leaves the pending note in SQLite if appending to `home-baseline.md` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal file mutex is poisoned.
+    #[must_use]
     pub fn apply_learned_baseline(&self, fingerprint: &str) -> Option<String> {
-        let baseline_path = self.baseline_file.as_ref()?;
+        let baseline_path = self.inner.paths.baseline_file.as_ref()?;
         let safe_fp = sanitize_token_segment(fingerprint, 80);
         if safe_fp.is_empty() {
             return None;
         }
-
-        let note = self
+        let note = match self
+            .inner
             .store
-            .take_learned_baseline_note(fingerprint, &safe_fp)
-            .ok()
-            .flatten()?;
+            .peek_learned_baseline_note(fingerprint, &safe_fp)
+        {
+            Ok(Some(n)) => n,
+            Ok(None) => return None,
+            Err(err) => {
+                warn!(error = %err, fingerprint, "Failed to look up learned baseline note");
+                return None;
+            }
+        };
         let cleaned = normalize_whitespace(&note);
         if cleaned.is_empty() {
             return None;
         }
-
-        let _guard = lock_unpoisoned(&self.file_lock);
-        if let Some(parent) = baseline_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Err(err) = self.locked_append_file(baseline_path, |existing| {
+            if existing.contains(&cleaned) {
+                return None;
+            }
+            let sep = if !existing.is_empty() && !existing.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let heading = if existing.contains("## Learned Patterns") {
+                ""
+            } else {
+                "\n## Learned Patterns\n"
+            };
+            Some(format!("{sep}{heading}- `{safe_fp}`: {cleaned}\n"))
+        }) {
+            warn!(path = %baseline_path.display(), error = %err, "Failed to append learned baseline pattern");
+            return None;
         }
-        let existing = fs::read_to_string(baseline_path).unwrap_or_default();
-        if !existing.contains(&cleaned)
-            && let Ok(mut file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(baseline_path)
+        if let Err(err) = self
+            .inner
+            .store
+            .clear_learned_baseline_note(fingerprint, &safe_fp)
         {
-            if !existing.is_empty() && !existing.ends_with('\n') {
-                let _ = writeln!(file);
-            }
-            if !existing.contains("## Learned Patterns") {
-                let _ = writeln!(file, "\n## Learned Patterns");
-            }
-            let _ = writeln!(file, "- `{safe_fp}`: {cleaned}");
+            warn!(error = %err, fingerprint, "Failed to clear learned baseline note after write");
         }
         Some(cleaned)
     }
 
-    async fn post_webhook(&self, url: &str, payload: &Value) -> Result<u16, AlertError> {
-        if let Some(post_fn) = &self.post_fn {
-            return post_fn(url, payload, self.webhook_timeout);
-        }
-        let timeout = self.webhook_timeout.max(Duration::from_millis(1));
+    async fn post_webhook(
+        &self,
+        url: &str,
+        payload: &WebhookPayload<'_>,
+    ) -> Result<u16, AlertError> {
+        let timeout = self
+            .inner
+            .options
+            .webhook_timeout
+            .max(Duration::from_millis(1));
         let resp = self
+            .inner
             .client
             .post(url)
             .timeout(timeout)
@@ -871,18 +479,18 @@ impl AlertManager {
         title: &str,
         message: &str,
     ) -> Result<bool, AlertError> {
-        let Some(webhook_url) = read_webhook_url(&self.webhook_url_file) else {
+        let Some(webhook_url) = read_webhook_url(&self.inner.paths.webhook_url_file) else {
             return Ok(false);
         };
-        let payload = json!({
-            "fingerprint": fingerprint,
-            "severity": "info",
-            "notify_info": true,
-            "title": title,
-            "message": message,
-            "evidence": [],
-            "actions": [],
-        });
+        let payload = WebhookPayload {
+            fingerprint,
+            severity: Severity::Info,
+            notify_info: true,
+            title,
+            message,
+            evidence: &[],
+            actions: &[],
+        };
         Ok((200..300).contains(&self.post_webhook(&webhook_url, &payload).await?))
     }
 
@@ -890,32 +498,34 @@ impl AlertManager {
     ///
     /// # Errors
     ///
-    /// Returns [`AlertError`] if the HTTP webhook request fails.
+    /// Returns [`AlertError`] if the HTTP webhook request or SQLite write fails.
     pub async fn dispatch(
         &self,
         verdict: &Tier2Verdict,
-        now: f64,
-        valid_entities: Option<&HashSet<String>>,
+        now: DateTime<Utc>,
+        valid_entities: Option<&BTreeSet<String>>,
     ) -> Result<bool, AlertError> {
         if !verdict.suggested_baseline_note.is_empty() {
             self.record_baseline_note(&verdict.suggested_baseline_note, &verdict.fingerprint);
         }
+        let _dispatch_guard = self.inner.dispatch_lock.lock().await;
         if !self.should_notify(verdict, now) {
             return Ok(false);
         }
-        let Some(webhook_url) = read_webhook_url(&self.webhook_url_file) else {
+        let Some(webhook_url) = read_webhook_url(&self.inner.paths.webhook_url_file) else {
             return Ok(false);
         };
         let actions =
-            build_notification_actions(verdict, valid_entities, now, self.action_ttl.as_secs_f64());
-        let payload = json!({
-            "fingerprint": verdict.fingerprint,
-            "severity": verdict.severity.as_str(),
-            "title": verdict.title,
-            "message": verdict.message,
-            "evidence": verdict.evidence,
-            "actions": actions.into_iter().map(Value::Object).collect::<Vec<_>>(),
-        });
+            build_notification_actions(verdict, valid_entities, now, self.inner.options.action_ttl);
+        let payload = WebhookPayload {
+            fingerprint: &verdict.fingerprint,
+            severity: verdict.severity,
+            notify_info: false,
+            title: &verdict.title,
+            message: &verdict.message,
+            evidence: &verdict.evidence,
+            actions: &actions,
+        };
         let status = self.post_webhook(&webhook_url, &payload).await?;
         if !(200..300).contains(&status) {
             return Ok(false);
@@ -933,13 +543,13 @@ impl AlertManager {
             verdict.suggested_baseline_note.trim().to_owned()
         };
         let record = ActiveAlertRecord {
-            last_sent_ts: now,
+            last_sent_at: now,
             severity: verdict.severity,
             suggested_baseline_note: learned_note.clone(),
             summary: truncate_chars(&verdict.message, 240).to_owned(),
             title: verdict.title.clone(),
         };
-        self.store.upsert_active_alert(
+        self.inner.store.upsert_active_alert(
             &verdict.fingerprint,
             &record,
             (!safe_fp.is_empty()).then_some(safe_fp.as_str()),
@@ -950,6 +560,15 @@ impl AlertManager {
 }
 
 fn read_webhook_url(path: &Path) -> Option<String> {
-    let url = fs::read_to_string(path).ok()?.trim().to_owned();
-    (!url.is_empty()).then_some(url)
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "Failed to read webhook URL file");
+            None
+        }
+    }
 }

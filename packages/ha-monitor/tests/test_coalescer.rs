@@ -2,13 +2,18 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use ha_monitor::coalescer::EpisodeCoalescer;
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use tokio::time::Instant;
 
-fn ev(ts: f64, eid: &str, urgent: bool) -> SemanticEvent {
+const fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).unwrap()
+}
+
+fn ev(secs: i64, eid: &str, urgent: bool) -> SemanticEvent {
     SemanticEvent {
-        timestamp: ts,
+        timestamp: ts(secs),
         entity_id: eid.to_owned(),
         friendly_name: eid.to_owned(),
         kind: EventKind::StateChange,
@@ -29,13 +34,13 @@ fn quiet_window_and_max_cap() {
         Duration::from_secs(3),
     );
     assert!(c.next_deadline().is_none());
-    c.add(ev(10.0, "a", false), base + Duration::from_secs(10));
+    c.add(ev(10, "a", false), base + Duration::from_secs(10));
     assert_eq!(c.next_deadline(), Some(base + Duration::from_secs(25)));
     assert!(!c.should_flush(base + Duration::from_millis(24_900)));
-    c.add(ev(20.0, "b", false), base + Duration::from_secs(20));
+    c.add(ev(20, "b", false), base + Duration::from_secs(20));
     assert_eq!(c.next_deadline(), Some(base + Duration::from_secs(35)));
-    c.add(ev(32.0, "c", false), base + Duration::from_secs(32));
-    c.add(ev(44.0, "d", false), base + Duration::from_secs(44));
+    c.add(ev(32, "c", false), base + Duration::from_secs(32));
+    c.add(ev(44, "d", false), base + Duration::from_secs(44));
     assert_eq!(c.next_deadline(), Some(base + Duration::from_secs(55)));
     assert!(c.should_flush(base + Duration::from_secs(55)));
     let flushed = c.flush();
@@ -53,8 +58,8 @@ fn urgent_fast_flush_and_chronological_sort() {
         Duration::from_secs(45),
         Duration::from_secs(3),
     );
-    c.add(ev(100.0, "late", false), base + Duration::from_secs(100));
-    c.add(ev(99.0, "early", true), base + Duration::from_secs(101));
+    c.add(ev(100, "late", false), base + Duration::from_secs(100));
+    c.add(ev(99, "early", true), base + Duration::from_secs(101));
     assert_eq!(c.next_deadline(), Some(base + Duration::from_secs(104)));
     assert!(!c.should_flush(base + Duration::from_millis(103_500)));
     assert!(c.should_flush(base + Duration::from_secs(104)));
@@ -68,10 +73,10 @@ fn requeue_bounded_caps_buffer_keeping_newest() {
     let base = Instant::now();
     let mut c = EpisodeCoalescer::default();
     let events = vec![
-        ev(1.0, "a", false),
-        ev(2.0, "b", false),
-        ev(3.0, "c", false),
-        ev(4.0, "d", false),
+        ev(1, "a", false),
+        ev(2, "b", false),
+        ev(3, "c", false),
+        ev(4, "d", false),
     ];
     c.requeue_bounded(events, base, 2);
     assert_eq!(c.len(), 2);

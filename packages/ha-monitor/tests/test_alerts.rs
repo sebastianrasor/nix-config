@@ -1,25 +1,31 @@
 //! Integration tests for `AlertManager`, `BenignClearanceTracker`, and notification actions.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ha_monitor::Severity;
-use ha_monitor::alerts::{
-    AlertManager, BenignClearanceTracker, DEFAULT_AUDIT_JOURNAL_MAX_BYTES,
-    build_notification_actions,
-};
+use chrono::{DateTime, Utc};
+use ha_monitor::alerts::{AlertManager, AlertOptions, AlertPaths, build_notification_actions};
+use ha_monitor::clearance::BenignClearanceTracker;
 use ha_monitor::filter::{EventKind, SemanticEvent};
+use ha_monitor::journal::{
+    DEFAULT_AUDIT_JOURNAL_MAX_BYTES, JournalEntry, JournalEventRef, VerdictJournal,
+};
 use ha_monitor::storage::MonitorStore;
 use ha_monitor::tier2::{ProposedAction, Tier2Verdict};
+use ha_monitor::{Severity, build_http_client};
 use regex::Regex;
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[allow(clippy::too_many_arguments)]
+const fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).unwrap()
+}
+
 fn make_verdict(
-    alert: bool,
     severity: Severity,
     fingerprint: &str,
     title: &str,
@@ -29,7 +35,7 @@ fn make_verdict(
     proposed_actions: Vec<ProposedAction>,
 ) -> Tier2Verdict {
     Tier2Verdict {
-        alert,
+        alert: severity.is_alertable(),
         severity,
         fingerprint: fingerprint.to_owned(),
         title: title.to_owned(),
@@ -42,34 +48,82 @@ fn make_verdict(
     }
 }
 
+fn action(title: &str, service: &str, entity_id: &str) -> ProposedAction {
+    ProposedAction {
+        title: title.to_owned(),
+        service: service.to_owned(),
+        entity_id: entity_id.to_owned(),
+    }
+}
+
+fn sem_event(
+    secs: i64,
+    entity_id: &str,
+    new_state: &str,
+    detail: &str,
+    urgent: bool,
+) -> SemanticEvent {
+    SemanticEvent {
+        timestamp: ts(secs),
+        entity_id: entity_id.to_owned(),
+        friendly_name: entity_id.to_owned(),
+        kind: EventKind::StateChange,
+        old_state: Some("0".to_owned()),
+        new_state: new_state.to_owned(),
+        detail: detail.to_owned(),
+        urgent,
+        aliases: vec![],
+    }
+}
+
+async fn mock_webhook(root: &Path) -> (MockServer, PathBuf) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/webhook/test"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let webhook = root.join("notify-webhook-url");
+    fs::write(&webhook, format!("{}/api/webhook/test\n", server.uri())).unwrap();
+    (server, webhook)
+}
+
+fn make_mgr(
+    store: MonitorStore,
+    root: &Path,
+    webhook: PathBuf,
+    baseline: Option<PathBuf>,
+    options: AlertOptions,
+) -> AlertManager {
+    AlertManager::new(
+        store,
+        AlertPaths {
+            suggested_notes_file: root.join("notes.md"),
+            webhook_url_file: webhook,
+            baseline_file: baseline,
+        },
+        build_http_client().unwrap(),
+        options,
+    )
+}
+
 #[tokio::test]
 async fn cooldown_escalation_and_baseline_note_dedup() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let webhook = root.join("notify-webhook-url");
-    fs::write(&webhook, "https://ha.invalid/api/webhook/test\n").unwrap();
-
-    let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-    let sent_clone = Arc::clone(&sent);
-    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
-    let mgr = AlertManager::new(
-        store,
-        root.join("notes.md"),
-        &webhook,
+    let (server, webhook) = mock_webhook(root).await;
+    let mgr = make_mgr(
+        MonitorStore::open(root.join("ha-monitor.db")).unwrap(),
+        root,
+        webhook,
         None,
-        Duration::from_hours(1),
-        10_000,
-    )
-    .with_post_fn(Arc::new(move |url, payload, _timeout| {
-        sent_clone
-            .lock()
-            .unwrap()
-            .push((url.to_owned(), payload.clone()));
-        Ok(200)
-    }));
+        AlertOptions {
+            cooldown: Duration::from_hours(1),
+            ..AlertOptions::default()
+        },
+    );
 
     let warn = make_verdict(
-        true,
         Severity::Warning,
         "rack_warm",
         "Rack warm",
@@ -78,14 +132,12 @@ async fn cooldown_escalation_and_baseline_note_dedup() {
         "Closet 1 hits 88F during backups",
         vec![],
     );
-    assert!(mgr.dispatch(&warn, 1000.0, None).await.unwrap());
-    assert_eq!(sent.lock().unwrap().len(), 1);
-    // Duplicate within cooldown suppressed.
-    assert!(!mgr.dispatch(&warn, 1500.0, None).await.unwrap());
-    assert_eq!(sent.lock().unwrap().len(), 1);
-    // Escalation to critical bypasses cooldown.
+    assert!(mgr.dispatch(&warn, ts(1000), None).await.unwrap());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(!mgr.dispatch(&warn, ts(1500), None).await.unwrap());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
     let crit = make_verdict(
-        true,
         Severity::Critical,
         "rack_warm",
         "Rack overheating",
@@ -94,37 +146,40 @@ async fn cooldown_escalation_and_baseline_note_dedup() {
         "Closet 1 hits 88F during backups",
         vec![],
     );
-    assert!(mgr.dispatch(&crit, 1600.0, None).await.unwrap());
-    assert_eq!(sent.lock().unwrap().len(), 2);
-    // After cooldown expires, dispatches again.
-    assert!(mgr.dispatch(&crit, 6000.0, None).await.unwrap());
-    assert_eq!(sent.lock().unwrap().len(), 3);
+    assert!(mgr.dispatch(&crit, ts(1600), None).await.unwrap());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert!(mgr.dispatch(&crit, ts(6000), None).await.unwrap());
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
 
-    let notes_text = fs::read_to_string(root.join("notes.md")).unwrap();
-    assert_eq!(
-        notes_text
-            .matches("Closet 1 hits 88F during backups")
-            .count(),
-        1
-    );
+    let notes = fs::read_to_string(root.join("notes.md")).unwrap();
+    assert_eq!(notes.matches("Closet 1 hits 88F during backups").count(), 1);
 }
 
 #[test]
 fn journal_retention_prunes_oldest_rows() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
-    let mgr = AlertManager::new(
-        store,
-        root.join("notes.md"),
+    let mgr = make_mgr(
+        MonitorStore::open(root.join("ha-monitor.db")).unwrap(),
+        root,
         root.join("missing"),
         None,
-        Duration::from_secs(21_600),
-        2,
+        AlertOptions {
+            max_journal_rows: 2,
+            ..AlertOptions::default()
+        },
     );
-    mgr.append_journal(&json!({"ts": 1.0, "source": "tier1_watch", "msg": "first"}));
-    mgr.append_journal(&json!({"ts": 2.0, "source": "tier1_watch", "msg": "second"}));
-    mgr.append_journal(&json!({"ts": 3.0, "source": "tier1_watch", "msg": "third"}));
+    for (secs, note) in [(1, "first"), (2, "second"), (3, "third")] {
+        mgr.append_journal_entry(
+            ts(secs),
+            &JournalEntry::Tier1Watch {
+                reason: note,
+                note,
+                entities: &[],
+                events: vec![],
+            },
+        );
+    }
     let recent = mgr.read_recent_journal(10);
     assert!(!recent.contains("\"first\""));
     assert!(recent.contains("\"second\""));
@@ -135,30 +190,18 @@ fn journal_retention_prunes_oldest_rows() {
 async fn dynamic_actions_validation_and_learn_baseline() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let webhook = root.join("notify-webhook-url");
-    fs::write(&webhook, "https://ha.invalid/api/webhook/test\n").unwrap();
+    let (server, webhook) = mock_webhook(root).await;
     let baseline = root.join("home-baseline.md");
     fs::write(&baseline, "# Home Baseline\n\n- Initial rule\n").unwrap();
-
-    let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let sent_clone = Arc::clone(&sent);
-    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
-    let mgr = AlertManager::new(
-        store,
-        root.join("notes.md"),
-        &webhook,
+    let mgr = make_mgr(
+        MonitorStore::open(root.join("ha-monitor.db")).unwrap(),
+        root,
+        webhook,
         Some(baseline.clone()),
-        Duration::from_secs(21_600),
-        10_000,
-    )
-    .with_action_ttl(Duration::from_mins(30))
-    .with_post_fn(Arc::new(move |_url, payload, _timeout| {
-        sent_clone.lock().unwrap().push(payload.clone());
-        Ok(200)
-    }));
+        AlertOptions::default(),
+    );
 
     let verdict = make_verdict(
-        true,
         Severity::Warning,
         "garage_left_open",
         "Garage left open",
@@ -166,47 +209,37 @@ async fn dynamic_actions_validation_and_learn_baseline() {
         vec!["cover.garage_door=open"],
         "Garage door open briefly around 22:00 is normal.",
         vec![
-            ProposedAction {
-                title: "Close Garage Door".to_owned(),
-                service: "cover.close_cover".to_owned(),
-                entity_id: "cover.garage_door".to_owned(),
-            },
-            ProposedAction {
-                title: "Unlock Front Door".to_owned(),
-                service: "lock.unlock".to_owned(),
-                entity_id: "lock.front_door".to_owned(),
-            },
-            ProposedAction {
-                title: "Wrong Domain".to_owned(),
-                service: "cover.close_cover".to_owned(),
-                entity_id: "light.garage".to_owned(),
-            },
-            ProposedAction {
-                title: "Turn Off Ghost".to_owned(),
-                service: "light.turn_off".to_owned(),
-                entity_id: "light.does_not_exist".to_owned(),
-            },
-            ProposedAction {
-                title: "Turn Off Garage Light Very Long Title".to_owned(),
-                service: "light.turn_off".to_owned(),
-                entity_id: "light.garage".to_owned(),
-            },
+            action(
+                "Close Garage Door",
+                "cover.close_cover",
+                "cover.garage_door",
+            ),
+            action("Unlock Front Door", "lock.unlock", "lock.front_door"),
+            action("Wrong Domain", "cover.close_cover", "light.garage"),
+            action("Turn Off Ghost", "light.turn_off", "light.does_not_exist"),
+            action(
+                "Turn Off Garage Light Very Long Title",
+                "light.turn_off",
+                "light.garage",
+            ),
         ],
     );
-    let valid: HashSet<String> = ["cover.garage_door", "lock.front_door", "light.garage"]
+    let valid: BTreeSet<String> = ["cover.garage_door", "lock.front_door", "light.garage"]
         .into_iter()
         .map(str::to_owned)
         .collect();
-    assert!(mgr.dispatch(&verdict, 1000.0, Some(&valid)).await.unwrap());
-    let sent_guard = sent.lock().unwrap();
-    let actions = sent_guard[0]["actions"].as_array().unwrap();
+    assert!(
+        mgr.dispatch(&verdict, ts(1000), Some(&valid))
+            .await
+            .unwrap()
+    );
+    let reqs = server.received_requests().await.unwrap();
+    let payload: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let actions = payload["actions"].as_array().unwrap();
     assert_eq!(actions.len(), 3);
     assert_eq!(
         actions[0],
-        json!({
-            "action": "HAMON|cover.close_cover|cover.garage_door|2800",
-            "title": "Close Garage Door",
-        })
+        json!({"action": "HAMON|cover.close_cover|cover.garage_door|2800", "title": "Close Garage Door"})
     );
     assert_eq!(
         actions[1]["action"],
@@ -215,16 +248,11 @@ async fn dynamic_actions_validation_and_learn_baseline() {
     assert!(actions[1]["title"].as_str().unwrap().chars().count() <= 24);
     assert_eq!(
         actions[2],
-        json!({
-            "action": "HAMON_LEARN|garage_left_open",
-            "title": "Normal (Learn)",
-        })
+        json!({"action": "HAMON_LEARN|garage_left_open", "title": "Normal (Learn)"})
     );
-    drop(sent_guard);
 
-    let learned = mgr.apply_learned_baseline("garage_left_open");
     assert_eq!(
-        learned.as_deref(),
+        mgr.apply_learned_baseline("garage_left_open").as_deref(),
         Some("Garage door open briefly around 22:00 is normal.")
     );
     let content = fs::read_to_string(&baseline).unwrap();
@@ -235,10 +263,45 @@ async fn dynamic_actions_validation_and_learn_baseline() {
     assert!(mgr.apply_learned_baseline("garage_left_open").is_none());
 }
 
+#[tokio::test]
+async fn apply_learned_baseline_preserves_pending_note_on_write_failure() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let (_server, webhook) = mock_webhook(root).await;
+    let bad_baseline = root.join("baseline-is-a-dir");
+    fs::create_dir_all(&bad_baseline).unwrap();
+    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
+    let mgr = make_mgr(
+        store.clone(),
+        root,
+        webhook,
+        Some(bad_baseline),
+        AlertOptions::default(),
+    );
+
+    let verdict = make_verdict(
+        Severity::Warning,
+        "unwritable_fp",
+        "Unwritable test",
+        "Check baseline preservation.",
+        vec![],
+        "Preserve me if baseline write fails.",
+        vec![],
+    );
+    assert!(mgr.dispatch(&verdict, ts(1000), None).await.unwrap());
+    assert!(mgr.apply_learned_baseline("unwritable_fp").is_none());
+    assert_eq!(
+        store
+            .peek_learned_baseline_note("unwritable_fp", "unwritable_fp")
+            .unwrap()
+            .as_deref(),
+        Some("Preserve me if baseline write fails.")
+    );
+}
+
 #[test]
 fn build_notification_actions_caps_at_two_proposed() {
     let verdict = make_verdict(
-        true,
         Severity::Warning,
         "many_lights",
         "Lights left on",
@@ -246,57 +309,35 @@ fn build_notification_actions_caps_at_two_proposed() {
         vec![],
         "",
         vec![
-            ProposedAction {
-                title: "Light 1".to_owned(),
-                service: "light.turn_off".to_owned(),
-                entity_id: "light.one".to_owned(),
-            },
-            ProposedAction {
-                title: "Light 2".to_owned(),
-                service: "light.turn_off".to_owned(),
-                entity_id: "light.two".to_owned(),
-            },
-            ProposedAction {
-                title: "Light 3".to_owned(),
-                service: "light.turn_off".to_owned(),
-                entity_id: "light.three".to_owned(),
-            },
+            action("Light 1", "light.turn_off", "light.one"),
+            action("Light 2", "light.turn_off", "light.two"),
+            action("Light 3", "light.turn_off", "light.three"),
         ],
     );
-    let actions = build_notification_actions(&verdict, None, 500.0, 600.0);
+    let actions = build_notification_actions(&verdict, None, ts(500), Duration::from_mins(10));
     assert_eq!(actions.len(), 3);
-    assert!(actions[0]["action"].as_str().unwrap().ends_with("|1100"));
-    assert_eq!(actions[2]["action"], json!("HAMON_LEARN|many_lights"));
+    assert!(actions[0].action.ends_with("|1100"));
+    assert_eq!(actions[2].action, "HAMON_LEARN|many_lights");
 }
 
 #[tokio::test]
 async fn suggested_notes_reading_hash_and_info_nudge() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let webhook = root.join("notify-webhook-url");
-    fs::write(&webhook, "https://ha.invalid/api/webhook/test\n").unwrap();
-    let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let sent_clone = Arc::clone(&sent);
-
-    let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
-    let mgr = AlertManager::new(
-        store,
-        root.join("notes.md"),
-        &webhook,
+    let (server, webhook) = mock_webhook(root).await;
+    let mgr = make_mgr(
+        MonitorStore::open(root.join("ha-monitor.db")).unwrap(),
+        root,
+        webhook,
         None,
-        Duration::from_secs(21_600),
-        10_000,
-    )
-    .with_post_fn(Arc::new(move |_url, payload, _timeout| {
-        sent_clone.lock().unwrap().push(payload.clone());
-        Ok(200)
-    }));
+        AlertOptions::default(),
+    );
 
     assert_eq!(mgr.read_suggested_notes(), [] as [String; 0]);
     assert!(mgr.record_baseline_note("CT 13 is HVAC blower", "ct13_hvac"));
     assert_eq!(
         mgr.read_suggested_notes(),
-        vec!["- `ct13_hvac`: CT 13 is HVAC blower".to_owned()]
+        vec!["- `ct13_hvac`: CT 13 is HVAC blower"]
     );
     mgr.record_reviewed_notes_hash("abc123");
     assert_eq!(mgr.last_reviewed_notes_hash(), "abc123");
@@ -305,206 +346,183 @@ async fn suggested_notes_reading_hash_and_info_nudge() {
             .await
             .unwrap()
     );
-    let sent_guard = sent.lock().unwrap();
-    assert_eq!(sent_guard[0]["severity"], json!("info"));
-    assert_eq!(sent_guard[0]["notify_info"], json!(true));
+    let reqs = server.received_requests().await.unwrap();
+    let payload: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(payload["severity"], json!("info"));
+    assert_eq!(payload["notify_info"], json!(true));
 }
 
 #[test]
 fn benign_clearance_tracker_suppresses_non_urgent_repeat_escalations() {
-    let mut tracker = BenignClearanceTracker::new(1800.0, 7200.0, 6);
+    let mut tracker =
+        BenignClearanceTracker::new(Duration::from_mins(30), Duration::from_hours(2), 6);
     tracker.record(
         ["sensor.ct_clamp_4", "sensor.ct_clamp_a", "lock.front_door"],
         "CT Clamp 4 is a normal kitchen cooking appliance.",
-        1000.0,
+        ts(1000),
     );
     assert_eq!(
-        tracker.active_notes(1500.0),
-        vec!["CT Clamp 4 is a normal kitchen cooking appliance.".to_owned()]
+        tracker.active_notes(ts(1500)),
+        vec!["CT Clamp 4 is a normal kitchen cooking appliance."]
     );
 
-    let ct4_ev = SemanticEvent {
-        timestamp: 1200.0,
-        entity_id: "sensor.ct_clamp_4".to_owned(),
-        friendly_name: "CT Clamp 4".to_owned(),
-        kind: EventKind::StateChange,
-        old_state: Some("1800".to_owned()),
-        new_state: "10".to_owned(),
-        detail: "1800W -> 10W".to_owned(),
-        urgent: false,
-        aliases: vec![],
-    };
-    assert!(tracker.is_suppressed(
-        std::slice::from_ref(&ct4_ev),
-        &["sensor.ct_clamp_4".to_owned()],
-        1200.0
-    ));
-
-    let urgent_ev = SemanticEvent {
-        new_state: "unavailable".to_owned(),
-        detail: "1800W -> unavailable".to_owned(),
-        urgent: true,
-        ..ct4_ev.clone()
-    };
-    assert!(!tracker.is_suppressed(&[urgent_ev], &["sensor.ct_clamp_4".to_owned()], 1200.0));
-
-    let lock_ev = SemanticEvent {
-        timestamp: 1200.0,
-        entity_id: "lock.front_door".to_owned(),
-        friendly_name: "Front Door".to_owned(),
-        kind: EventKind::StateChange,
-        old_state: Some("locked".to_owned()),
-        new_state: "unlocked".to_owned(),
-        detail: "locked -> unlocked".to_owned(),
-        urgent: false,
-        aliases: vec![],
-    };
-    assert!(!tracker.is_suppressed(&[lock_ev], &["lock.front_door".to_owned()], 1200.0));
-
-    let other_ev = SemanticEvent {
-        timestamp: 1200.0,
-        entity_id: "sensor.ct_clamp_7".to_owned(),
-        friendly_name: "CT Clamp 7".to_owned(),
-        kind: EventKind::StateChange,
-        old_state: Some("0".to_owned()),
-        new_state: "1500".to_owned(),
-        detail: "0W -> 1500W".to_owned(),
-        urgent: false,
-        aliases: vec![],
-    };
-    assert!(!tracker.is_suppressed(
-        &[ct4_ev.clone(), other_ev],
-        &[
-            "sensor.ct_clamp_4".to_owned(),
-            "sensor.ct_clamp_7".to_owned()
-        ],
-        1200.0
-    ));
-
-    assert!(!tracker.is_suppressed(&[ct4_ev], &["sensor.ct_clamp_4".to_owned()], 3000.0));
-    assert_eq!(tracker.active_notes(3000.0).len(), 1);
-    assert_eq!(tracker.active_notes(9000.0), [] as [String; 0]);
+    let ct4 = sem_event(1200, "sensor.ct_clamp_4", "10", "1800W -> 10W", false);
+    assert!(tracker.is_suppressed(std::slice::from_ref(&ct4), ts(1200)));
+    let urgent = sem_event(
+        1200,
+        "sensor.ct_clamp_4",
+        "unavailable",
+        "1800W -> unavailable",
+        true,
+    );
+    assert!(!tracker.is_suppressed(&[urgent], ts(1200)));
+    let lock = sem_event(
+        1200,
+        "lock.front_door",
+        "unlocked",
+        "locked -> unlocked",
+        false,
+    );
+    assert!(!tracker.is_suppressed(&[lock], ts(1200)));
+    let other = sem_event(1200, "sensor.ct_clamp_7", "1500", "0W -> 1500W", false);
+    assert!(!tracker.is_suppressed(&[ct4.clone(), other], ts(1200)));
+    assert!(!tracker.is_suppressed(&[ct4], ts(3000)));
+    assert_eq!(tracker.active_notes(ts(3000)).len(), 1);
+    assert_eq!(tracker.active_notes(ts(9000)), [] as [String; 0]);
 }
 
 #[test]
-fn benign_clearance_ignores_hallucinated_eoi_and_dedups_by_entity_set() {
-    let mut tracker = BenignClearanceTracker::new(7200.0, 21_600.0, 6);
-    tracker.record(["sensor.ct_clamp_11"], "First CT11 note", 100.0);
-    tracker.record(["sensor.ct_clamp_11"], "Updated CT11 note", 200.0);
-    assert_eq!(
-        tracker.active_notes(250.0),
-        vec!["Updated CT11 note".to_owned()]
-    );
-
-    let ct11_ev = SemanticEvent {
-        timestamp: 300.0,
-        entity_id: "sensor.ct_clamp_11".to_owned(),
-        friendly_name: "CT Clamp 11".to_owned(),
-        kind: EventKind::StateChange,
-        old_state: Some("61".to_owned()),
-        new_state: "7.9".to_owned(),
-        detail: "61W -> 7.9W".to_owned(),
-        urgent: false,
-        aliases: vec![],
-    };
+fn benign_clearance_dedups_by_entity_set_and_evicts_oldest() {
+    let mut tracker =
+        BenignClearanceTracker::new(Duration::from_hours(2), Duration::from_hours(6), 6);
+    tracker.record(["sensor.ct_clamp_11"], "First CT11 note", ts(100));
+    tracker.record(["sensor.ct_clamp_11"], "Updated CT11 note", ts(200));
+    assert_eq!(tracker.active_notes(ts(250)), vec!["Updated CT11 note"]);
     assert!(tracker.is_suppressed(
-        &[ct11_ev],
-        &[
-            "sensor.ct_clamp_11".to_owned(),
-            "sensor.hallucinated_truncated_id".to_owned()
-        ],
-        300.0
+        &[sem_event(
+            300,
+            "sensor.ct_clamp_11",
+            "7.9",
+            "61W -> 7.9W",
+            false
+        )],
+        ts(300)
     ));
-
     for idx in 0..6 {
         tracker.record(
             [format!("sensor.extra_{idx}")],
             &format!("Note {idx}"),
-            400.0 + f64::from(idx),
+            ts(400 + i64::from(idx)),
         );
     }
-    let notes = tracker.active_notes(500.0);
+    let notes = tracker.active_notes(ts(500));
     assert_eq!(notes.len(), 6);
     assert!(!notes.iter().any(|n| n == "Updated CT11 note"));
     assert!(notes.iter().any(|n| n == "Note 5"));
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies compaction and byte-capping across every journal entry variant"
+)]
 fn read_audit_journal_summary_compacts_and_caps_bytes() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let store = MonitorStore::open(root.join("ha-monitor.db")).unwrap();
-    let mgr = AlertManager::new(
+    let mgr = make_mgr(
         store.clone(),
-        root.join("notes.md"),
+        root,
         root.join("missing"),
         None,
-        Duration::from_secs(21_600),
-        10_000,
+        AlertOptions::default(),
     );
 
-    let big_events: Vec<Value> = (0..200)
-        .map(|i| {
-            json!({
-                "entity_id": format!("sensor.bulk_{i}"),
-                "kind": "state_change",
-                "detail": format!("10.0W -> 20.0W {}", "x".repeat(60)),
-            })
+    let bulk_ids: Vec<String> = (0..200).map(|i| format!("sensor.bulk_{i}")).collect();
+    let bulk_detail = format!("10.0W -> 20.0W {}", "x".repeat(60));
+    let events = bulk_ids
+        .iter()
+        .map(|eid| JournalEventRef {
+            entity_id: eid,
+            kind: "state_change",
+            detail: &bulk_detail,
         })
         .collect();
-    mgr.append_journal(&json!({
-        "ts": 1_798_380_000.0,
-        "source": "tier1_watch",
-        "entities": [],
-        "events": big_events,
-        "reason": "Bulk power fluctuation",
-        "note": "Check breaker load",
-    }));
-    mgr.append_journal(&json!({
-        "ts": 1_798_380_060.0,
-        "source": "tier2_escalation",
-        "alert": false,
-        "severity": "none",
-        "notified": false,
-        "fingerprint": "fridge_cycle",
-        "title": "Normal fridge cycle",
-        "message": "Matches compressor baseline.",
-        "evidence": ["e".repeat(500)],
-        "saved_transcript": "/tmp/long/path/transcript.jsonl",
-    }));
-    mgr.append_journal(&json!({
-        "ts": 1_798_380_120.0,
-        "source": "tier1_suppressed",
-        "in_flight": true,
-        "entities": ["sensor.ct_clamp_4"],
-        "reason": "Duplicate while running",
-    }));
-    mgr.append_journal(&json!({
-        "ts": 1_798_380_180.0,
-        "source": "tier1_error",
-        "event_count": 3,
-        "error": "HTTP 503",
-    }));
-    mgr.append_journal(&json!({
-        "ts": 1_798_380_240.0,
-        "source": "tier2_error",
-        "error": "bad json",
-        "tier1_reason": "Door sensor blip",
-    }));
-    mgr.append_journal(&json!({
-        "ts": 1_798_380_300.0,
-        "source": "baseline_learned",
-        "fingerprint": "ct11_normal",
-        "note": "CT 11 cycles normally",
-    }));
-    mgr.append_journal(&json!({
-        "ts": 1_798_380_360.0,
-        "source": "baseline_review",
-        "note_count": 2,
-        "notified": true,
-    }));
+    let fridge_verdict = make_verdict(
+        Severity::None,
+        "fridge_cycle",
+        "Normal fridge cycle",
+        "Matches compressor baseline.",
+        vec![],
+        "",
+        vec![],
+    );
+    let fridge_verdict = Tier2Verdict {
+        evidence: vec!["e".repeat(500)],
+        ..fridge_verdict
+    };
+    let ct4 = vec!["sensor.ct_clamp_4".to_owned()];
+
+    mgr.append_journal_entry(
+        ts(1_798_380_000),
+        &JournalEntry::Tier1Watch {
+            reason: "Bulk power fluctuation",
+            note: "Check breaker load",
+            entities: &[],
+            events,
+        },
+    );
+    mgr.append_journal_entry(
+        ts(1_798_380_060),
+        &JournalEntry::Tier2Escalation {
+            tier1_reason: "Fridge cycle",
+            proposed_actions: &[],
+            verdict: VerdictJournal::from_verdict(
+                &fridge_verdict,
+                Some("/tmp/long/path/transcript.jsonl"),
+                false,
+            ),
+        },
+    );
+    mgr.append_journal_entry(
+        ts(1_798_380_120),
+        &JournalEntry::Tier1Suppressed {
+            reason: "Duplicate while running",
+            entities: &ct4,
+            in_flight: true,
+        },
+    );
+    mgr.append_journal_entry(
+        ts(1_798_380_180),
+        &JournalEntry::Tier1Error {
+            event_count: 3,
+            error: "HTTP 503",
+        },
+    );
+    mgr.append_journal_entry(
+        ts(1_798_380_240),
+        &JournalEntry::Tier2Error {
+            tier1_reason: "Door sensor blip",
+            error: "bad json",
+        },
+    );
+    mgr.append_journal_entry(
+        ts(1_798_380_300),
+        &JournalEntry::BaselineLearned {
+            fingerprint: "ct11_normal",
+            note: "CT 11 cycles normally",
+        },
+    );
+    mgr.append_journal_entry(
+        ts(1_798_380_360),
+        &JournalEntry::BaselineReview {
+            note_count: 2,
+            conversation_id: "curator-1",
+            notified: true,
+        },
+    );
     store
-        .append_journal(1_798_380_400.0, "raw", "not valid json line", 10_000)
+        .append_journal(ts(1_798_380_400), "raw", "not valid json line", 10_000)
         .unwrap();
 
     let raw_bytes = mgr.read_recent_journal(100).len();
@@ -516,14 +534,17 @@ fn read_audit_journal_summary_compacts_and_caps_bytes() {
     assert!(!summary.contains(&"x".repeat(20)));
     assert!(!summary.contains(&"e".repeat(50)));
     assert!(!summary.contains("transcript.jsonl"));
-    let re = Regex::new(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] tier1_watch").unwrap();
-    assert!(re.is_match(&summary));
-    assert!(summary.contains("tier2_escalation alert=False severity=none notified=False"));
+    assert!(
+        Regex::new(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] tier1_watch")
+            .unwrap()
+            .is_match(&summary)
+    );
+    assert!(summary.contains("tier2_escalation alert=false severity=none notified=false"));
     assert!(summary.contains("tier1_suppressed (in_flight)"));
     assert!(summary.contains("tier1_error events=3 error=HTTP 503"));
     assert!(summary.contains("tier2_error error=bad json"));
     assert!(summary.contains("baseline_learned fp=ct11_normal"));
-    assert!(summary.contains("baseline_review notes=2 notified=True"));
+    assert!(summary.contains("baseline_review notes=2 notified=true"));
     assert!(summary.contains("- [raw] not valid json line"));
 
     let capped = mgr.read_audit_journal_summary(100, 500);
@@ -538,36 +559,28 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let db_path = root.join("ha-monitor.db");
-    let webhook = root.join("notify-webhook-url");
-    fs::write(&webhook, "https://ha.invalid/api/webhook/test\n").unwrap();
+    let (_server, webhook) = mock_webhook(root).await;
+    let opts = AlertOptions {
+        cooldown: Duration::from_hours(1),
+        ..AlertOptions::default()
+    };
 
-    // Two independent connections simulating `ha-monitor run` and `ha-monitor audit` / `review-notes`.
-    let daemon_store = MonitorStore::open(&db_path).unwrap();
-    let audit_store = MonitorStore::open(&db_path).unwrap();
-
-    let daemon_mgr = AlertManager::new(
-        daemon_store,
-        root.join("notes.md"),
-        &webhook,
+    let daemon_mgr = make_mgr(
+        MonitorStore::open(&db_path).unwrap(),
+        root,
+        webhook.clone(),
         None,
-        Duration::from_secs(3600),
-        10_000,
-    )
-    .with_post_fn(Arc::new(|_, _, _| Ok(200)));
-
-    let audit_mgr = AlertManager::new(
-        audit_store,
-        root.join("notes.md"),
-        &webhook,
+        opts,
+    );
+    let audit_mgr = make_mgr(
+        MonitorStore::open(&db_path).unwrap(),
+        root,
+        webhook,
         None,
-        Duration::from_secs(3600),
-        10_000,
-    )
-    .with_post_fn(Arc::new(|_, _, _| Ok(200)));
+        opts,
+    );
 
-    // Audit process dispatches an alert and review-notes stores a hash.
     let audit_verdict = make_verdict(
-        true,
         Severity::Warning,
         "stale_hold",
         "Stale hold",
@@ -578,23 +591,20 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
     );
     assert!(
         audit_mgr
-            .dispatch(&audit_verdict, 1000.0, None)
+            .dispatch(&audit_verdict, ts(1000), None)
             .await
             .unwrap()
     );
     audit_mgr.record_reviewed_notes_hash("hash-from-review-process");
 
-    // Daemon process immediately sees the active alert and hash without reloading.
-    assert_eq!(daemon_mgr.active_fingerprints(1100.0), vec!["stale_hold"]);
-    assert!(!daemon_mgr.should_notify(&audit_verdict, 1100.0));
+    assert_eq!(daemon_mgr.active_fingerprints(ts(1100)), vec!["stale_hold"]);
+    assert!(!daemon_mgr.should_notify(&audit_verdict, ts(1100)));
     assert_eq!(
         daemon_mgr.last_reviewed_notes_hash(),
         "hash-from-review-process"
     );
 
-    // Daemon dispatches an unrelated alert; audit's state and hash remain intact.
     let other_verdict = make_verdict(
-        true,
         Severity::Warning,
         "garage_open",
         "Garage open",
@@ -605,12 +615,12 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
     );
     assert!(
         daemon_mgr
-            .dispatch(&other_verdict, 1200.0, None)
+            .dispatch(&other_verdict, ts(1200), None)
             .await
             .unwrap()
     );
     assert_eq!(
-        audit_mgr.active_fingerprints(1300.0),
+        audit_mgr.active_fingerprints(ts(1300)),
         vec!["garage_open", "stale_hold"]
     );
     assert_eq!(
@@ -640,9 +650,7 @@ fn legacy_state_and_journal_migrate_once_into_sqlite() {
                 }
             },
             "last_reviewed_notes_hash": "legacy-hash",
-            "pending_baseline_notes": {
-                "legacy_fp": "Legacy pending note"
-            }
+            "pending_baseline_notes": {"legacy_fp": "Legacy pending note"},
         })
         .to_string(),
     )
@@ -650,9 +658,8 @@ fn legacy_state_and_journal_migrate_once_into_sqlite() {
     fs::write(
         &legacy_journal,
         format!(
-            "{}\n{}\n",
-            json!({"ts": 5000.0, "source": "tier1_watch", "reason": "Legacy watch"}),
-            "raw corrupted line"
+            "{}\nraw corrupted line\n",
+            json!({"ts": 5000.0, "source": "tier1_watch", "reason": "Legacy watch"})
         ),
     )
     .unwrap();
@@ -663,21 +670,19 @@ fn legacy_state_and_journal_migrate_once_into_sqlite() {
         Some(&legacy_journal),
     )
     .unwrap();
-    let mgr = AlertManager::new(
+    let mgr = make_mgr(
         store,
-        root.join("notes.md"),
+        root,
         root.join("missing"),
         Some(root.join("home-baseline.md")),
-        Duration::from_secs(3600),
-        10_000,
+        AlertOptions::default(),
     );
-    assert_eq!(mgr.active_fingerprints(5100.0), vec!["legacy_fp"]);
+    assert_eq!(mgr.active_fingerprints(ts(5100)), vec!["legacy_fp"]);
     assert_eq!(mgr.last_reviewed_notes_hash(), "legacy-hash");
     let journal = mgr.read_recent_journal(10);
     assert!(journal.contains("Legacy watch"));
     assert!(journal.contains("raw corrupted line"));
 
-    // Re-opening does not duplicate migrated journal rows.
     let store2 = MonitorStore::open_with_legacy_migration(
         &db_path,
         Some(&legacy_state),
@@ -691,32 +696,30 @@ fn legacy_state_and_journal_migrate_once_into_sqlite() {
 fn benign_clearance_tracker_persists_across_restarts() {
     let tmp = tempdir().unwrap();
     let db_path = tmp.path().join("ha-monitor.db");
-
-    let store1 = MonitorStore::open(&db_path).unwrap();
-    let mut tracker1 = BenignClearanceTracker::new(7200.0, 21_600.0, 6).with_store(store1, 1000.0);
+    let mut tracker1 =
+        BenignClearanceTracker::new(Duration::from_hours(2), Duration::from_hours(6), 6)
+            .with_store(MonitorStore::open(&db_path).unwrap(), ts(1000));
     tracker1.record(
         ["sensor.ct_clamp_4"],
         "CT 4 fridge compressor cycle is normal.",
-        1000.0,
+        ts(1000),
     );
 
-    // Simulate process restart with a fresh store connection and tracker instance.
-    let store2 = MonitorStore::open(&db_path).unwrap();
-    let mut tracker2 = BenignClearanceTracker::new(7200.0, 21_600.0, 6).with_store(store2, 2000.0);
+    let mut tracker2 =
+        BenignClearanceTracker::new(Duration::from_hours(2), Duration::from_hours(6), 6)
+            .with_store(MonitorStore::open(&db_path).unwrap(), ts(2000));
     assert_eq!(
-        tracker2.active_notes(2000.0),
-        vec!["CT 4 fridge compressor cycle is normal.".to_owned()]
+        tracker2.active_notes(ts(2000)),
+        vec!["CT 4 fridge compressor cycle is normal."]
     );
-    let ev = SemanticEvent {
-        timestamp: 2000.0,
-        entity_id: "sensor.ct_clamp_4".to_owned(),
-        friendly_name: "CT Clamp 4".to_owned(),
-        kind: EventKind::StateChange,
-        old_state: Some("10".to_owned()),
-        new_state: "180".to_owned(),
-        detail: "10W -> 180W".to_owned(),
-        urgent: false,
-        aliases: vec![],
-    };
-    assert!(tracker2.is_suppressed(&[ev], &[], 2000.0));
+    assert!(tracker2.is_suppressed(
+        &[sem_event(
+            2000,
+            "sensor.ct_clamp_4",
+            "180",
+            "10W -> 180W",
+            false
+        )],
+        ts(2000)
+    ));
 }

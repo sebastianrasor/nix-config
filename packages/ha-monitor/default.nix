@@ -1,4 +1,5 @@
 {
+  cacert,
   cargo,
   craneLib,
   pkg-config,
@@ -20,6 +21,10 @@ let
 
   packageArgs = commonArgs // {
     inherit cargoArtifacts;
+    nativeCheckInputs = [ cacert ];
+    preCheck = ''
+      export SSL_CERT_FILE="${cacert}/etc/ssl/certs/ca-bundle.crt"
+    '';
   };
 
   updateScript = writeShellApplication {

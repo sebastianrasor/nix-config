@@ -1,10 +1,12 @@
 //! Two-tier event-driven Home Assistant anomaly monitoring daemon.
 
 pub mod alerts;
+pub mod clearance;
 pub mod coalescer;
 pub mod config;
 pub mod daemon;
 pub mod filter;
+pub mod journal;
 pub mod ops;
 pub mod rules;
 pub mod state;
@@ -14,18 +16,18 @@ pub mod tier2;
 pub mod watchdog;
 pub mod ws_client;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tempfile::Builder;
 
 /// Strongly-typed alert severity ordered from least to most severe.
@@ -92,58 +94,58 @@ impl FromStr for Severity {
     }
 }
 
+/// Install the `ring` rustls crypto provider as process default if none is configured yet.
+///
+/// Intentionally uses `ring` (matching sibling crates) to avoid `aws-lc-sys` / `CMake` build deps.
+pub fn install_crypto_provider() {
+    #[expect(
+        deprecated,
+        reason = "intentionally use ring (matching sibling crates) to avoid aws-lc-sys/CMake build deps"
+    )]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Build the shared `reqwest::Client` with standard connect timeout.
+///
+/// # Errors
+///
+/// Returns `reqwest::Error` if TLS or HTTP client initialization fails.
+pub fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    install_crypto_provider();
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+}
+
 /// Convert a Unix timestamp in seconds (`f64`) to a UTC [`DateTime`].
 #[must_use]
 pub fn datetime_from_unix_secs(ts: f64) -> Option<DateTime<Utc>> {
-    if !ts.is_finite() {
-        return None;
-    }
-    let secs = ts.floor();
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Unix timestamps in seconds fit within i64 range"
-    )]
-    let whole = secs as i64;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "fractional seconds (ts - floor(ts)) are in [0, 1), so nanos are in [0, 1e9]"
-    )]
-    let nanos = ((ts - secs) * 1_000_000_000.0).round() as u32;
-    let (adj_secs, adj_nanos) = if nanos >= 1_000_000_000 {
-        (whole + 1, 0)
-    } else {
-        (whole, nanos)
-    };
-    DateTime::from_timestamp(adj_secs, adj_nanos)
+    let dur = Duration::try_from_secs_f64(ts).ok()?;
+    let secs = i64::try_from(dur.as_secs()).ok()?;
+    DateTime::from_timestamp(secs, dur.subsec_nanos())
 }
 
-/// Current Unix timestamp in seconds as `f64`.
+/// Convert a UTC [`DateTime`] to a Unix timestamp in seconds (`f64`).
 #[must_use]
-pub fn now_unix_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+pub fn unix_secs(dt: DateTime<Utc>) -> f64 {
+    dt.signed_duration_since(DateTime::UNIX_EPOCH)
+        .as_seconds_f64()
 }
 
-/// Recursively return a copy of `value` with all JSON object keys sorted lexicographically.
-///
-/// Used when persisting `journal.jsonl` so output matches Python's
-/// `json.dumps(..., sort_keys=True)` even with `serde_json`'s `preserve_order` enabled.
+/// Format a UTC [`DateTime`] using the local timezone.
 #[must_use]
-pub fn sort_json_value(value: &Value) -> Value {
+pub fn format_local_time(dt: DateTime<Utc>, fmt: &str) -> String {
+    dt.with_timezone(&Local).format(fmt).to_string()
+}
+
+/// Format a JSON scalar as text without allocating for string values.
+pub(crate) fn json_scalar_to_str(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let sorted: Map<String, Value> = keys
-                .into_iter()
-                .map(|k| (k.clone(), sort_json_value(&map[k])))
-                .collect();
-            Value::Object(sorted)
-        }
-        other => other.clone(),
+        Value::Null => Cow::Borrowed("null"),
+        Value::Bool(true) => Cow::Borrowed("true"),
+        Value::Bool(false) => Cow::Borrowed("false"),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -165,13 +167,26 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> &str {
 }
 
 pub(crate) fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+    if max_chars <= 3 {
+        return truncate_chars(text, max_chars).to_owned();
+    }
+    let keep = max_chars - 3;
+    let mut keep_end = None;
+    let mut overflow = false;
+    for (idx, (byte_pos, _)) in text.char_indices().enumerate() {
+        if idx == keep {
+            keep_end = Some(byte_pos);
+        }
+        if idx == max_chars {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
         return text.to_owned();
     }
-    format!(
-        "{}...",
-        truncate_chars(text, max_chars.saturating_sub(3)).trim_end()
-    )
+    let prefix = keep_end.map_or(text, |end| &text[..end]);
+    format!("{}...", prefix.trim_end())
 }
 
 pub(crate) fn normalize_whitespace(text: &str) -> String {
@@ -205,12 +220,13 @@ pub(crate) fn format_str_list(items: &[String], empty: &str) -> String {
     }
 }
 
-pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Atomically write `contents` to `path` via a sibling [`tempfile::NamedTempFile`].
-pub(crate) fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<()> {
+pub(crate) fn write_atomic(
+    path: impl AsRef<Path>,
+    contents: &[u8],
+    mode: Option<u32>,
+) -> io::Result<()> {
+    let path = path.as_ref();
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

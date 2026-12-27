@@ -40,32 +40,27 @@ pub struct DaemonStatus {
 
 impl fmt::Display for DaemonStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ws = if self.ws_connected {
+            "connected"
+        } else {
+            "disconnected"
+        };
+        let c = &self.tier1_counts;
         writeln!(
             f,
-            "ha-monitor status: ws={} uptime={}s entities={} aliases={} in_flight_tier2={}",
-            if self.ws_connected {
-                "connected"
-            } else {
-                "disconnected"
-            },
+            "ha-monitor status: ws={ws} uptime={}s entities={} aliases={} in_flight_tier2={}\n\
+             tier1: ignore={} log_watch={} escalate={} suppressed_benign={} suppressed_inflight={} errors={}\n\
+             alerts={} clearances={} watchdog_cooldowns={} queued_events={}",
             self.uptime_seconds,
             self.entity_count,
             self.alias_count,
             self.in_flight_tier2,
-        )?;
-        writeln!(
-            f,
-            "tier1: ignore={} log_watch={} escalate={} suppressed_benign={} suppressed_inflight={} errors={}",
-            self.tier1_counts.ignore,
-            self.tier1_counts.log_watch,
-            self.tier1_counts.escalate,
-            self.tier1_counts.suppressed_benign,
-            self.tier1_counts.suppressed_inflight,
-            self.tier1_counts.errors,
-        )?;
-        writeln!(
-            f,
-            "alerts={} clearances={} watchdog_cooldowns={} queued_events={}",
+            c.ignore,
+            c.log_watch,
+            c.escalate,
+            c.suppressed_benign,
+            c.suppressed_inflight,
+            c.errors,
             self.active_alerts.len(),
             self.active_clearances.len(),
             self.watchdog_active_cooldowns,
@@ -98,17 +93,6 @@ pub struct LiveAuditContext {
 pub enum StatusRequest {
     Status(oneshot::Sender<DaemonStatus>),
     AuditContext(oneshot::Sender<LiveAuditContext>),
-}
-
-/// Send a `sd_notify` datagram to `$NOTIFY_SOCKET` (no-op when not running under systemd).
-pub fn sd_notify(payload: &str) {
-    let Ok(socket_path) = std::env::var("NOTIFY_SOCKET") else {
-        return;
-    };
-    if socket_path.is_empty() {
-        return;
-    }
-    let _ = sd_notify_to(&socket_path, payload);
 }
 
 /// Send a `sd_notify` datagram to an explicit filesystem socket path.
@@ -162,8 +146,9 @@ pub async fn serve_status_socket(
         && let Err(err) = fs::create_dir_all(parent)
     {
         warn!(
-            "Failed to create status socket parent dir {}: {err}",
-            parent.display()
+            path = %parent.display(),
+            error = %err,
+            "Failed to create status socket parent directory"
         );
         return;
     }
@@ -172,8 +157,9 @@ pub async fn serve_status_socket(
         Ok(l) => l,
         Err(err) => {
             warn!(
-                "Failed to bind status socket {}: {err}",
-                socket_path.display()
+                path = %socket_path.display(),
+                error = %err,
+                "Failed to bind status socket"
             );
             return;
         }
@@ -196,31 +182,25 @@ pub async fn serve_status_socket(
     let _ = fs::remove_file(socket_path);
 }
 
+async fn request_json<T: serde::Serialize>(
+    req_tx: &mpsc::Sender<StatusRequest>,
+    make_req: impl FnOnce(oneshot::Sender<T>) -> StatusRequest,
+) -> Option<String> {
+    let (tx, rx) = oneshot::channel();
+    req_tx.send(make_req(tx)).await.ok()?;
+    serde_json::to_string(&rx.await.ok()?).ok()
+}
+
 async fn handle_client(stream: UnixStream, req_tx: mpsc::Sender<StatusRequest>) {
     let (reader, mut writer) = stream.into_split();
-    let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
-    if buf_reader.read_line(&mut line).await.is_err() {
+    if BufReader::new(reader).read_line(&mut line).await.is_err() {
         return;
     }
     let response_json = if line.trim() == "audit" {
-        let (tx, rx) = oneshot::channel();
-        if req_tx.send(StatusRequest::AuditContext(tx)).await.is_err() {
-            return;
-        }
-        let Ok(ctx) = rx.await else {
-            return;
-        };
-        serde_json::to_string(&ctx).ok()
+        request_json(&req_tx, StatusRequest::AuditContext).await
     } else {
-        let (tx, rx) = oneshot::channel();
-        if req_tx.send(StatusRequest::Status(tx)).await.is_err() {
-            return;
-        }
-        let Ok(status) = rx.await else {
-            return;
-        };
-        serde_json::to_string(&status).ok()
+        request_json(&req_tx, StatusRequest::Status).await
     };
     if let Some(mut body) = response_json {
         body.push('\n');
@@ -277,7 +257,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let sock_path = tmp.path().join("notify.sock");
         let receiver = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
-        sd_notify_to(sock_path.to_str().unwrap(), "READY=1\nSTATUS=ok").unwrap();
+        sd_notify_to(&sock_path, "READY=1\nSTATUS=ok").unwrap();
         let mut buf = [0u8; 64];
         let len = receiver.recv(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"READY=1\nSTATUS=ok");
@@ -310,9 +290,7 @@ mod tests {
                                 ignore: 10,
                                 log_watch: 2,
                                 escalate: 1,
-                                suppressed_benign: 0,
-                                suppressed_inflight: 0,
-                                errors: 0,
+                                ..Tier1Counts::default()
                             },
                             active_alerts: vec!["fp_1".to_owned()],
                             active_clearances: vec!["fridge ok".to_owned()],
