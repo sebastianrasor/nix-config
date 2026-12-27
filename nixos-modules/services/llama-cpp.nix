@@ -33,7 +33,7 @@ in
 
     ctxSize = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 16384;
+      default = 24576;
       description = "Context window size in tokens.";
     };
 
@@ -55,13 +55,16 @@ in
         ctx-size = cfg.ctxSize;
         no-mmproj = true;
         fit = "on";
-        fit-target = 2560;
+        fit-target = 1536;
         flash-attn = "on";
         jinja = true;
         reasoning = "off";
         reasoning-format = "deepseek";
-        cache-ram = 2048;
-        parallel = 2;
+        cache-type-k = "q8_0";
+        cache-type-v = "q8_0";
+        cache-ram = 8192;
+        no-cache-idle-slots = true;
+        parallel = 3;
         temp = 1.0;
         top-k = 64;
         top-p = 0.95;
