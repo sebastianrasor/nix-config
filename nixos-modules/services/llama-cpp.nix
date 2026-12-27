@@ -33,7 +33,7 @@ in
 
     ctxSize = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 24576;
+      default = 16384;
       description = "Context window size in tokens.";
     };
 
