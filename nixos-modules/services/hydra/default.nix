@@ -12,12 +12,22 @@ let
   ghDeploymentsUrl = "https://api.github.com/repos/sebastianrasor/nix-config/deployments";
   ghHeaders = config.sops.templates."hydra/github-headers".path;
 
+  allowedSignersFile = pkgs.writeText "hydra-allowed-signers" (
+    lib.concatMapStringsSep "\n" (
+      key: ''sebastian@${constants.domain} namespaces="git" ${key}''
+    ) constants.sshPublicKeys
+    + "\n"
+  );
+
   notifyDeploy = pkgs.writeShellApplication {
     name = "hydra-notify-deploy";
     runtimeInputs = [
+      pkgs.coreutils
       pkgs.curl
+      pkgs.git
       pkgs.jq
       pkgs.natscli
+      pkgs.openssh
     ];
     text = ''
       put_config() {
@@ -51,6 +61,36 @@ let
           "${hydraApi}/eval/$eval_id" \
           | jq -r '(.flake // "" | try capture("(?<rev>[0-9a-f]{40})").rev) // empty'
       ) || rev=""
+
+      ${lib.optionalString cfg.verifyDeploySignature ''
+        if [ -z "$rev" ]; then
+          echo "Refusing to deploy: could not resolve commit SHA for evaluation $eval_id" >&2
+          exit 1
+        fi
+        verify_dir="$(mktemp -d)"
+        trap 'rm -rf "$verify_dir"' EXIT
+        GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git init --bare -q "$verify_dir"
+        fetched=0
+        for _ in 1 2 3; do
+          if GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -C "$verify_dir" \
+            fetch -q --depth=1 --filter=blob:none --no-tags \
+            "https://github.com/${cfg.autoMerge.repo}.git" "$rev"; then
+            fetched=1
+            break
+          fi
+          sleep 2
+        done
+        if [ "$fetched" -ne 1 ]; then
+          echo "Refusing to deploy commit $rev: failed to fetch commit for signature verification" >&2
+          exit 1
+        fi
+        if ! GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -C "$verify_dir" \
+          -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=${allowedSignersFile}" \
+          verify-commit "$rev"; then
+          echo "Refusing to deploy commit $rev: missing or untrusted SSH signature" >&2
+          exit 1
+        fi
+      ''}
 
       builds_json=$(
         curl --retry 5 --retry-connrefused -fsSL -H "Accept: application/json" \
@@ -129,6 +169,64 @@ in
 {
   options.sebastianrasor.hydra = {
     enable = lib.mkEnableOption "hydra";
+
+    verifyDeploySignature = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Verify commits on main against constants.sshPublicKeys before deploying.";
+    };
+
+    autoMerge = {
+      enable = lib.mkEnableOption "automatic fast-forward of YubiKey-signed single-commit PRs after Hydra required checks pass";
+
+      repo = lib.mkOption {
+        type = lib.types.str;
+        default = "sebastianrasor/nix-config";
+        description = "GitHub repository in owner/name format.";
+      };
+
+      baseBranch = lib.mkOption {
+        type = lib.types.str;
+        default = "main";
+        description = "Target base branch to fast-forward.";
+      };
+
+      requiredContext = lib.mkOption {
+        type = lib.types.str;
+        default = "ci/hydra:required";
+        description = "GitHub commit status context that must be success before auto-merging.";
+      };
+
+      pollIntervalSeconds = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 20;
+        description = "Seconds between GitHub PR poll cycles.";
+      };
+
+      githubAppDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/hydra/github-app";
+        description = "Directory containing app-id, installation-id, and private-key.pem for the merger GitHub App.";
+      };
+
+      appId = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional GitHub App ID override.";
+      };
+
+      installationId = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional GitHub App installation ID override.";
+      };
+
+      privateKeyFile = lib.mkOption {
+        type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
+        default = null;
+        description = "Optional path to the merger GitHub App private key PEM file.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -193,7 +291,12 @@ in
       };
     };
 
-    systemd.services = {
+    systemd = {
+      tmpfiles.rules =
+        lib.optional (cfg.autoMerge.enable && cfg.autoMerge.privateKeyFile == null)
+          "d ${cfg.autoMerge.githubAppDir} 0700 hydra hydra -";
+
+      services = {
       hydra-init = {
         stopIfChanged = false;
         unitConfig.RequiresMountsFor = [ "/var/lib/hydra" ];
@@ -267,6 +370,54 @@ in
           RestartSec = "5s";
         };
       };
+
+      hydra-auto-merge = lib.mkIf cfg.autoMerge.enable {
+        description = "Auto-fast-forward YubiKey-signed single-commit PRs after Hydra CI passes";
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        wantedBy = [ "multi-user.target" ];
+        unitConfig = {
+          RequiresMountsFor = [ "/var/lib/hydra" ];
+          StartLimitIntervalSec = 0;
+        };
+
+        serviceConfig = {
+          User = "hydra";
+          Group = "hydra";
+          Restart = "always";
+          RestartSec = "10s";
+          ExecStart = lib.escapeShellArgs (
+            [
+              (lib.getExe pkgs.hydra-auto-merge)
+              "--repo"
+              cfg.autoMerge.repo
+              "--base"
+              cfg.autoMerge.baseBranch
+              "--required-context"
+              cfg.autoMerge.requiredContext
+              "--allowed-signers"
+              "${allowedSignersFile}"
+              "--poll-interval"
+              (toString cfg.autoMerge.pollIntervalSeconds)
+              "--github-app-dir"
+              cfg.autoMerge.githubAppDir
+            ]
+            ++ lib.optionals (cfg.autoMerge.appId != null) [
+              "--app-id"
+              cfg.autoMerge.appId
+            ]
+            ++ lib.optionals (cfg.autoMerge.installationId != null) [
+              "--installation-id"
+              cfg.autoMerge.installationId
+            ]
+            ++ lib.optionals (cfg.autoMerge.privateKeyFile != null) [
+              "--private-key"
+              "${cfg.autoMerge.privateKeyFile}"
+            ]
+          );
+        };
+      };
+    };
     };
 
     sebastianrasor = {

@@ -34,6 +34,7 @@
           ports = [ config.sebastianrasor.llama-cpp.port ];
         }
       ];
+      githubApp.enable = true;
       haMonitor = {
         enable = true;
         haBaseUrl = "https://homeassistant.ts.${constants.domain}";
@@ -45,7 +46,10 @@
     harmonia.enable = true;
     headscale.enable = true;
     homebox.enable = true;
-    hydra.enable = true;
+    hydra = {
+      enable = true;
+      autoMerge.enable = true;
+    };
     immich.enable = true;
     intel-arc.enable = true;
     jellyfin.enable = true;

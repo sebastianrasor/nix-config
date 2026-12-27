@@ -1,3 +1,6 @@
+[aliases]
+sign-pr = ["util", "exec", "--", "jj-sign-pr"]
+
 [revsets]
 git-sign-on-push = "~signed() & mine()"
 
@@ -5,6 +8,9 @@ git-sign-on-push = "~signed() & mine()"
 backend = "ssh"
 behavior = "drop"
 key = "~/.ssh/id_ed25519_sk.pub"
+
+[ui]
+default-command = "log"
 
 [user]
 email = "git@rasor.us"
