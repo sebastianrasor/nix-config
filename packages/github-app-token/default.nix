@@ -1,44 +1,61 @@
 {
-  lib,
+  cargo,
+  craneLib,
   openssl,
-  python3Packages,
+  rustc,
+  writeShellApplication,
 }:
-python3Packages.buildPythonApplication {
-  pname = "github-app-token";
-  version = "0.1.0";
-  pyproject = true;
+let
+  src = craneLib.cleanCargoSource ./.;
 
-  src = lib.fileset.toSource {
-    root = ./.;
-    fileset = lib.fileset.unions [
-      ./pyproject.toml
-      ./src
-      ./tests
+  cargoArtifacts = craneLib.buildDepsOnly {
+    inherit src;
+    strictDeps = true;
+  };
+
+  packageArgs = {
+    inherit src cargoArtifacts;
+    strictDeps = true;
+    nativeCheckInputs = [ openssl ];
+  };
+
+  updateScript = writeShellApplication {
+    name = "update-github-app-token";
+    runtimeInputs = [
+      cargo
+      rustc
     ];
+    text = ''
+      manifest="packages/github-app-token/Cargo.toml"
+      if [ ! -f "$manifest" ]; then
+        echo "Run from the repository root containing $manifest" >&2
+        exit 1
+      fi
+
+      cargo update --manifest-path "$manifest"
+    '';
   };
+in
+craneLib.buildPackage (
+  packageArgs
+  // {
+    passthru = {
+      inherit updateScript;
+      checks = {
+        clippy = craneLib.cargoClippy (
+          packageArgs
+          // {
+            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+          }
+        );
+        rustfmt = craneLib.cargoFmt { inherit src; };
+      };
+    };
 
-  build-system = [ python3Packages.setuptools ];
-
-  nativeBuildInputs = [ openssl ];
-
-  makeWrapperArgs = [
-    "--prefix"
-    "PATH"
-    ":"
-    (lib.makeBinPath [ openssl ])
-  ];
-
-  doCheck = true;
-
-  checkPhase = ''
-    runHook preCheck
-    python3 -m unittest discover -s tests -v
-    runHook postCheck
-  '';
-
-  meta = {
-    description = "Mint and cache short-lived GitHub App installation tokens";
-    mainProgram = "github-app-token";
-    platforms = [ "x86_64-linux" ];
-  };
-}
+    meta = {
+      description = "Mint and cache short-lived GitHub App installation tokens";
+      mainProgram = "github-app-token";
+      platforms = [ "x86_64-linux" ];
+    };
+  }
+)

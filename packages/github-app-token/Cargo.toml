@@ -1,0 +1,33 @@
+[package]
+name = "github-app-token"
+version = "0.1.0"
+edition = "2024"
+description = "Mint and cache short-lived GitHub App installation tokens"
+publish = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = "warn"
+nursery = "warn"
+
+[dependencies]
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+jiff = { version = "1", default-features = false, features = ["std"] }
+pem = "4"
+ring = "0.17"
+rustix = { version = "1", features = ["process"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
