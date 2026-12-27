@@ -4,78 +4,328 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const DEFAULT_WORKSPACE_ROOT: &str = "/var/lib/antigravity/home/workspace";
-pub const DEFAULT_STALE_SECONDS: f64 = 1800.0;
+/// Default idle timeout before a *clean* leased slot may be reclaimed by another session (30 min).
+pub const DEFAULT_STALE_TIMEOUT: Duration = Duration::from_mins(30);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Lease {
-    pub repo: String,
-    pub slot: u32,
-    pub workspace_name: String,
-    pub path: String,
-    pub conversation_id: String,
-    pub claimed_at: f64,
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Structured error returned by workspace pool operations.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PoolError {
+    #[error("invalid repository name: {0:?}")]
+    InvalidRepoName(String),
+
+    #[error("invalid conversation id: {0:?}")]
+    InvalidConversationId(String),
+
+    #[error("not a canonical jj repository: {}", .0.display())]
+    NotCanonicalRepo(PathBuf),
+
+    #[error(
+        "refusing to release dirty workspace {} (state={state}); park @ on main@origin (`jj --no-pager new main@origin`) first or pass --force",
+        path.display()
+    )]
+    DirtyWorkspace {
+        path: PathBuf,
+        state: WorkspaceState,
+    },
+
+    #[error("jj command `{args}` failed: {detail}")]
+    JjCommandFailed { args: String, detail: String },
+
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("{context}: {source}")]
+    Json {
+        context: String,
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SlotStatus {
-    pub slot: u32,
-    pub workspace_name: String,
-    pub path: String,
-    pub state: String,
-    pub conversation_id: Option<String>,
-    pub claimed_at: Option<f64>,
-    pub stale: bool,
+/// Validated canonical repository directory name (single non-hidden path component).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RepoName(String);
+
+impl RepoName {
+    /// Validate and construct a `RepoName`.
+    ///
+    /// # Errors
+    /// Returns [`PoolError::InvalidRepoName`] if the name is empty, starts with `.`,
+    /// contains path separators or NUL/control characters, or is `.`/`..`.
+    pub fn parse(raw: impl Into<String>) -> Result<Self, PoolError> {
+        let s = raw.into();
+        let valid = !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.starts_with('.')
+            && !s.contains('/')
+            && !s.contains('\\')
+            && s.bytes().all(|b| !b.is_ascii_control());
+        if !valid {
+            return Err(PoolError::InvalidRepoName(s));
+        }
+        Ok(Self(s))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RepoStatus {
-    pub canonical_path: String,
-    pub slots: Vec<SlotStatus>,
+impl AsRef<str> for RepoName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PoolStatusReport {
-    pub root: String,
-    pub repos: BTreeMap<String, RepoStatus>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PoolConfig {
-    pub root: PathBuf,
-    pub state_dir: PathBuf,
-    pub brain_dir: PathBuf,
-    pub stale_seconds: f64,
-}
-
-#[derive(Debug)]
-pub struct PoolError(String);
-
-impl fmt::Display for PoolError {
+impl fmt::Display for RepoName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for PoolError {}
+impl FromStr for RepoName {
+    type Err = PoolError;
 
-impl PoolError {
-    fn new(msg: impl Into<String>) -> Self {
-        Self(msg.into())
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
+}
+
+impl TryFrom<String> for RepoName {
+    type Error = PoolError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<RepoName> for String {
+    fn from(value: RepoName) -> Self {
+        value.0
+    }
+}
+
+/// Validated Antigravity conversation identifier safe for use as a single filename segment.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ConversationId(String);
+
+impl ConversationId {
+    /// Validate and construct a `ConversationId`.
+    ///
+    /// Only ASCII alphanumeric characters plus `-`, `_`, and `.` are permitted, and
+    /// `.` / `..` / leading `.` are rejected to prevent path traversal.
+    ///
+    /// # Errors
+    /// Returns [`PoolError::InvalidConversationId`] if validation fails.
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, PoolError> {
+        let trimmed = raw.as_ref().trim();
+        let valid = !trimmed.is_empty()
+            && trimmed != "."
+            && trimmed != ".."
+            && !trimmed.starts_with('.')
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid {
+            return Err(PoolError::InvalidConversationId(raw.as_ref().to_owned()));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Up to 8 leading characters for compact human-readable display.
+    #[must_use]
+    pub fn short(&self) -> &str {
+        // Safe: `ConversationId` guarantees ASCII bytes only.
+        &self.0[..self.0.len().min(8)]
+    }
+}
+
+impl AsRef<str> for ConversationId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ConversationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for ConversationId {
+    type Err = PoolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for ConversationId {
+    type Error = PoolError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<ConversationId> for String {
+    fn from(value: ConversationId) -> Self {
+        value.0
+    }
+}
+
+/// Working-copy state of a pooled `jj` workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceState {
+    Clean,
+    Dirty,
+    Broken,
+}
+
+impl WorkspaceState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Dirty => "dirty",
+            Self::Broken => "broken",
+        }
+    }
+}
+
+impl fmt::Display for WorkspaceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Policy controlling when [`WorkspacePool::release`] permits freeing a leased slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseMode {
+    /// Release only when `@` is empty and undescribed; error if dirty.
+    IfClean,
+    /// Release only when `@` is empty, undescribed, and all parents are immutable; silently keep otherwise.
+    IfParked,
+    /// Release unconditionally, even if `@` has uncommitted edits or a description.
+    Force,
+}
+
+/// Deserialize a Unix timestamp accepting either integer or legacy floating-point seconds.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Legacy float Unix timestamps are clamped to non-negative finite seconds before truncating to u64."
+)]
+fn deserialize_unix_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum IntOrFloat {
+        Int(u64),
+        Float(f64),
+    }
+
+    match IntOrFloat::deserialize(deserializer)? {
+        IntOrFloat::Int(v) => Ok(v),
+        IntOrFloat::Float(v) if v.is_finite() && v >= 0.0 => Ok(v.trunc() as u64),
+        IntOrFloat::Float(_) => Err(serde::de::Error::custom(
+            "timestamp must be a non-negative finite number",
+        )),
+    }
+}
+
+/// Persisted lease record stored at `<state_dir>/leases/<repo>/slot-<N>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub repo: RepoName,
+    pub slot: NonZeroU32,
+    pub workspace_name: String,
+    pub path: PathBuf,
+    pub conversation_id: ConversationId,
+    #[serde(deserialize_with = "deserialize_unix_secs")]
+    pub claimed_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SlotStatus {
+    pub slot: NonZeroU32,
+    pub workspace_name: String,
+    pub path: PathBuf,
+    pub state: WorkspaceState,
+    pub conversation_id: Option<ConversationId>,
+    pub claimed_at: Option<u64>,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoStatus {
+    pub canonical_path: PathBuf,
+    pub slots: Vec<SlotStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolStatusReport {
+    pub root: PathBuf,
+    pub repos: BTreeMap<RepoName, RepoStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolConfig {
+    root: PathBuf,
+    state_dir: PathBuf,
+    brain_dir: PathBuf,
+    stale_timeout: Duration,
 }
 
 impl PoolConfig {
     #[must_use]
+    pub fn new(
+        root: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+        brain_dir: impl Into<PathBuf>,
+        stale_timeout: Duration,
+    ) -> Self {
+        Self {
+            root: normalize_path(&root.into()),
+            state_dir: normalize_path(&state_dir.into()),
+            brain_dir: normalize_path(&brain_dir.into()),
+            stale_timeout,
+        }
+    }
+
+    #[must_use]
     pub fn from_env() -> Self {
-        let home = env::var_os("HOME")
-            .map_or_else(|| PathBuf::from("/var/lib/antigravity/home"), PathBuf::from);
+        let home = home_dir();
 
         let root_raw = env::var_os("AGY_WS_ROOT")
             .map_or_else(|| PathBuf::from(DEFAULT_WORKSPACE_ROOT), PathBuf::from);
@@ -89,18 +339,37 @@ impl PoolConfig {
             .map_or_else(|| home.join(".gemini/antigravity-cli/brain"), PathBuf::from);
         let brain_dir = normalize_path(&expand_tilde(&brain_raw, &home));
 
-        let stale_seconds = env::var("AGY_WS_STALE_SECONDS")
+        let stale_timeout = env::var("AGY_WS_STALE_SECONDS")
             .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(DEFAULT_STALE_SECONDS);
+            .and_then(|s| s.parse::<u64>().ok())
+            .map_or(DEFAULT_STALE_TIMEOUT, Duration::from_secs);
 
         Self {
             root,
             state_dir,
             brain_dir,
-            stale_seconds,
+            stale_timeout,
         }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    #[must_use]
+    pub fn brain_dir(&self) -> &Path {
+        &self.brain_dir
+    }
+
+    #[must_use]
+    pub const fn stale_timeout(&self) -> Duration {
+        self.stale_timeout
     }
 
     #[must_use]
@@ -109,36 +378,484 @@ impl PoolConfig {
     }
 
     #[must_use]
-    pub fn repo_dir(&self, repo: &str) -> PathBuf {
-        self.root.join(repo)
+    pub fn repo_dir(&self, repo: &RepoName) -> PathBuf {
+        self.root.join(repo.as_str())
     }
 
     #[must_use]
-    pub fn repo_worktrees_dir(&self, repo: &str) -> PathBuf {
-        self.worktrees_dir().join(repo)
+    pub fn repo_worktrees_dir(&self, repo: &RepoName) -> PathBuf {
+        self.worktrees_dir().join(repo.as_str())
     }
 
     #[must_use]
-    pub fn lease_dir(&self, repo: &str) -> PathBuf {
-        self.state_dir.join("leases").join(repo)
+    pub fn lease_dir(&self, repo: &RepoName) -> PathBuf {
+        self.state_dir.join("leases").join(repo.as_str())
     }
 
     #[must_use]
-    pub fn lease_file(&self, repo: &str, slot: u32) -> PathBuf {
+    pub fn lease_file(&self, repo: &RepoName, slot: NonZeroU32) -> PathBuf {
         self.lease_dir(repo).join(format!("slot-{slot}.json"))
     }
 
     #[must_use]
-    pub fn lock_file(&self, repo: &str) -> PathBuf {
-        self.state_dir.join("locks").join(format!("{repo}.flock"))
+    pub fn lock_file(&self, repo: &RepoName) -> PathBuf {
+        self.state_dir
+            .join("locks")
+            .join(format!("{}.flock", repo.as_str()))
+    }
+}
+
+/// Manages pooled Jujutsu workspaces and conversation leases under a [`PoolConfig`].
+#[derive(Debug, Clone)]
+pub struct WorkspacePool {
+    config: PoolConfig,
+}
+
+impl WorkspacePool {
+    #[must_use]
+    pub const fn new(config: PoolConfig) -> Self {
+        Self { config }
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &PoolConfig {
+        &self.config
+    }
+
+    /// Return sorted names of canonical `jj` repositories directly under the workspace root.
+    #[must_use]
+    pub fn discover_repos(&self) -> Vec<RepoName> {
+        let Ok(entries) = fs::read_dir(self.config.root()) else {
+            return Vec::new();
+        };
+        let mut repos = Vec::new();
+        for entry in entries.flatten() {
+            let Some(name_str) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            let Ok(repo) = RepoName::parse(name_str) else {
+                continue;
+            };
+            if is_canonical_jj_repo(&entry.path()) {
+                repos.push(repo);
+            }
+        }
+        repos.sort();
+        repos
+    }
+
+    /// List active lease files, optionally scoped to a single repository.
+    #[must_use]
+    pub fn leases(&self, repo: Option<&RepoName>) -> Vec<Lease> {
+        let leases_root = self.config.state_dir().join("leases");
+        if !leases_root.is_dir() {
+            return Vec::new();
+        }
+        let repo_dirs: Vec<PathBuf> = repo.map_or_else(
+            || {
+                let mut dirs: Vec<PathBuf> = fs::read_dir(&leases_root)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                dirs
+            },
+            |r| vec![leases_root.join(r.as_str())],
+        );
+
+        let mut result = Vec::new();
+        for dir in repo_dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("slot-"))
+                        && p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                })
+                .collect();
+            paths.sort();
+            for p in paths {
+                if let Some(lease) = read_lease(&p) {
+                    result.push(lease);
+                }
+            }
+        }
+        result
+    }
+
+    /// List all leases currently owned by `conv_id`.
+    #[must_use]
+    pub fn leases_for(&self, conv_id: &ConversationId) -> Vec<Lease> {
+        self.leases(None)
+            .into_iter()
+            .filter(|l| &l.conversation_id == conv_id)
+            .collect()
+    }
+
+    /// Claim an isolated `jj` workspace for `(repo, conv_id)` using the current wall clock.
+    ///
+    /// # Errors
+    /// Returns an error if `repo` is not a canonical `jj` repository, locking/I/O fails,
+    /// or `jj workspace add` fails.
+    pub fn claim(&self, repo: &RepoName, conv_id: &ConversationId) -> Result<Lease, PoolError> {
+        self.claim_at(repo, conv_id, SystemTime::now())
+    }
+
+    /// Deterministic variant of [`Self::claim`] accepting an explicit timestamp for testing.
+    ///
+    /// # Errors
+    /// Returns an error if `repo` is not a canonical `jj` repository, locking/I/O fails,
+    /// or `jj workspace add` fails.
+    pub fn claim_at(
+        &self,
+        repo: &RepoName,
+        conv_id: &ConversationId,
+        now: SystemTime,
+    ) -> Result<Lease, PoolError> {
+        let now_secs = system_time_to_unix_secs(now);
+        let repo_dir = self.config.repo_dir(repo);
+        if !is_canonical_jj_repo(&repo_dir) {
+            return Err(PoolError::NotCanonicalRepo(repo_dir));
+        }
+
+        let _guard = acquire_repo_lock(&self.config, repo)?;
+        let existing_slots = list_existing_slots(&self.config, repo);
+        let mut leases_by_slot = self.load_and_gc_leases(repo);
+
+        // 1. Idempotency: return existing valid lease for this conversation.
+        let existing_owned = leases_by_slot
+            .iter()
+            .find(|(_, l)| &l.conversation_id == conv_id)
+            .map(|(slot, _)| *slot);
+        if let Some(slot_num) = existing_owned
+            && let Some(mut lease) = leases_by_slot.remove(&slot_num)
+        {
+            lease.claimed_at = now_secs;
+            atomic_write_json(&self.config.lease_file(repo, slot_num), &lease)?;
+            return Ok(lease);
+        }
+
+        // 2. Reuse lowest-numbered clean slot that is unleased or has a stale lease.
+        for (slot_num, slot_path) in &existing_slots {
+            if let Some(lease) = leases_by_slot.get(slot_num)
+                && !self.is_lease_stale(lease, now_secs)
+            {
+                continue;
+            }
+            if workspace_state(slot_path, true) != WorkspaceState::Clean {
+                continue;
+            }
+            let new_lease = Lease {
+                repo: repo.clone(),
+                slot: *slot_num,
+                workspace_name: format!("agy-{repo}-{slot_num}"),
+                path: slot_path.clone(),
+                conversation_id: conv_id.clone(),
+                claimed_at: now_secs,
+            };
+            atomic_write_json(&self.config.lease_file(repo, *slot_num), &new_lease)?;
+            return Ok(new_lease);
+        }
+
+        // 3. Auto-grow: create a new pooled workspace slot.
+        let mut used_nums: BTreeSet<u32> = existing_slots.iter().map(|(n, _)| n.get()).collect();
+        used_nums.extend(leases_by_slot.keys().map(|n| n.get()));
+        self.create_new_slot(repo, conv_id, now_secs, &repo_dir, &used_nums)
+    }
+
+    /// Release the lease held by `(repo, conv_id)` according to `mode`.
+    ///
+    /// # Errors
+    /// Returns [`PoolError::DirtyWorkspace`] when `mode == ReleaseMode::IfClean` and the
+    /// workspace is not clean, or [`PoolError::Io`] on lock failure.
+    pub fn release(
+        &self,
+        repo: &RepoName,
+        conv_id: &ConversationId,
+        mode: ReleaseMode,
+    ) -> Result<bool, PoolError> {
+        let _guard = acquire_repo_lock(&self.config, repo)?;
+        let mut released = false;
+        for lease in self.leases(Some(repo)) {
+            if &lease.conversation_id != conv_id {
+                continue;
+            }
+            if lease.path.is_dir() && lease.path.join(".jj").exists() {
+                match mode {
+                    ReleaseMode::IfParked => {
+                        if !is_workspace_parked(&lease.path) {
+                            continue;
+                        }
+                    }
+                    ReleaseMode::IfClean => {
+                        let state = workspace_state(&lease.path, false);
+                        if state != WorkspaceState::Clean {
+                            return Err(PoolError::DirtyWorkspace {
+                                path: lease.path,
+                                state,
+                            });
+                        }
+                    }
+                    ReleaseMode::Force => {}
+                }
+            }
+            let _ = fs::remove_file(self.config.lease_file(repo, lease.slot));
+            released = true;
+        }
+        Ok(released)
+    }
+
+    /// Auto-release every lease owned by `conv_id` whose `@` is cleanly parked on an immutable parent.
+    #[must_use]
+    pub fn release_parked_for(&self, conv_id: &ConversationId) -> Vec<Lease> {
+        let mut released = Vec::new();
+        for lease in self.leases_for(conv_id) {
+            if self
+                .release(&lease.repo, conv_id, ReleaseMode::IfParked)
+                .unwrap_or(false)
+            {
+                released.push(lease);
+            }
+        }
+        released
+    }
+
+    /// Snapshot current pool status using the current wall clock.
+    #[must_use]
+    pub fn status(&self) -> PoolStatusReport {
+        self.status_at(SystemTime::now())
+    }
+
+    /// Deterministic variant of [`Self::status`] accepting an explicit timestamp for testing.
+    #[must_use]
+    pub fn status_at(&self, now: SystemTime) -> PoolStatusReport {
+        let now_secs = system_time_to_unix_secs(now);
+        let mut all_repos: BTreeSet<RepoName> = self.discover_repos().into_iter().collect();
+        for lease in self.leases(None) {
+            all_repos.insert(lease.repo);
+        }
+
+        let mut repos = BTreeMap::new();
+        for repo in all_repos {
+            let leases_by_slot: BTreeMap<NonZeroU32, Lease> = self
+                .leases(Some(&repo))
+                .into_iter()
+                .map(|l| (l.slot, l))
+                .collect();
+            let slots = list_existing_slots(&self.config, &repo)
+                .into_iter()
+                .map(|(slot_num, slot_path)| {
+                    let lease = leases_by_slot.get(&slot_num);
+                    let state = workspace_state(&slot_path, false);
+                    SlotStatus {
+                        slot: slot_num,
+                        workspace_name: format!("agy-{repo}-{slot_num}"),
+                        path: slot_path,
+                        state,
+                        conversation_id: lease.map(|l| l.conversation_id.clone()),
+                        claimed_at: lease.map(|l| l.claimed_at),
+                        stale: lease.is_some_and(|l| self.is_lease_stale(l, now_secs)),
+                    }
+                })
+                .collect();
+            repos.insert(
+                repo.clone(),
+                RepoStatus {
+                    canonical_path: self.config.repo_dir(&repo),
+                    slots,
+                },
+            );
+        }
+
+        PoolStatusReport {
+            root: self.config.root().to_path_buf(),
+            repos,
+        }
+    }
+
+    /// Forget and remove excess clean, unleased (or stale) slots beyond `keep` per repo.
+    ///
+    /// # Errors
+    /// Returns [`PoolError::Io`] if locking fails.
+    pub fn prune(&self, repo: Option<&RepoName>, keep: usize) -> Result<Vec<PathBuf>, PoolError> {
+        self.prune_at(repo, keep, SystemTime::now())
+    }
+
+    /// Deterministic variant of [`Self::prune`] accepting an explicit timestamp for testing.
+    ///
+    /// # Errors
+    /// Returns [`PoolError::Io`] if locking fails.
+    pub fn prune_at(
+        &self,
+        repo: Option<&RepoName>,
+        keep: usize,
+        now: SystemTime,
+    ) -> Result<Vec<PathBuf>, PoolError> {
+        let now_secs = system_time_to_unix_secs(now);
+        let repos: Vec<RepoName> = repo.map_or_else(|| self.discover_repos(), |r| vec![r.clone()]);
+        let mut removed = Vec::new();
+
+        for rname in repos {
+            let repo_dir = self.config.repo_dir(&rname);
+            if !is_canonical_jj_repo(&repo_dir) {
+                continue;
+            }
+            let _guard = acquire_repo_lock(&self.config, &rname)?;
+            let leases_by_slot = self.load_and_gc_leases(&rname);
+            let mut reclaimable = Vec::new();
+            for (slot_num, slot_path) in list_existing_slots(&self.config, &rname) {
+                if let Some(lease) = leases_by_slot.get(&slot_num)
+                    && !self.is_lease_stale(lease, now_secs)
+                {
+                    continue;
+                }
+                if workspace_state(&slot_path, false) != WorkspaceState::Clean {
+                    continue;
+                }
+                reclaimable.push((slot_num, slot_path));
+            }
+            for (slot_num, slot_path) in reclaimable.into_iter().skip(keep) {
+                let ws_name = format!("agy-{rname}-{slot_num}");
+                let _ = run_jj(&["workspace", "forget", &ws_name], &repo_dir);
+                let _ = fs::remove_file(self.config.lease_file(&rname, slot_num));
+                let _ = fs::remove_dir_all(&slot_path);
+                removed.push(slot_path);
+            }
+        }
+
+        Ok(removed)
+    }
+
+    /// Load leases for `repo` (under repo lock) and delete orphan lease files whose
+    /// backing slot directory no longer exists.
+    fn load_and_gc_leases(&self, repo: &RepoName) -> BTreeMap<NonZeroU32, Lease> {
+        let mut map = BTreeMap::new();
+        for lease in self.leases(Some(repo)) {
+            if lease.path.is_dir() && lease.path.join(".jj").exists() {
+                map.insert(lease.slot, lease);
+            } else {
+                let _ = fs::remove_file(self.config.lease_file(repo, lease.slot));
+            }
+        }
+        map
+    }
+
+    fn owner_last_activity(&self, lease: &Lease) -> u64 {
+        let mut latest = lease.claimed_at;
+        let mut candidates = vec![
+            self.config
+                .brain_dir()
+                .join(lease.conversation_id.as_str())
+                .join(".system_generated/logs/transcript.jsonl"),
+        ];
+        if let Some(gemini_dir) = self.config.brain_dir().parent().and_then(Path::parent) {
+            candidates.push(
+                gemini_dir
+                    .join("antigravity/brain")
+                    .join(lease.conversation_id.as_str())
+                    .join(".system_generated/logs/transcript.jsonl"),
+            );
+        }
+        for path in candidates {
+            if let Ok(meta) = fs::metadata(&path)
+                && let Ok(modified) = meta.modified()
+            {
+                latest = latest.max(system_time_to_unix_secs(modified));
+            }
+        }
+        latest
+    }
+
+    fn is_lease_stale(&self, lease: &Lease, now_secs: u64) -> bool {
+        now_secs.saturating_sub(self.owner_last_activity(lease))
+            > self.config.stale_timeout().as_secs()
+    }
+
+    fn create_new_slot(
+        &self,
+        repo: &RepoName,
+        conv_id: &ConversationId,
+        now_secs: u64,
+        repo_dir: &Path,
+        used_nums: &BTreeSet<u32>,
+    ) -> Result<Lease, PoolError> {
+        let registered = registered_jj_workspaces(repo_dir);
+        let mut next: u32 = 1;
+        while used_nums.contains(&next) || registered.contains(&format!("agy-{repo}-{next}")) {
+            next = next.checked_add(1).ok_or_else(|| PoolError::Io {
+                context: format!("exhausted slot numbers for {repo}"),
+                source: io::Error::other("slot counter overflow"),
+            })?;
+        }
+        let slot_num = NonZeroU32::new(next).expect("next starts at 1 and increments");
+        let ws_name = format!("agy-{repo}-{slot_num}");
+        let slot_path = self
+            .config
+            .repo_worktrees_dir(repo)
+            .join(format!("slot-{slot_num}"));
+        if let Some(parent) = slot_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| PoolError::Io {
+                context: format!("failed to create {}", parent.display()),
+                source,
+            })?;
+        }
+
+        let base_rev = resolve_base_revset(repo_dir);
+        let slot_path_str = slot_path.to_string_lossy();
+        let args = [
+            "workspace",
+            "add",
+            slot_path_str.as_ref(),
+            "--name",
+            &ws_name,
+            "-r",
+            base_rev,
+        ];
+        let out = run_jj(&args, repo_dir)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim().to_owned()
+            } else {
+                stderr.trim().to_owned()
+            };
+            return Err(PoolError::JjCommandFailed {
+                args: args.join(" "),
+                detail,
+            });
+        }
+
+        let new_lease = Lease {
+            repo: repo.clone(),
+            slot: slot_num,
+            workspace_name: ws_name,
+            path: slot_path,
+            conversation_id: conv_id.clone(),
+            claimed_at: now_secs,
+        };
+        atomic_write_json(&self.config.lease_file(repo, slot_num), &new_lease)?;
+        Ok(new_lease)
     }
 }
 
 #[must_use]
-pub fn now_unix_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+pub fn home_dir() -> PathBuf {
+    env::var_os("HOME").map_or_else(|| PathBuf::from("/var/lib/antigravity/home"), PathBuf::from)
+}
+
+#[must_use]
+pub fn system_time_to_unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 #[must_use]
@@ -176,7 +893,6 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     for seg in tail.into_iter().rev() {
         base.push(seg);
     }
-    // Lexically collapse any remaining `.` / `..` components.
     let mut out = PathBuf::new();
     for comp in base.components() {
         match comp {
@@ -191,36 +907,15 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 }
 
 #[must_use]
-pub fn parse_slot_dir_name(name: &str) -> Option<u32> {
+pub fn parse_slot_dir_name(name: &str) -> Option<NonZeroU32> {
     let rest = name.strip_prefix("slot-")?;
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    rest.parse::<u32>().ok().filter(|n| *n > 0)
+    rest.parse::<u32>().ok().and_then(NonZeroU32::new)
 }
 
-fn validate_repo_name(repo: &str) -> Result<&str, PoolError> {
-    if repo.is_empty()
-        || repo.contains('/')
-        || repo.contains('\\')
-        || repo == "."
-        || repo == ".."
-        || repo.starts_with('.')
-    {
-        return Err(PoolError::new(format!("invalid repository name: {repo:?}")));
-    }
-    Ok(repo)
-}
-
-fn validate_conv_id(conv_id: &str) -> Result<&str, PoolError> {
-    let trimmed = conv_id.trim();
-    if trimmed.is_empty() {
-        return Err(PoolError::new("conversation_id must not be empty"));
-    }
-    Ok(trimmed)
-}
-
-/// True when `path` is the primary (default) jj workspace of a repository.
+/// True when `path` is the primary (default) `jj` workspace of a repository.
 ///
 /// In Jujutsu, the primary workspace stores repo data in `.jj/repo/` (a directory),
 /// whereas secondary workspaces created by `jj workspace add` have `.jj/repo` as a file.
@@ -229,37 +924,58 @@ pub fn is_canonical_jj_repo(path: &Path) -> bool {
     path.is_dir() && path.join(".jj").join("repo").is_dir()
 }
 
+/// True when `@` is empty, undescribed, and all its parents are immutable.
 #[must_use]
-pub fn discover_canonical_repos(config: &PoolConfig) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(&config.root) else {
-        return Vec::new();
-    };
-    let mut repos = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str.starts_with('.') {
-            continue;
-        }
-        if is_canonical_jj_repo(&entry.path()) {
-            repos.push(name_str.to_owned());
-        }
+pub fn is_workspace_parked(slot_path: &Path) -> bool {
+    if !slot_path.join(".jj").exists() {
+        return false;
     }
-    repos.sort();
-    repos
+    let args = [
+        "log",
+        "-r",
+        "@",
+        "--no-graph",
+        "-T",
+        r#"if(empty && description == "" && parents.all(|p| p.immutable()), "parked", "active")"#,
+    ];
+    run_jj(&args, slot_path).is_ok_and(|out| {
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "parked"
+    })
+}
+
+/// Return a concise one-line status summary for a `jj` workspace, or `None` on error.
+#[must_use]
+pub fn compact_workspace_status(slot_path: &Path) -> Option<String> {
+    if !slot_path.join(".jj").exists() {
+        return None;
+    }
+    let args = [
+        "log",
+        "-r",
+        "@",
+        "--no-graph",
+        "-T",
+        r#"change_id.short(8) ++ " " ++ if(empty, "(empty)", "(modified)") ++ " " ++ if(description == "", "(no description)", description.first_line())"#,
+    ];
+    let out = run_jj(&args, slot_path).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 struct RepoLockGuard {
     _file: File,
 }
 
-fn acquire_repo_lock(config: &PoolConfig, repo: &str) -> Result<RepoLockGuard, PoolError> {
+fn acquire_repo_lock(config: &PoolConfig, repo: &RepoName) -> Result<RepoLockGuard, PoolError> {
     let lock_path = config.lock_file(repo);
     if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| PoolError::new(format!("failed to create lock dir: {e}")))?;
+        fs::create_dir_all(parent).map_err(|source| PoolError::Io {
+            context: format!("failed to create lock dir {}", parent.display()),
+            source,
+        })?;
     }
     let file = OpenOptions::new()
         .create(true)
@@ -267,25 +983,52 @@ fn acquire_repo_lock(config: &PoolConfig, repo: &str) -> Result<RepoLockGuard, P
         .read(true)
         .write(true)
         .open(&lock_path)
-        .map_err(|e| PoolError::new(format!("failed to open lock file: {e}")))?;
-    file.lock()
-        .map_err(|e| PoolError::new(format!("failed to lock {}: {e}", lock_path.display())))?;
+        .map_err(|source| PoolError::Io {
+            context: format!("failed to open lock file {}", lock_path.display()),
+            source,
+        })?;
+    file.lock().map_err(|source| PoolError::Io {
+        context: format!("failed to lock {}", lock_path.display()),
+        source,
+    })?;
     Ok(RepoLockGuard { _file: file })
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), PoolError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| PoolError::new(format!("failed to create {}: {e}", parent.display())))?;
+        fs::create_dir_all(parent).map_err(|source| PoolError::Io {
+            context: format!("failed to create {}", parent.display()),
+            source,
+        })?;
     }
-    let mut data = serde_json::to_string_pretty(value)
-        .map_err(|e| PoolError::new(format!("failed to serialize json: {e}")))?;
+    let mut data = serde_json::to_string_pretty(value).map_err(|source| PoolError::Json {
+        context: format!("failed to serialize {}", path.display()),
+        source,
+    })?;
     data.push('\n');
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, data)
-        .map_err(|e| PoolError::new(format!("failed to write {}: {e}", tmp.display())))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| PoolError::new(format!("failed to rename {}: {e}", path.display())))?;
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{seq}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("lease"),
+        std::process::id()
+    );
+    let tmp = path.with_file_name(tmp_name);
+
+    if let Err(source) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PoolError::Io {
+            context: format!("failed to write {}", tmp.display()),
+            source,
+        });
+    }
+    if let Err(source) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PoolError::Io {
+            context: format!("failed to rename {} -> {}", tmp.display(), path.display()),
+            source,
+        });
+    }
     Ok(())
 }
 
@@ -294,85 +1037,16 @@ fn read_lease(path: &Path) -> Option<Lease> {
     serde_json::from_str(&raw).ok()
 }
 
-#[must_use]
-pub fn list_leases(config: &PoolConfig, repo: Option<&str>) -> Vec<Lease> {
-    let leases_root = config.state_dir.join("leases");
-    if !leases_root.is_dir() {
-        return Vec::new();
-    }
-    let repo_dirs: Vec<PathBuf> = repo.map_or_else(
-        || {
-            let mut dirs: Vec<PathBuf> = fs::read_dir(&leases_root)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            dirs
-        },
-        |r| vec![leases_root.join(r)],
-    );
-
-    let mut result = Vec::new();
-    for dir in repo_dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("slot-"))
-                    && p.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-            })
-            .collect();
-        paths.sort();
-        for p in paths {
-            if let Some(lease) = read_lease(&p) {
-                result.push(lease);
-            }
-        }
-    }
-    result
-}
-
-#[must_use]
-pub fn leases_for_conversation(config: &PoolConfig, conv_id: &str) -> Vec<Lease> {
-    list_leases(config, None)
-        .into_iter()
-        .filter(|l| l.conversation_id == conv_id)
-        .collect()
-}
-
 fn run_jj(args: &[&str], cwd: &Path) -> Result<Output, PoolError> {
     Command::new("jj")
         .arg("--no-pager")
         .args(args)
         .current_dir(cwd)
         .output()
-        .map_err(|e| PoolError::new(format!("failed to execute jj: {e}")))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkspaceState {
-    Clean,
-    Dirty,
-    Broken,
-}
-
-impl WorkspaceState {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Clean => "clean",
-            Self::Dirty => "dirty",
-            Self::Broken => "broken",
-        }
-    }
+        .map_err(|source| PoolError::Io {
+            context: "failed to execute jj".to_owned(),
+            source,
+        })
 }
 
 fn workspace_state(slot_path: &Path, allow_update_stale: bool) -> WorkspaceState {
@@ -411,82 +1085,12 @@ fn workspace_state(slot_path: &Path, allow_update_stale: bool) -> WorkspaceState
     }
 }
 
-#[must_use]
-pub fn is_workspace_parked(slot_path: &Path) -> bool {
-    if !slot_path.join(".jj").exists() {
-        return false;
-    }
-    let args = [
-        "log",
-        "-r",
-        "@",
-        "--no-graph",
-        "-T",
-        r#"if(empty && description == "" && parents.all(|p| p.immutable()), "parked", "active")"#,
-    ];
-    run_jj(&args, slot_path).is_ok_and(|out| {
-        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "parked"
-    })
-}
-
-#[must_use]
-pub fn compact_workspace_status(slot_path: &Path) -> Option<String> {
-    if !slot_path.join(".jj").exists() {
-        return None;
-    }
-    let args = [
-        "log",
-        "-r",
-        "@",
-        "--no-graph",
-        "-T",
-        r#"change_id.short(8) ++ " " ++ if(empty, "(empty)", "(modified)") ++ " " ++ if(description == "", "(no description)", description.first_line())"#,
-    ];
-    let out = run_jj(&args, slot_path).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!text.is_empty()).then_some(text)
-}
-
-fn owner_last_activity(config: &PoolConfig, lease: &Lease) -> f64 {
-    let mut latest = lease.claimed_at;
-    let mut candidates = vec![
-        config
-            .brain_dir
-            .join(&lease.conversation_id)
-            .join(".system_generated/logs/transcript.jsonl"),
-    ];
-    if let Some(gemini_dir) = config.brain_dir.parent().and_then(Path::parent) {
-        candidates.push(
-            gemini_dir
-                .join("antigravity/brain")
-                .join(&lease.conversation_id)
-                .join(".system_generated/logs/transcript.jsonl"),
-        );
-    }
-    for path in candidates {
-        if let Ok(meta) = fs::metadata(&path)
-            && let Ok(modified) = meta.modified()
-            && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
-        {
-            latest = latest.max(dur.as_secs_f64());
-        }
-    }
-    latest
-}
-
-fn is_lease_stale(config: &PoolConfig, lease: &Lease, now: f64) -> bool {
-    (now - owner_last_activity(config, lease)) > config.stale_seconds
-}
-
-fn list_existing_slots(config: &PoolConfig, repo: &str) -> Vec<(u32, PathBuf)> {
+fn list_existing_slots(config: &PoolConfig, repo: &RepoName) -> Vec<(NonZeroU32, PathBuf)> {
     let wt_dir = config.repo_worktrees_dir(repo);
     let Ok(entries) = fs::read_dir(&wt_dir) else {
         return Vec::new();
     };
-    let mut slots: Vec<(u32, PathBuf)> = entries
+    let mut slots: Vec<(NonZeroU32, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
             let path = e.path();
@@ -528,292 +1132,4 @@ fn resolve_base_revset(repo_dir: &Path) -> &'static str {
         }
     }
     "@"
-}
-
-fn create_new_slot(
-    config: &PoolConfig,
-    repo: &str,
-    conv_id: &str,
-    now_ts: f64,
-    repo_dir: &Path,
-    used_nums: &BTreeSet<u32>,
-) -> Result<Lease, PoolError> {
-    let registered = registered_jj_workspaces(repo_dir);
-    let mut next_num: u32 = 1;
-    while used_nums.contains(&next_num) || registered.contains(&format!("agy-{repo}-{next_num}")) {
-        next_num += 1;
-    }
-
-    let ws_name = format!("agy-{repo}-{next_num}");
-    let slot_path = config
-        .repo_worktrees_dir(repo)
-        .join(format!("slot-{next_num}"));
-    if let Some(parent) = slot_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| PoolError::new(format!("failed to create {}: {e}", parent.display())))?;
-    }
-    let base_rev = resolve_base_revset(repo_dir);
-    let slot_path_str = slot_path.to_string_lossy().into_owned();
-    let out = run_jj(
-        &[
-            "workspace",
-            "add",
-            &slot_path_str,
-            "--name",
-            &ws_name,
-            "-r",
-            base_rev,
-        ],
-        repo_dir,
-    )?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(PoolError::new(format!(
-            "jj workspace add failed for {ws_name} ({slot_path_str}): {detail}"
-        )));
-    }
-
-    let new_lease = Lease {
-        repo: repo.to_owned(),
-        slot: next_num,
-        workspace_name: ws_name,
-        path: slot_path_str,
-        conversation_id: conv_id.to_owned(),
-        claimed_at: now_ts,
-    };
-    atomic_write_json(&config.lease_file(repo, next_num), &new_lease)?;
-    Ok(new_lease)
-}
-
-/// Claim an isolated jj workspace for `(repo, conv_id)`.
-///
-/// # Errors
-/// Returns an error if the repo name or conversation ID is invalid, the repo is not a
-/// canonical jj repository, locking/writing fails, or `jj workspace add` fails.
-pub fn claim_workspace(
-    config: &PoolConfig,
-    repo: &str,
-    conv_id: &str,
-    now: Option<f64>,
-) -> Result<Lease, PoolError> {
-    let repo = validate_repo_name(repo)?;
-    let conv_id = validate_conv_id(conv_id)?;
-    let now_ts = now.unwrap_or_else(now_unix_secs);
-
-    let repo_dir = config.repo_dir(repo);
-    if !is_canonical_jj_repo(&repo_dir) {
-        return Err(PoolError::new(format!(
-            "{} is not a canonical jj repository",
-            repo_dir.display()
-        )));
-    }
-
-    let _guard = acquire_repo_lock(config, repo)?;
-    let existing_slots = list_existing_slots(config, repo);
-    let mut leases_by_slot: BTreeMap<u32, Lease> = list_leases(config, Some(repo))
-        .into_iter()
-        .map(|l| (l.slot, l))
-        .collect();
-
-    // 1. Idempotency: return existing valid lease for this conversation.
-    let existing_owned: Option<u32> = leases_by_slot
-        .iter()
-        .find(|(_, l)| l.conversation_id == conv_id)
-        .map(|(slot, _)| *slot);
-    if let Some(slot_num) = existing_owned
-        && let Some(mut lease) = leases_by_slot.remove(&slot_num)
-    {
-        let slot_path = PathBuf::from(&lease.path);
-        if slot_path.is_dir() && slot_path.join(".jj").exists() {
-            lease.claimed_at = now_ts;
-            atomic_write_json(&config.lease_file(repo, slot_num), &lease)?;
-            return Ok(lease);
-        }
-        let _ = fs::remove_file(config.lease_file(repo, slot_num));
-    }
-
-    // 2. Reuse lowest-numbered clean slot that is unleased or has a stale lease.
-    for (slot_num, slot_path) in &existing_slots {
-        if let Some(lease) = leases_by_slot.get(slot_num)
-            && !is_lease_stale(config, lease, now_ts)
-        {
-            continue;
-        }
-        if workspace_state(slot_path, true) != WorkspaceState::Clean {
-            continue;
-        }
-        let new_lease = Lease {
-            repo: repo.to_owned(),
-            slot: *slot_num,
-            workspace_name: format!("agy-{repo}-{slot_num}"),
-            path: slot_path.to_string_lossy().into_owned(),
-            conversation_id: conv_id.to_owned(),
-            claimed_at: now_ts,
-        };
-        atomic_write_json(&config.lease_file(repo, *slot_num), &new_lease)?;
-        return Ok(new_lease);
-    }
-
-    // 3. Auto-grow: create a new pooled workspace slot.
-    let mut used_nums: BTreeSet<u32> = existing_slots.iter().map(|(n, _)| *n).collect();
-    used_nums.extend(leases_by_slot.keys().copied());
-    create_new_slot(config, repo, conv_id, now_ts, &repo_dir, &used_nums)
-}
-
-/// Release the lease held by `(repo, conv_id)`.
-///
-/// # Errors
-/// Returns an error if arguments are invalid, locking fails, or the workspace is dirty
-/// and neither `force` nor `require_parked` is set.
-pub fn release_workspace(
-    config: &PoolConfig,
-    repo: &str,
-    conv_id: &str,
-    force: bool,
-    require_parked: bool,
-) -> Result<bool, PoolError> {
-    let repo = validate_repo_name(repo)?;
-    let conv_id = validate_conv_id(conv_id)?;
-
-    let _guard = acquire_repo_lock(config, repo)?;
-    let mut released = false;
-    for lease in list_leases(config, Some(repo)) {
-        if lease.conversation_id != conv_id {
-            continue;
-        }
-        let slot_path = PathBuf::from(&lease.path);
-        if slot_path.is_dir() && slot_path.join(".jj").exists() {
-            if require_parked {
-                if !is_workspace_parked(&slot_path) {
-                    continue;
-                }
-            } else if !force {
-                let state = workspace_state(&slot_path, false);
-                if state != WorkspaceState::Clean {
-                    return Err(PoolError::new(format!(
-                        "refusing to release dirty workspace {} (state={}). Park @ on main@origin (`jj --no-pager new main@origin`) first, or pass --force.",
-                        slot_path.display(),
-                        state.as_str()
-                    )));
-                }
-            }
-        }
-        let _ = fs::remove_file(config.lease_file(repo, lease.slot));
-        released = true;
-    }
-    Ok(released)
-}
-
-#[must_use]
-pub fn release_parked_for_conversation(config: &PoolConfig, conv_id: &str) -> Vec<Lease> {
-    let owned = leases_for_conversation(config, conv_id);
-    let mut released = Vec::new();
-    for lease in owned {
-        if release_workspace(config, &lease.repo, conv_id, false, true).unwrap_or(false) {
-            released.push(lease);
-        }
-    }
-    released
-}
-
-#[must_use]
-pub fn pool_status(config: &PoolConfig, now: Option<f64>) -> PoolStatusReport {
-    let now_ts = now.unwrap_or_else(now_unix_secs);
-    let mut all_repos: BTreeSet<String> = discover_canonical_repos(config).into_iter().collect();
-    for lease in list_leases(config, None) {
-        all_repos.insert(lease.repo);
-    }
-
-    let mut repos = BTreeMap::new();
-    for repo in all_repos {
-        let leases_by_slot: BTreeMap<u32, Lease> = list_leases(config, Some(&repo))
-            .into_iter()
-            .map(|l| (l.slot, l))
-            .collect();
-        let slots = list_existing_slots(config, &repo)
-            .into_iter()
-            .map(|(slot_num, slot_path)| {
-                let lease = leases_by_slot.get(&slot_num);
-                let state = workspace_state(&slot_path, false).as_str().to_owned();
-                SlotStatus {
-                    slot: slot_num,
-                    workspace_name: format!("agy-{repo}-{slot_num}"),
-                    path: slot_path.to_string_lossy().into_owned(),
-                    state,
-                    conversation_id: lease.map(|l| l.conversation_id.clone()),
-                    claimed_at: lease.map(|l| l.claimed_at),
-                    stale: lease.is_some_and(|l| is_lease_stale(config, l, now_ts)),
-                }
-            })
-            .collect();
-        repos.insert(
-            repo.clone(),
-            RepoStatus {
-                canonical_path: config.repo_dir(&repo).to_string_lossy().into_owned(),
-                slots,
-            },
-        );
-    }
-
-    PoolStatusReport {
-        root: config.root.to_string_lossy().into_owned(),
-        repos,
-    }
-}
-
-/// Forget and remove excess clean, unleased slots beyond `keep` per repo.
-///
-/// # Errors
-/// Returns an error if `repo` is invalid or locking fails.
-pub fn prune_workspaces(
-    config: &PoolConfig,
-    repo: Option<&str>,
-    keep: usize,
-    now: Option<f64>,
-) -> Result<Vec<String>, PoolError> {
-    let now_ts = now.unwrap_or_else(now_unix_secs);
-    let repos: Vec<String> = match repo {
-        Some(r) => vec![validate_repo_name(r)?.to_owned()],
-        None => discover_canonical_repos(config),
-    };
-    let mut removed = Vec::new();
-
-    for rname in repos {
-        let repo_dir = config.repo_dir(&rname);
-        if !is_canonical_jj_repo(&repo_dir) {
-            continue;
-        }
-        let _guard = acquire_repo_lock(config, &rname)?;
-        let leases_by_slot: BTreeMap<u32, Lease> = list_leases(config, Some(&rname))
-            .into_iter()
-            .map(|l| (l.slot, l))
-            .collect();
-        let mut reclaimable = Vec::new();
-        for (slot_num, slot_path) in list_existing_slots(config, &rname) {
-            if let Some(lease) = leases_by_slot.get(&slot_num)
-                && !is_lease_stale(config, lease, now_ts)
-            {
-                continue;
-            }
-            if workspace_state(&slot_path, false) != WorkspaceState::Clean {
-                continue;
-            }
-            reclaimable.push((slot_num, slot_path));
-        }
-        for (slot_num, slot_path) in reclaimable.into_iter().skip(keep) {
-            let ws_name = format!("agy-{rname}-{slot_num}");
-            let _ = run_jj(&["workspace", "forget", &ws_name], &repo_dir);
-            let _ = fs::remove_file(config.lease_file(&rname, slot_num));
-            let _ = fs::remove_dir_all(&slot_path);
-            removed.push(slot_path.to_string_lossy().into_owned());
-        }
-    }
-
-    Ok(removed)
 }
