@@ -244,17 +244,17 @@ let
   githubPrRuleFile = pkgs.writeText "github-pr-workflow.md" ''
     ---
     trigger: model_decision
-    description: "Use whenever preparing, pushing, updating, or checking pull requests or branches in GitHub repositories such as nix-config."
+    description: "Use whenever making code changes, committing, pushing, or opening pull requests in GitHub repositories such as nix-config or esphome-configs."
     ---
 
     When proposing changes in a GitHub repository from this sandbox:
-    - Fetch `origin` (`jj --no-pager git fetch --remote origin`) and base your work directly on `main@origin`.
+    - Fetch `origin` (`jj --no-pager git fetch --remote origin`) and base your work directly on `main@origin`. Tracking `${cfg.githubApp.branchPrefix}*` bookmarks lets `jj git fetch --remote origin` automatically delete merged local bookmarks once GitHub deletes the remote branches; forget any remaining stale local `${cfg.githubApp.branchPrefix}*` bookmarks whose PRs are already merged or closed.
     - Keep every pull request strictly **1 commit** with a bookmark prefixed with `${cfg.githubApp.branchPrefix}`:
       - **Single logical change:** create 1 commit atop `main@origin` on `${cfg.githubApp.branchPrefix}<short-topic>`, push it with `jj --no-pager git push --remote origin --bookmark <bookmark>`, and open a PR with `gh pr create --base main --head <bookmark> --title "..." --body "..."`.
       - **Multi-step change that cleanly decomposes into independent commits:** stack single-commit bookmarks `${cfg.githubApp.branchPrefix}<step-1>`, `${cfg.githubApp.branchPrefix}<step-2>`, etc., push them together with `jj --no-pager git push --remote origin --bookmark <step-1> --bookmark <step-2> ...`, and open stacked PRs where the bottom PR targets `--base main` and each upper PR targets `--base ${cfg.githubApp.branchPrefix}<previous>`.
     - Poll Hydra CI with `gh pr checks <PR#>` or `gh api repos/<owner>/<repo>/commits/<sha>/status` until `ci/hydra:required` finishes on every layer. If any check fails, fix it in the owning commit, let `jj` rebase any upper commits in the stack, push the updated `${cfg.githubApp.branchPrefix}` bookmark(s), and re-check until green.
     - Never push to `main` and never merge pull requests — leave the green, single-commit PR (or stack) ready for the user to review and sign with their YubiKey.
-    - Forget local `${cfg.githubApp.branchPrefix}*` bookmarks once their changes have landed on `main@origin`.
+    - Once the `${cfg.githubApp.branchPrefix}*` bookmark(s) are pushed, PR(s) are open, and CI is green, park `@` on `main@origin` (`jj --no-pager new main@origin`) rather than atop the unsigned `${cfg.githubApp.branchPrefix}*` commit so the next `jj git fetch --remote origin` automatically deletes the merged `${cfg.githubApp.branchPrefix}*` bookmarks and abandons the superseded unsigned commits cleanly.
   '';
 
   guestVolumes = [

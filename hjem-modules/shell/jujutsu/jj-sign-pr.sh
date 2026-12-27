@@ -400,13 +400,13 @@ if [ "$land" -ne 1 ]; then
     created_bookmarks=()
   fi
   if [ "$stack_len" -eq 1 ]; then
-    echo "Signed & pushed PR #${pr_nums[0]} (${signed_shas[0]}). Waiting for Hydra cached check & carbon auto-merge."
+    echo "Signed & pushed PR #${pr_nums[0]} (${signed_shas[0]}). Done — Hydra will run cached checks and carbon will auto-merge once green."
   else
     echo "Signed & pushed stack of $stack_len PRs:"
     for i in "${!pr_nums[@]}"; do
       echo "  $((i + 1)). PR #${pr_nums[$i]} (${head_refs[$i]}): ${signed_shas[$i]}"
     done
-    echo "Waiting for Hydra cached checks & carbon cascading auto-merge."
+    echo "Done — Hydra will run cached checks and carbon will cascade-merge the stack once green."
   fi
   exit 0
 fi
