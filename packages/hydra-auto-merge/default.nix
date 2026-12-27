@@ -1,53 +1,84 @@
 {
-  lib,
+  cargo,
+  craneLib,
   git,
   github-app-token,
+  lib,
+  makeWrapper,
   openssh,
-  python3Packages,
+  rustc,
+  writeShellApplication,
 }:
-python3Packages.buildPythonApplication {
-  pname = "hydra-auto-merge";
-  version = "0.1.0";
-  pyproject = true;
+let
+  src = craneLib.cleanCargoSource ./.;
 
-  src = lib.fileset.toSource {
-    root = ./.;
-    fileset = lib.fileset.unions [
-      ./pyproject.toml
-      ./src
-      ./tests
-    ];
+  cargoArtifacts = craneLib.buildDepsOnly {
+    inherit src;
+    strictDeps = true;
   };
 
-  build-system = [ python3Packages.setuptools ];
-
-  nativeBuildInputs = [
-    git
-    openssh
-  ];
-
-  makeWrapperArgs = [
-    "--prefix"
-    "PATH"
-    ":"
-    (lib.makeBinPath [
+  packageArgs = {
+    inherit src cargoArtifacts;
+    strictDeps = true;
+    nativeCheckInputs = [
       git
-      github-app-token
       openssh
-    ])
-  ];
-
-  doCheck = true;
-
-  checkPhase = ''
-    runHook preCheck
-    python3 -m unittest discover -s tests -v
-    runHook postCheck
-  '';
-
-  meta = {
-    description = "Auto-fast-forward YubiKey-signed single-commit PRs after Hydra required checks pass";
-    mainProgram = "hydra-auto-merge";
-    platforms = [ "x86_64-linux" ];
+    ];
+    preCheck = ''
+      export HOME="$(mktemp -d)"
+    '';
   };
-}
+
+  updateScript = writeShellApplication {
+    name = "update-hydra-auto-merge";
+    runtimeInputs = [
+      cargo
+      rustc
+    ];
+    text = ''
+      manifest="packages/hydra-auto-merge/Cargo.toml"
+      if [ ! -f "$manifest" ]; then
+        echo "Run from the repository root containing $manifest" >&2
+        exit 1
+      fi
+
+      cargo update --manifest-path "$manifest"
+    '';
+  };
+in
+craneLib.buildPackage (
+  packageArgs
+  // {
+    nativeBuildInputs = [ makeWrapper ];
+
+    postInstall = ''
+      wrapProgram "$out/bin/hydra-auto-merge" \
+        --prefix PATH : "${
+          lib.makeBinPath [
+            git
+            github-app-token
+            openssh
+          ]
+        }"
+    '';
+
+    passthru = {
+      inherit updateScript;
+      checks = {
+        clippy = craneLib.cargoClippy (
+          packageArgs
+          // {
+            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+          }
+        );
+        rustfmt = craneLib.cargoFmt { inherit src; };
+      };
+    };
+
+    meta = {
+      description = "Auto-fast-forward YubiKey-signed single-commit PRs after Hydra required checks pass";
+      mainProgram = "hydra-auto-merge";
+      platforms = [ "x86_64-linux" ];
+    };
+  }
+)

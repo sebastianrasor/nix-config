@@ -1,0 +1,28 @@
+[package]
+name = "hydra-auto-merge"
+version = "0.1.0"
+edition = "2024"
+description = "Auto-fast-forward YubiKey-signed single-commit PRs after Hydra required checks pass"
+publish = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = "warn"
+nursery = "warn"
+
+[dependencies]
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
