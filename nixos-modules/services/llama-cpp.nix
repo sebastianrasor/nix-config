@@ -26,7 +26,7 @@ in
 
     hfRepo = lib.mkOption {
       type = lib.types.str;
-      default = "Qwen/Qwen3-8B-GGUF:Q4_K_M";
+      default = "unsloth/gemma-4-26B-A4B-it-GGUF:UD-IQ4_XS";
       description = "Hugging Face repository and quantization tag passed via --hf-repo.";
     };
 
@@ -52,16 +52,19 @@ in
         inherit (cfg) host port;
         hf-repo = cfg.hfRepo;
         ctx-size = cfg.ctxSize;
-        n-gpu-layers = 99;
+        no-mmproj = true;
+        fit = "on";
+        fit-target = 2560;
         flash-attn = "on";
         jinja = true;
+        reasoning = "on";
         reasoning-format = "deepseek";
-        reasoning-budget = 0;
+        reasoning-budget = 256;
         cache-ram = 2048;
         parallel = 1;
-        temp = 0.2;
-        top-k = 20;
-        top-p = 0.8;
+        temp = 1.0;
+        top-k = 64;
+        top-p = 0.95;
         no-webui = true;
       }
       // cfg.extraSettings;

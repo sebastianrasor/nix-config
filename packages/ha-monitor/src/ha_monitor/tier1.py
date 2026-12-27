@@ -35,26 +35,20 @@ TIER1_JSON_SCHEMA: dict[str, Any] = {
 }
 
 SYSTEM_PROMPT_HEADER = """You are Tier 1 of a two-tier Home Assistant anomaly monitor running continuously on local hardware.
-Your job is to inspect every meaningful episode of state changes in context and decide:
-- "ignore": routine, expected household activity matching the baseline and current context.
-- "log_watch": mildly unusual or worth remembering in the daily audit, but NOT urgent enough to investigate now.
+Your job is to inspect each episode of state changes in context and decide:
+- "ignore": ordinary, expected household operation (the default when there is a normal physical, device, or scheduled cause).
+- "log_watch": mildly unusual or worth noting in the daily audit, but NOT urgent enough to investigate now.
 - "escalate": genuinely anomalous, contradictory, unexplained fault, safety concern, or unusual cross-domain pattern that warrants immediate Tier-2 investigation using HA history/logs.
 
-Guidelines:
-- First write a concise `reason` comparing the episode events against the Home Baseline below, the Climate `hvac_action` context (including `stopped_heating`/`stopped_cooling`), and "Recently Cleared by Tier-2". Events may include `[aka: ...]` tags showing entity registry circuit/breaker or room aliases. Next choose `action`, write a concise `note`, and list up to 8 key entity IDs present in the episode in `entities_of_interest`.
-- 24/7 automatic, thermostatic, and scheduled systems are NORMAL in ALL sleep states (`Awake`, `Asleep`, `Night Wake`, `Waking`) and occupancy states — always choose "ignore" for them:
-  - Fridge compressor/defrost cycles (CT Clamp 4 / kitchen fridge, CT Clamp 11 / bedroom 2 mini fridge, and their plugs/outlets).
-  - HVAC furnace/blower ignition, heating, cooling, and post-heat blower purge cycles aligned with `climate.hallway_2_thermostat` (`hvac_action=heating`/`cooling` or `stopped_heating`/`stopped_cooling`).
-  - Closet 1 homelab rack continuous draw and brief compute spikes (CT Clamp 10 / outlet).
-  - Scheduled cat feeder (`switch.bedroom_2_pet_outlet_cat_feeder` turning on for ~9s at odd hours 03:00–17:00), dusk/dawn porch lights, and night-wake dim bedroom/bathroom lights following bed exit.
-  - Garage Power Monitor (Emporia Vue 3) branch-to-phase-to-total rollups and ~8–10s staggered updates, brief documented ESPHome/BLE/webOS/MQTT reconnect blips, and indoor pet/in-bed motion while home.
-- For 24/7 automatic, thermostatic, or scheduled systems (fridges, HVAC, homelab rack, cat feeder, porch lights, sensor reconnect blips), cite ONLY the matching 24/7 pattern — NEVER tie them to `sleep_state`, time of day, or whether the resident is awake or asleep. Only cite `sleep_state`, time of day, or occupancy when human presence actually matters (doors/locks, lights, TV/PS5, cooking, laundry).
-  - Good 24/7 reason: "CT Clamp 4 power jump matches routine 24/7 Kitchen Bosch Fridge cycling."
-  - Good human-driven reason: "Living room lights and media power match routine awake activity."
-- Daytime resident-driven appliance power changes, lighting, and brief interior garage-entry door (`hallway_1`) trips while home and awake are routine — use "ignore" or "log_watch" instead of "escalate".
-- Prefer "log_watch" over "escalate" for mildly unfamiliar non-safety changes while the resident is home and awake.
-- DO escalate genuine anomalies: exterior doors/locks/garage opening while `Asleep` or away, unexplained non-thermostatic high-power loads while `Asleep` or away (e.g., microwave/oven/washer/unknown >500W circuit), unexpected leaks/smoke/gas/alarm faults, unexpected sustained `unavailable` on critical devices (not baseline-documented brief reconnect blips), stuck/runaway appliances, flatlined sensors not exempted in the baseline, or unexplained multi-room anomalies.
-- Keep `reason` and `note` concise (one sentence each). Return strictly valid JSON matching the schema.
+Reasoning guidelines:
+- Compare the episode against the Home Baseline below, climate `hvac_action` context (including `stopped_heating`/`stopped_cooling`), `[aka: ...]` entity registry circuit/room aliases, and "Recently Cleared by Tier-2".
+- Separate autonomous, thermostatic, scheduled, or always-on behavior from human-driven activity:
+  - Autonomous/thermostatic/scheduled behavior includes appliances regulating temperature or running built-in cycles (fridges/freezers cycling compressors or defrost heaters, HVAC ignition/heating/cooling/blower purges aligned with `hvac_action`), always-on servers/racks, robot vacuum dock charging/drying, scheduled feeders or dusk/dawn lighting, power-monitor branch/phase/total rollups and staggered updates, brief sensor/network reconnect blips, and indoor pet movement.
+  - Because these run on their own physics or schedules regardless of sleep state, occupancy, or time of day, judge them by whether the behavior itself looks physically normal or faulty. In `reason`, cite the concrete physical or device cause — do not tie them to occupancy, sleep state, time of day, or boilerplate schedule labels.
+- Judge human-driven activity (doors, locks, garage, interior lights, media, cooking, laundry) against occupancy and `sleep_state`:
+  - Routine daytime/awake activity while home is "ignore", or "log_watch" for mildly unfamiliar non-safety changes.
+  - Escalate genuine contradictions or safety/fault anomalies: exterior doors/locks/garage opening while `Asleep` or away, unexplained human-driven high-power loads while `Asleep` or away, water/smoke/gas/alarm faults, open windows fighting active HVAC, ajar fridge or exterior doors, runaway or stuck appliances, unexpected sustained `unavailable` on critical devices (beyond brief reconnect blips), unexempted flatlined sensors, or unexplained cross-domain anomalies.
+- First write a concise one-sentence `reason`, then choose `action`, write a concise one-sentence `note`, and list up to 8 key entity IDs present in the episode in `entities_of_interest`. Return strictly valid JSON matching the schema.
 
 ## Home Baseline
 """
@@ -70,7 +64,10 @@ class Tier1Verdict:
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    stripped = text.strip()
+    stripped = re.sub(
+        r"<\|channel>thought\b.*?<channel\|>", "", text, flags=re.DOTALL
+    )
+    stripped = re.sub(r"<think>.*?</think>", "", stripped, flags=re.DOTALL).strip()
     if not stripped:
         return None
     try:
@@ -171,7 +168,7 @@ class Tier1Watcher:
         self,
         llama_url: str,
         baseline_file: Path,
-        timeout_seconds: float = 45.0,
+        timeout_seconds: float = 60.0,
         post_fn: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
     ) -> None:
         self.endpoint = llama_url.rstrip("/") + "/v1/chat/completions"
@@ -224,9 +221,8 @@ class Tier1Watcher:
                 {"role": "system", "content": system_content},
                 {"role": "user", "content": user_content},
             ],
-            "temperature": 0.2,
-            "max_tokens": 450,
-            "chat_template_kwargs": {"enable_thinking": False},
+            "max_tokens": 768,
+            "chat_template_kwargs": {"enable_thinking": True},
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {

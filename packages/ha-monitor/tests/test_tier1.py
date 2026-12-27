@@ -76,8 +76,10 @@ class Tier1WatcherTest(unittest.TestCase):
             self.assertIn("CT Clamp 4 is normal kitchen cooking.", user_msg)
             self.assertEqual(
                 captured[0]["payload"]["chat_template_kwargs"],
-                {"enable_thinking": False},
+                {"enable_thinking": True},
             )
+            self.assertEqual(captured[0]["payload"]["max_tokens"], 768)
+            self.assertNotIn("temperature", captured[0]["payload"])
 
     def test_malformed_json_falls_back_to_log_watch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -90,17 +92,44 @@ class Tier1WatcherTest(unittest.TestCase):
             )
             self.assertEqual(verdict.action, "log_watch")
 
-    def test_schema_orders_reason_before_action_and_prompt_covers_all_sleep_states(self) -> None:
+    def test_extract_json_strips_thinking_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = Tier1Watcher(
+                llama_url="http://127.0.0.1:11435",
+                baseline_file=Path(tmp) / "missing.md",
+            )
+            payload_json = json.dumps(
+                {
+                    "reason": "Compressor started normally.",
+                    "action": "ignore",
+                    "note": "Normal fridge cycle.",
+                    "entities_of_interest": ["sensor.garage_power_monitor_ct_clamp_4_power"],
+                }
+            )
+            for wrapped in (
+                f"<|channel>thought\nLet's compare {{braces}} carefully.\n<channel|>\n{payload_json}",
+                f"<think>\nQuick check of fridge cycle.\n</think>\n```json\n{payload_json}\n```",
+            ):
+                verdict = watcher.parse_response(
+                    {"choices": [{"message": {"content": wrapped}}]}
+                )
+                self.assertEqual(verdict.action, "ignore")
+                self.assertEqual(verdict.reason, "Compressor started normally.")
+                self.assertEqual(
+                    verdict.entities_of_interest,
+                    ["sensor.garage_power_monitor_ct_clamp_4_power"],
+                )
+
+    def test_schema_order_and_causal_prompt(self) -> None:
         prop_keys = list(TIER1_JSON_SCHEMA["properties"].keys())
         req_keys = list(TIER1_JSON_SCHEMA["required"])
         self.assertEqual(prop_keys, ["reason", "action", "note", "entities_of_interest"])
         self.assertEqual(req_keys, ["reason", "action", "note", "entities_of_interest"])
         self.assertEqual(TIER1_JSON_SCHEMA["properties"]["entities_of_interest"]["maxItems"], 8)
-        self.assertIn("ALL sleep states", SYSTEM_PROMPT_HEADER)
         self.assertIn("stopped_heating", SYSTEM_PROMPT_HEADER)
-        self.assertIn("switch.bedroom_2_pet_outlet_cat_feeder", SYSTEM_PROMPT_HEADER)
-        self.assertIn("NEVER tie them to `sleep_state`", SYSTEM_PROMPT_HEADER)
-        self.assertIn("Good 24/7 reason:", SYSTEM_PROMPT_HEADER)
+        self.assertIn("autonomous", SYSTEM_PROMPT_HEADER.lower())
+        self.assertIn("human-driven", SYSTEM_PROMPT_HEADER.lower())
+        self.assertNotIn("24/7", SYSTEM_PROMPT_HEADER)
 
     def test_format_aliases_and_episode_lines(self) -> None:
         self.assertEqual(
