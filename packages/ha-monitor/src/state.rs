@@ -6,6 +6,7 @@ use chrono::Local;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::rules::HouseholdRules;
 use crate::{
     datetime_from_unix_secs, entity_domain, entity_object_id, now_unix_secs, truncate_with_ellipsis,
 };
@@ -199,6 +200,7 @@ fn compact_primary_alias(aliases: &[String], strip_suffixes: &[&str], max_len: u
 pub struct ShadowState {
     pub entities: BTreeMap<String, EntityState>,
     pub entity_aliases: HashMap<String, Vec<String>>,
+    pub rules: HouseholdRules,
     hvac_last_active: HashMap<String, (String, f64)>,
 }
 
@@ -206,6 +208,19 @@ impl ShadowState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_rules(rules: HouseholdRules) -> Self {
+        Self {
+            rules,
+            ..Self::default()
+        }
+    }
+
+    /// Hot-swap household entity rules while preserving tracked entity state.
+    pub fn apply_rules(&mut self, rules: HouseholdRules) {
+        self.rules = rules;
     }
 
     /// Clear entities and HVAC history while preserving cached entity registry aliases.
@@ -428,7 +443,7 @@ impl ShadowState {
             persons: self.domain_states("person"),
             sleep_state: self
                 .entities
-                .get("input_select.sleep_state")
+                .get(&self.rules.sleep_state_entity)
                 .map_or_else(|| "unknown".to_owned(), |e| e.state.clone()),
             alarms: self.domain_states("alarm_control_panel"),
             climate_actions: self
@@ -461,7 +476,7 @@ impl ShadowState {
 
         let mut buckets = SummaryBuckets::default();
         for (eid, e) in &self.entities {
-            buckets.record(eid, e);
+            buckets.record(eid, e, &self.rules.non_security_cover_suffixes);
         }
         buckets.append_lines(&mut lines);
         lines.join("\n")
@@ -530,7 +545,7 @@ struct SummaryBuckets<'a> {
 }
 
 impl<'a> SummaryBuckets<'a> {
-    fn record(&mut self, eid: &'a str, e: &EntityState) {
+    fn record(&mut self, eid: &'a str, e: &EntityState, non_security_cover_suffixes: &[String]) {
         let dom = e.domain();
         let st = e.state.as_str();
         let dc = e.device_class();
@@ -574,7 +589,9 @@ impl<'a> SummaryBuckets<'a> {
             }
             "cover"
                 if !matches!(st, "closed" | "unavailable" | "unknown")
-                    && !eid.ends_with("_desk") =>
+                    && !non_security_cover_suffixes
+                        .iter()
+                        .any(|suffix| eid.ends_with(suffix.as_str())) =>
             {
                 self.open_items
                     .push(format!("{}({st})", short_label(eid, &[])));

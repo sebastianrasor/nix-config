@@ -6,6 +6,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::filter::{EventKind, SemanticEvent};
+use crate::rules::WatchdogRules;
 use crate::state::{EntityState, ShadowState};
 use crate::storage::{MonitorStore, WatchdogSnapshot};
 
@@ -22,14 +23,7 @@ pub const SKIP_FLATLINE_SUBSTRINGS: &[&str] = &[
 /// Emits `dwell_exceeded` and `sensor_flatlined` events from [`ShadowState`].
 #[derive(Debug, Clone)]
 pub struct SyntheticWatchdog {
-    pub door_dwell_seconds: f64,
-    pub window_hvac_dwell_seconds: f64,
-    pub humidity_threshold: f64,
-    pub humidity_dwell_seconds: f64,
-    pub vacuum_error_dwell_seconds: f64,
-    pub appliance_running_dwell_seconds: f64,
-    pub flatline_seconds: f64,
-    pub repeat_cooldown_seconds: f64,
+    pub rules: WatchdogRules,
     high_humidity_since: HashMap<String, f64>,
     last_emitted: HashMap<(EventKind, String), f64>,
     store: Option<MonitorStore>,
@@ -37,19 +31,7 @@ pub struct SyntheticWatchdog {
 
 impl Default for SyntheticWatchdog {
     fn default() -> Self {
-        Self {
-            door_dwell_seconds: 600.0,
-            window_hvac_dwell_seconds: 1_200.0,
-            humidity_threshold: 70.0,
-            humidity_dwell_seconds: 2_700.0,
-            vacuum_error_dwell_seconds: 10_800.0,
-            appliance_running_dwell_seconds: 14_400.0,
-            flatline_seconds: 28_800.0,
-            repeat_cooldown_seconds: 43_200.0,
-            high_humidity_since: HashMap::new(),
-            last_emitted: HashMap::new(),
-            store: None,
-        }
+        Self::with_rules(WatchdogRules::default())
     }
 }
 
@@ -57,6 +39,21 @@ impl SyntheticWatchdog {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_rules(rules: WatchdogRules) -> Self {
+        Self {
+            rules,
+            high_humidity_since: HashMap::new(),
+            last_emitted: HashMap::new(),
+            store: None,
+        }
+    }
+
+    /// Hot-swap watchdog rules while preserving active cooldowns and humidity timers.
+    pub fn apply_rules(&mut self, rules: WatchdogRules) {
+        self.rules = rules;
     }
 
     /// Attach a SQLite store, restoring persisted dwell/flatline cooldowns across restarts.
@@ -144,14 +141,14 @@ impl SyntheticWatchdog {
                 || eid.ends_with("_fridge_door")
                 || eid.ends_with("_freezer_door"))
                 && st == "on"
-                && elapsed_changed >= self.door_dwell_seconds
+                && elapsed_changed >= self.rules.door_dwell_seconds
             {
                 let detail = format!("open for {:.0} min", elapsed_changed / 60.0);
                 self.emit_synthetic(EventKind::DwellExceeded, eid, entity, detail, true, ctx);
             } else if dc == "window"
                 && st == "on"
                 && hvac_active
-                && elapsed_changed >= self.window_hvac_dwell_seconds
+                && elapsed_changed >= self.rules.window_hvac_dwell_seconds
             {
                 let detail = format!(
                     "window open {:.0} min while HVAC active",
@@ -160,22 +157,26 @@ impl SyntheticWatchdog {
                 self.emit_synthetic(EventKind::DwellExceeded, eid, entity, detail, false, ctx);
             }
         } else if dom == "cover"
-            && eid == "cover.garage_door"
+            && self
+                .rules
+                .garage_cover_entities
+                .iter()
+                .any(|cover| cover == eid)
             && st == "open"
-            && elapsed_changed >= self.door_dwell_seconds
+            && elapsed_changed >= self.rules.door_dwell_seconds
         {
             let detail = format!("garage door open for {:.0} min", elapsed_changed / 60.0);
             self.emit_synthetic(EventKind::DwellExceeded, eid, entity, detail, true, ctx);
         } else if dom == "vacuum"
             && st == "error"
-            && elapsed_changed >= self.vacuum_error_dwell_seconds
+            && elapsed_changed >= self.rules.vacuum_error_dwell_seconds
         {
             let detail = format!("stuck in error for {:.0} min", elapsed_changed / 60.0);
             self.emit_synthetic(EventKind::DwellExceeded, eid, entity, detail, false, ctx);
         } else if dom == "input_boolean"
             && eid.ends_with("_running")
             && st == "on"
-            && elapsed_changed >= self.appliance_running_dwell_seconds
+            && elapsed_changed >= self.rules.appliance_running_dwell_seconds
         {
             let detail = format!("running for {:.1} h", elapsed_changed / 3_600.0);
             self.emit_synthetic(EventKind::DwellExceeded, eid, entity, detail, false, ctx);
@@ -194,16 +195,16 @@ impl SyntheticWatchdog {
             .trim()
             .parse::<f64>()
             .ok()
-            .filter(|v| *v > self.humidity_threshold)
+            .filter(|v| *v > self.rules.humidity_threshold)
         {
             let since = *self
                 .high_humidity_since
                 .entry(eid.to_owned())
                 .or_insert(ctx.now);
-            if ctx.now - since >= self.humidity_dwell_seconds {
+            if ctx.now - since >= self.rules.humidity_dwell_seconds {
                 let detail = format!(
                     "humidity {val:.1}% above {:.0}% for {:.0} min",
-                    self.humidity_threshold,
+                    self.rules.humidity_threshold,
                     (ctx.now - since) / 60.0
                 );
                 self.emit_synthetic(EventKind::DwellExceeded, eid, entity, detail, false, ctx);
@@ -225,8 +226,12 @@ impl SyntheticWatchdog {
         if entity.domain() == "sensor"
             && matches!(dc.as_str(), "temperature" | "humidity")
             && !matches!(st, "unavailable" | "unknown")
-            && !SKIP_FLATLINE_SUBSTRINGS.iter().any(|sub| eid.contains(sub))
-            && elapsed_updated >= self.flatline_seconds
+            && !self
+                .rules
+                .skip_flatline_substrings
+                .iter()
+                .any(|sub| eid.contains(sub.as_str()))
+            && elapsed_updated >= self.rules.flatline_seconds
             && st.trim().parse::<f64>().is_ok()
         {
             let detail = format!(
@@ -266,7 +271,7 @@ impl SyntheticWatchdog {
 
     fn should_emit(&mut self, key: (EventKind, String), now: f64) -> bool {
         if let Some(prev) = self.last_emitted.get(&key)
-            && now - prev < self.repeat_cooldown_seconds
+            && now - prev < self.rules.repeat_cooldown_seconds
         {
             return false;
         }

@@ -189,6 +189,11 @@ impl MonitorConfig {
     }
 
     #[must_use]
+    pub fn rules_file(&self) -> PathBuf {
+        self.workspace_dir().join("monitor-rules.json")
+    }
+
+    #[must_use]
     pub fn verdict_schema_file(&self) -> PathBuf {
         self.workspace_dir().join("verdict-schema.json")
     }

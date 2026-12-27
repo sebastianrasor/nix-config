@@ -198,6 +198,8 @@ let
     Document normal household patterns, expected device states, and existing native Home Assistant alerts here so the anomaly monitor avoids false positives.
   '';
 
+  haMonitorRulesFile = pkgs.writeText "ha-monitor-rules.json" (builtins.toJSON cfg.haMonitor.rules);
+
   haMonitorEnv = {
     HOME = "/var/lib/antigravity/home";
     HA_BASE_URL = cfg.haMonitor.haBaseUrl;
@@ -616,6 +618,12 @@ in
         default = "*-*-* 08:30:00";
         description = "systemd OnCalendar schedule for reviewing staged baseline notes.";
       };
+
+      rules = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+        description = "Optional overrides written to monitor-rules.json for filter deadbands, watchdog thresholds, and household entity rules.";
+      };
     };
   };
 
@@ -961,6 +969,9 @@ in
               "L+ ${haMonitorWorkspace}/verdict-schema.json - - - - ${haMonitorVerdictSchemaFile}"
               "L+ ${haMonitorWorkspace}/.agents/rules/ha-watchdog.md - - - - ${haMonitorRuleFile}"
               "C ${haMonitorWorkspace}/home-baseline.md 0640 antigravity antigravity - ${haMonitorSeedBaselineFile}"
+            ]
+            ++ lib.optionals (cfg.haMonitor.enable && cfg.haMonitor.rules != { }) [
+              "L+ ${haMonitorWorkspace}/monitor-rules.json - - - - ${haMonitorRulesFile}"
             ];
           };
 

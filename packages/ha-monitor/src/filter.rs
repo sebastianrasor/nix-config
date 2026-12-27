@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::rules::FilterRules;
 use crate::state::{EntityState, HouseholdContext, StateChange};
 
 pub const IGNORED_DOMAINS: &[&str] = &[
@@ -118,25 +119,6 @@ pub struct SemanticEvent {
     pub aliases: Vec<String>,
 }
 
-fn is_power_monitor_phase_voltage(entity_id: &str) -> bool {
-    entity_id.starts_with("sensor.garage_power_monitor_phase_") && entity_id.ends_with("_voltage")
-}
-
-fn is_power_monitor_main_power(entity_id: &str) -> bool {
-    matches!(
-        entity_id,
-        "sensor.garage_power_monitor_total_power"
-            | "sensor.garage_power_monitor_phase_a_power"
-            | "sensor.garage_power_monitor_phase_b_power"
-    )
-}
-
-fn is_power_monitor_branch_power(entity_id: &str) -> bool {
-    entity_id.starts_with("sensor.garage_power_monitor_ct_clamp_")
-        && entity_id.ends_with("_power")
-        && !is_power_monitor_main_power(entity_id)
-}
-
 fn is_fridge_power(entity_id: &str) -> bool {
     entity_id.contains("fridge")
         && (entity_id.ends_with("_power") || entity_id.ends_with("_power_top"))
@@ -177,30 +159,13 @@ fn format_sensor_value(value: Option<&str>, device_class: &str, unit: &str) -> S
 /// Strips config chatter and numeric micro-jitter without dropping real events.
 #[derive(Debug, Clone)]
 pub struct TelemetryFilter {
-    pub temp_deadband: f64,
-    pub humidity_deadband: f64,
-    pub power_deadband: f64,
-    pub branch_power_deadband: f64,
-    pub main_power_deadband: f64,
-    pub voltage_deadband: f64,
-    pub outlet_active_watts: f64,
-    pub main_active_watts: f64,
+    pub rules: FilterRules,
     last_emitted_numeric: HashMap<String, f64>,
 }
 
 impl Default for TelemetryFilter {
     fn default() -> Self {
-        Self {
-            temp_deadband: 2.0,
-            humidity_deadband: 5.0,
-            power_deadband: 75.0,
-            branch_power_deadband: 150.0,
-            main_power_deadband: 500.0,
-            voltage_deadband: 3.0,
-            outlet_active_watts: 15.0,
-            main_active_watts: 200.0,
-            last_emitted_numeric: HashMap::new(),
-        }
+        Self::with_rules(FilterRules::default())
     }
 }
 
@@ -208,6 +173,39 @@ impl TelemetryFilter {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_rules(rules: FilterRules) -> Self {
+        Self {
+            rules,
+            last_emitted_numeric: HashMap::new(),
+        }
+    }
+
+    /// Hot-swap filter rules while preserving tracked numeric baselines.
+    pub fn apply_rules(&mut self, rules: FilterRules) {
+        self.rules = rules;
+    }
+
+    fn is_phase_voltage(&self, entity_id: &str) -> bool {
+        !self.rules.phase_voltage_prefix.is_empty()
+            && entity_id.starts_with(&self.rules.phase_voltage_prefix)
+            && entity_id.ends_with("_voltage")
+    }
+
+    fn is_main_power(&self, entity_id: &str) -> bool {
+        self.rules
+            .main_power_entities
+            .iter()
+            .any(|eid| eid == entity_id)
+    }
+
+    fn is_branch_power(&self, entity_id: &str) -> bool {
+        !self.rules.branch_power_prefix.is_empty()
+            && entity_id.starts_with(&self.rules.branch_power_prefix)
+            && entity_id.ends_with("_power")
+            && !self.is_main_power(entity_id)
     }
 
     /// Filter a single [`StateChange`] borrowing its [`EntityState`] to avoid cloning filtered-out entities.
@@ -237,10 +235,15 @@ impl TelemetryFilter {
         if IGNORED_DOMAINS.contains(&dom) {
             return None;
         }
-        if IGNORED_SUBSTRINGS.iter().any(|sub| eid.contains(sub)) {
+        if self
+            .rules
+            .ignored_substrings
+            .iter()
+            .any(|sub| eid.contains(sub.as_str()))
+        {
             return None;
         }
-        if eid.contains("_voltage") && !is_power_monitor_phase_voltage(eid) {
+        if eid.contains("_voltage") && !self.is_phase_voltage(eid) {
             return None;
         }
 
@@ -268,54 +271,84 @@ impl TelemetryFilter {
                 entity,
                 household_ctx,
                 is_fault_transition,
+                &self.rules,
             ));
         }
 
         if dom == "sensor" {
-            if !matches!(
+            return self.process_sensor(
+                change,
+                entity,
                 dc.as_str(),
-                "temperature" | "humidity" | "power" | "voltage"
-            ) {
-                return is_fault_transition
-                    .then(|| make_event(change, entity, household_ctx, is_fault_transition));
-            }
-            if dc == "voltage" && !is_power_monitor_phase_voltage(eid) {
-                return None;
-            }
-            if is_fault_transition {
-                if let Some(new_num) = parse_float(Some(&change.new_state)) {
-                    self.last_emitted_numeric.insert(eid.to_owned(), new_num);
-                } else {
-                    self.last_emitted_numeric.remove(eid);
-                }
-                return Some(make_event(
+                household_ctx,
+                is_fault_transition,
+            );
+        }
+
+        None
+    }
+
+    fn process_sensor(
+        &mut self,
+        change: &StateChange,
+        entity: &EntityState,
+        dc: &str,
+        household_ctx: &HouseholdContext,
+        is_fault_transition: bool,
+    ) -> Option<SemanticEvent> {
+        let eid = change.entity_id.as_str();
+        if !matches!(dc, "temperature" | "humidity" | "power" | "voltage") {
+            return is_fault_transition.then(|| {
+                make_event(
                     change,
                     entity,
                     household_ctx,
                     is_fault_transition,
-                ));
-            }
-
-            let new_num = parse_float(Some(&change.new_state))?;
-            let last_num = if let Some(prev) = self.last_emitted_numeric.get(eid) {
-                *prev
+                    &self.rules,
+                )
+            });
+        }
+        if dc == "voltage" && !self.is_phase_voltage(eid) {
+            return None;
+        }
+        if is_fault_transition {
+            if let Some(new_num) = parse_float(Some(&change.new_state)) {
+                self.last_emitted_numeric.insert(eid.to_owned(), new_num);
             } else {
-                let Some(old_num) = parse_float(change.old_state.as_deref()) else {
-                    self.last_emitted_numeric.insert(eid.to_owned(), new_num);
-                    return None;
-                };
-                self.last_emitted_numeric.insert(eid.to_owned(), old_num);
-                old_num
-            };
-
-            if !self.exceeds_deadband(eid, dc.as_str(), last_num, new_num) {
-                return None;
+                self.last_emitted_numeric.remove(eid);
             }
-            self.last_emitted_numeric.insert(eid.to_owned(), new_num);
-            return Some(make_event(change, entity, household_ctx, false));
+            return Some(make_event(
+                change,
+                entity,
+                household_ctx,
+                is_fault_transition,
+                &self.rules,
+            ));
         }
 
-        None
+        let new_num = parse_float(Some(&change.new_state))?;
+        let last_num = if let Some(prev) = self.last_emitted_numeric.get(eid) {
+            *prev
+        } else {
+            let Some(old_num) = parse_float(change.old_state.as_deref()) else {
+                self.last_emitted_numeric.insert(eid.to_owned(), new_num);
+                return None;
+            };
+            self.last_emitted_numeric.insert(eid.to_owned(), old_num);
+            old_num
+        };
+
+        if !self.exceeds_deadband(eid, dc, last_num, new_num) {
+            return None;
+        }
+        self.last_emitted_numeric.insert(eid.to_owned(), new_num);
+        Some(make_event(
+            change,
+            entity,
+            household_ctx,
+            false,
+            &self.rules,
+        ))
     }
 
     fn exceeds_deadband(
@@ -327,25 +360,26 @@ impl TelemetryFilter {
     ) -> bool {
         let delta = (new_val - old_val).abs();
         match device_class {
-            "temperature" => delta >= self.temp_deadband,
-            "humidity" => delta >= self.humidity_deadband,
-            "voltage" => delta >= self.voltage_deadband,
+            "temperature" => delta >= self.rules.temp_deadband,
+            "humidity" => delta >= self.rules.humidity_deadband,
+            "voltage" => delta >= self.rules.voltage_deadband,
             "power" => {
-                if is_power_monitor_main_power(entity_id) {
-                    if entity_id == "sensor.garage_power_monitor_total_power" {
-                        return delta >= self.main_power_deadband
-                            || ((old_val < self.main_active_watts)
-                                != (new_val < self.main_active_watts));
+                if self.is_main_power(entity_id) {
+                    if entity_id == self.rules.total_power_entity {
+                        return delta >= self.rules.main_power_deadband
+                            || ((old_val < self.rules.main_active_watts)
+                                != (new_val < self.rules.main_active_watts));
                     }
-                    return delta >= self.main_power_deadband;
+                    return delta >= self.rules.main_power_deadband;
                 }
-                if is_power_monitor_branch_power(entity_id) || is_fridge_power(entity_id) {
-                    return delta >= self.branch_power_deadband;
+                if self.is_branch_power(entity_id) || is_fridge_power(entity_id) {
+                    return delta >= self.rules.branch_power_deadband;
                 }
-                if delta >= self.power_deadband {
+                if delta >= self.rules.power_deadband {
                     return true;
                 }
-                (old_val < self.outlet_active_watts) != (new_val < self.outlet_active_watts)
+                (old_val < self.rules.outlet_active_watts)
+                    != (new_val < self.rules.outlet_active_watts)
             }
             _ => delta > 0.0,
         }
@@ -357,6 +391,7 @@ fn make_event(
     entity: &EntityState,
     household_ctx: &HouseholdContext,
     is_fault_transition: bool,
+    rules: &FilterRules,
 ) -> SemanticEvent {
     let dom = entity.domain();
     let dc = entity.device_class();
@@ -365,8 +400,13 @@ fn make_event(
     let armed_away = household_ctx.alarms.values().any(|s| s == "armed_away");
     let away_or_armed_away = !anyone_home || armed_away;
     let asleep = household_ctx.sleep_state == "Asleep";
-    let is_security_cover = dom == "cover" && !change.entity_id.ends_with("_desk");
-    let is_non_urgent_fault_entity = change.entity_id.ends_with("_desk") || dom == "media_player";
+    let is_non_security_cover = rules
+        .non_security_cover_suffixes
+        .iter()
+        .any(|suffix| change.entity_id.ends_with(suffix.as_str()));
+    let is_security_cover = dom == "cover" && !is_non_security_cover;
+    let is_non_urgent_fault_entity =
+        is_non_security_cover || rules.non_urgent_fault_domains.iter().any(|d| d == dom);
     let is_entry_sensor = dom == "binary_sensor"
         && matches!(
             dc.as_str(),

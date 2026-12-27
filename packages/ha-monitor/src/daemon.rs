@@ -29,6 +29,7 @@ use crate::ops::{
     DaemonStatus, LiveAuditContext, StatusRequest, Tier1Counts, query_live_audit_context,
     sd_notify_async, sd_watchdog_interval, serve_status_socket,
 };
+use crate::rules::{MonitorRules, RulesLoader};
 use crate::state::{ShadowState, format_local_time};
 use crate::storage::{MonitorStore, StorageError};
 use crate::tier1::{Tier1Action, Tier1Error, Tier1Evaluator, Tier1Verdict, Tier1Watcher};
@@ -272,6 +273,7 @@ pub struct StateEngine {
     pub in_flight_entities: HashMap<String, usize>,
     pub tier1_counts: Tier1Counts,
     pub recent_cap: usize,
+    rules_loader: Option<RulesLoader>,
     started_at: Instant,
     alerts: Arc<AlertManager>,
     ws_connected_rx: watch::Receiver<bool>,
@@ -286,6 +288,7 @@ impl std::fmt::Debug for StateEngine {
             .field("in_flight_entities", &self.in_flight_entities)
             .field("tier1_counts", &self.tier1_counts)
             .field("recent_cap", &self.recent_cap)
+            .field("has_rules_loader", &self.rules_loader.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -304,6 +307,7 @@ impl StateEngine {
             in_flight_entities: HashMap::new(),
             tier1_counts: Tier1Counts::default(),
             recent_cap,
+            rules_loader: None,
             started_at: Instant::now(),
             alerts,
             ws_connected_rx,
@@ -347,6 +351,19 @@ impl StateEngine {
         self
     }
 
+    /// Attach a [`RulesLoader`] to hot-reload `monitor-rules.json` on mtime changes.
+    #[must_use]
+    pub fn with_rules_loader(mut self, loader: RulesLoader) -> Self {
+        self.rules_loader = Some(loader);
+        self
+    }
+
+    /// Apply hot-reloaded [`MonitorRules`] across shadow state, filter, and watchdog.
+    pub fn apply_rules(&mut self, rules: MonitorRules) {
+        self.shadow.apply_rules(rules.household);
+        self.filter.apply_rules(rules.filter);
+        self.watchdog.apply_rules(rules.watchdog);
+    }
     /// Spawn the actor onto the Tokio runtime and return its handle, flushed-episode receiver,
     /// and join handle.
     #[must_use]
@@ -369,6 +386,10 @@ impl StateEngine {
                 tokio::time::interval(watchdog_interval.max(Duration::from_secs(1)));
             watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             watchdog_tick.reset();
+
+            let mut rules_tick = tokio::time::interval(Duration::from_secs(30));
+            rules_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            rules_tick.reset();
 
             let mut sd_watchdog = sd_watchdog_interval().map(|interval| {
                 let mut tick = tokio::time::interval(interval);
@@ -416,6 +437,14 @@ impl StateEngine {
                         let now_mono = Instant::now();
                         for ev in self.watchdog.scan(&self.shadow, now_wall) {
                             self.coalescer.add(ev, now_mono);
+                        }
+                    }
+                    _ = rules_tick.tick() => {
+                        if let Some(loader) = &mut self.rules_loader
+                            && let Some(updated) = loader.reload_if_changed()
+                        {
+                            info!("Hot-reloaded monitor rules from {}", loader.path().display());
+                            self.apply_rules(updated);
                         }
                     }
                     () = sd_tick => {
@@ -645,7 +674,7 @@ impl StateEngine {
 
         let mut feedback_fps = Vec::new();
         for ch in &changes {
-            if ch.entity_id == "input_text.ha_monitor_feedback"
+            if ch.entity_id == self.shadow.rules.feedback_entity
                 && !ch.new_state.is_empty()
                 && ch.old_state.as_deref() != Some(ch.new_state.as_str())
                 && !matches!(ch.new_state.as_str(), "unknown" | "unavailable")
@@ -1099,7 +1128,10 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
         6,
     )
     .with_store(alerts.store().clone(), now_unix_secs());
-    let watchdog = SyntheticWatchdog::new().with_store(alerts.store().clone());
+    let mut rules_loader = RulesLoader::new(config.rules_file());
+    let initial_rules = rules_loader.load_initial();
+    let watchdog =
+        SyntheticWatchdog::with_rules(initial_rules.watchdog).with_store(alerts.store().clone());
     let coalescer = EpisodeCoalescer::new(
         config.episode_quiet,
         config.episode_max,
@@ -1121,10 +1153,13 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
     });
 
     let engine = StateEngine::new(Arc::clone(&alerts), ws_connected_rx)
+        .with_shadow(ShadowState::with_rules(initial_rules.household))
+        .with_filter(TelemetryFilter::with_rules(initial_rules.filter))
         .with_coalescer(coalescer)
         .with_watchdog(watchdog)
         .with_clearances(clearances)
-        .with_recent_cap(5);
+        .with_recent_cap(5)
+        .with_rules_loader(rules_loader);
     let (engine_handle, mut episode_rx, engine_task) =
         engine.spawn(config.watchdog_interval, stop_rx.clone());
 
