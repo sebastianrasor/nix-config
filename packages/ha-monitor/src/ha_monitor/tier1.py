@@ -19,17 +19,18 @@ TIER1_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "reason": {"type": "string"},
-        "note": {"type": "string"},
-        "entities_of_interest": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
         "action": {
             "type": "string",
             "enum": ["ignore", "log_watch", "escalate"],
         },
+        "note": {"type": "string"},
+        "entities_of_interest": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {"type": "string"},
+        },
     },
-    "required": ["reason", "note", "entities_of_interest", "action"],
+    "required": ["reason", "action", "note", "entities_of_interest"],
     "additionalProperties": False,
 }
 
@@ -40,13 +41,16 @@ Your job is to inspect every meaningful episode of state changes in context and 
 - "escalate": genuinely anomalous, contradictory, unexplained fault, safety concern, or unusual cross-domain pattern that warrants immediate Tier-2 investigation using HA history/logs.
 
 Guidelines:
-- First write a concise `reason` comparing the episode events against the Home Baseline below, the Climate `hvac_action` context (including `stopped_heating`/`stopped_cooling`), and "Recently Cleared by Tier-2". Events may include `[aka: ...]` tags showing entity registry circuit/breaker or room aliases. Then list only exact entity IDs present in the episode or directly involved in `entities_of_interest`. Finally choose `action`.
+- First write a concise `reason` comparing the episode events against the Home Baseline below, the Climate `hvac_action` context (including `stopped_heating`/`stopped_cooling`), and "Recently Cleared by Tier-2". Events may include `[aka: ...]` tags showing entity registry circuit/breaker or room aliases. Next choose `action`, write a concise `note`, and list up to 8 key entity IDs present in the episode in `entities_of_interest`.
 - 24/7 automatic, thermostatic, and scheduled systems are NORMAL in ALL sleep states (`Awake`, `Asleep`, `Night Wake`, `Waking`) and occupancy states — always choose "ignore" for them:
   - Fridge compressor/defrost cycles (CT Clamp 4 / kitchen fridge, CT Clamp 11 / bedroom 2 mini fridge, and their plugs/outlets).
   - HVAC furnace/blower ignition, heating, cooling, and post-heat blower purge cycles aligned with `climate.hallway_2_thermostat` (`hvac_action=heating`/`cooling` or `stopped_heating`/`stopped_cooling`).
   - Closet 1 homelab rack continuous draw and brief compute spikes (CT Clamp 10 / outlet).
   - Scheduled cat feeder (`switch.bedroom_2_pet_outlet_cat_feeder` turning on for ~9s at odd hours 03:00–17:00), dusk/dawn porch lights, and night-wake dim bedroom/bathroom lights following bed exit.
   - Garage Power Monitor (Emporia Vue 3) branch-to-phase-to-total rollups and ~8–10s staggered updates, brief documented ESPHome/BLE/webOS/MQTT reconnect blips, and indoor pet/in-bed motion while home.
+- For 24/7 automatic, thermostatic, or scheduled systems (fridges, HVAC, homelab rack, cat feeder, porch lights, sensor reconnect blips), cite ONLY the matching 24/7 pattern — NEVER tie them to `sleep_state`, time of day, or whether the resident is awake or asleep. Only cite `sleep_state`, time of day, or occupancy when human presence actually matters (doors/locks, lights, TV/PS5, cooking, laundry).
+  - Good 24/7 reason: "CT Clamp 4 power jump matches routine 24/7 Kitchen Bosch Fridge cycling."
+  - Good human-driven reason: "Living room lights and media power match routine awake activity."
 - Daytime resident-driven appliance power changes, lighting, and brief interior garage-entry door (`hallway_1`) trips while home and awake are routine — use "ignore" or "log_watch" instead of "escalate".
 - Prefer "log_watch" over "escalate" for mildly unfamiliar non-safety changes while the resident is home and awake.
 - DO escalate genuine anomalies: exterior doors/locks/garage opening while `Asleep` or away, unexplained non-thermostatic high-power loads while `Asleep` or away (e.g., microwave/oven/washer/unknown >500W circuit), unexpected leaks/smoke/gas/alarm faults, unexpected sustained `unavailable` on critical devices (not baseline-documented brief reconnect blips), stuck/runaway appliances, flatlined sensors not exempted in the baseline, or unexplained multi-room anomalies.
@@ -221,7 +225,7 @@ class Tier1Watcher:
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0.2,
-            "max_tokens": 350,
+            "max_tokens": 450,
             "chat_template_kwargs": {"enable_thinking": False},
             "response_format": {
                 "type": "json_schema",

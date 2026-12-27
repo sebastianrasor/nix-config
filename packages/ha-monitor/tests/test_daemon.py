@@ -196,6 +196,59 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
             journal_text = alerts.read_recent_journal(max_lines=20)
             self.assertIn('"in_flight": true', journal_text)
 
+    async def test_ignore_records_compact_factual_summary_not_tier1_prose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_config(root)
+            shadow = ShadowState()
+            tier1 = _StubTier1(
+                Tier1Verdict(
+                    action="ignore",
+                    reason="known pattern during the night when the resident is awake",
+                    note="",
+                    entities_of_interest=[],
+                )
+            )
+            tier2 = _BlockingTier2()
+            alerts = AlertManager(
+                state_file=cfg.state_file,
+                journal_file=cfg.journal_file,
+                suggested_notes_file=cfg.suggested_notes_file,
+                webhook_url_file=cfg.notify_webhook_url_file,
+            )
+            clearances = BenignClearanceTracker()
+            recent: deque[str] = deque(maxlen=5)
+            ev = SemanticEvent(
+                timestamp=1798361459.0,
+                entity_id="sensor.garage_power_monitor_ct_clamp_4_power",
+                friendly_name="CT Clamp 4",
+                kind="state_change",
+                old_state="5.0",
+                new_state="45.0",
+                detail="5.0W -> 45W",
+                urgent=False,
+            )
+            await _process_episode(
+                config=cfg,
+                events=[ev],
+                context_summary="sleep_state=Awake",
+                shadow=shadow,
+                tier1=tier1,  # type: ignore[arg-type]
+                tier2=tier2,  # type: ignore[arg-type]
+                alerts=alerts,
+                clearances=clearances,
+                recent_episodes=recent,
+                now=1798361459.0,
+            )
+            self.assertEqual(len(recent), 1)
+            entry = recent[0]
+            self.assertRegex(
+                entry,
+                r"^\[ignore\] \d{2}:\d{2} garage_power_monitor_ct_clamp_4_power \(5\.0W -> 45W\)$",
+            )
+            self.assertNotIn("during the night", entry)
+            self.assertNotIn("awake", entry)
+
 
 if __name__ == "__main__":
     unittest.main()

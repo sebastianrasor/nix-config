@@ -11,6 +11,8 @@ SKIP_FLATLINE_SUBSTRINGS = (
     "heat_index",
     "wind_chill",
     "apparent_temperature",
+    "hallway_2_temperature_sensor",
+    "nest_temperature_sensor",
 )
 
 
@@ -23,7 +25,7 @@ class SyntheticWatchdog:
         window_hvac_dwell_seconds: float = 1200.0,
         humidity_threshold: float = 70.0,
         humidity_dwell_seconds: float = 2700.0,
-        vacuum_error_dwell_seconds: float = 900.0,
+        vacuum_error_dwell_seconds: float = 10800.0,
         appliance_running_dwell_seconds: float = 14400.0,
         flatline_seconds: float = 28800.0,
         repeat_cooldown_seconds: float = 43200.0,

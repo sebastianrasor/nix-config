@@ -67,6 +67,16 @@ IGNORED_SUBSTRINGS = (
     "_bypassable",
     "_fast",
     "_opposite_phase_power",
+    "_daily_energy",
+    "_monthly_energy",
+    "_frequency",
+    "_phase_angle",
+    "_wi_fi_signal",
+    "_wifi_signal",
+    "_ip_address",
+    "_pressure",
+    "_uptime",
+    "_esphome_version",
 )
 
 FAULT_STATES = frozenset(
@@ -265,9 +275,11 @@ class TelemetryFilter:
             return delta >= self.voltage_deadband
         if device_class == "power":
             if _is_power_monitor_main_power(entity_id):
-                return delta >= self.main_power_deadband or (
-                    (old_val < self.main_active_watts) != (new_val < self.main_active_watts)
-                )
+                if entity_id == "sensor.garage_power_monitor_total_power":
+                    return delta >= self.main_power_deadband or (
+                        (old_val < self.main_active_watts) != (new_val < self.main_active_watts)
+                    )
+                return delta >= self.main_power_deadband
             if _is_power_monitor_branch_power(entity_id) or _is_fridge_power(entity_id):
                 return delta >= self.branch_power_deadband
             if delta >= self.power_deadband:
@@ -341,7 +353,17 @@ class TelemetryFilter:
             new_fmt = _format_sensor_value(change.new_state, entity.device_class, unit)
             detail = f"{old_fmt} -> {new_fmt}"
         elif unit:
-            detail = f"{change.old_state}{unit} -> {change.new_state}{unit}"
+            old_fmt = (
+                str(change.old_state)
+                if change.old_state is None or change.old_state in FAULT_STATES
+                else f"{change.old_state}{unit}"
+            )
+            new_fmt = (
+                change.new_state
+                if change.new_state in FAULT_STATES
+                else f"{change.new_state}{unit}"
+            )
+            detail = f"{old_fmt} -> {new_fmt}"
         else:
             detail = f"{change.old_state} -> {change.new_state}"
 

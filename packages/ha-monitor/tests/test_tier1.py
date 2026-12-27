@@ -93,11 +93,14 @@ class Tier1WatcherTest(unittest.TestCase):
     def test_schema_orders_reason_before_action_and_prompt_covers_all_sleep_states(self) -> None:
         prop_keys = list(TIER1_JSON_SCHEMA["properties"].keys())
         req_keys = list(TIER1_JSON_SCHEMA["required"])
-        self.assertLess(prop_keys.index("reason"), prop_keys.index("action"))
-        self.assertLess(req_keys.index("reason"), req_keys.index("action"))
+        self.assertEqual(prop_keys, ["reason", "action", "note", "entities_of_interest"])
+        self.assertEqual(req_keys, ["reason", "action", "note", "entities_of_interest"])
+        self.assertEqual(TIER1_JSON_SCHEMA["properties"]["entities_of_interest"]["maxItems"], 8)
         self.assertIn("ALL sleep states", SYSTEM_PROMPT_HEADER)
         self.assertIn("stopped_heating", SYSTEM_PROMPT_HEADER)
         self.assertIn("switch.bedroom_2_pet_outlet_cat_feeder", SYSTEM_PROMPT_HEADER)
+        self.assertIn("NEVER tie them to `sleep_state`", SYSTEM_PROMPT_HEADER)
+        self.assertIn("Good 24/7 reason:", SYSTEM_PROMPT_HEADER)
 
     def test_format_aliases_and_episode_lines(self) -> None:
         self.assertEqual(

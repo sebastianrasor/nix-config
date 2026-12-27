@@ -316,7 +316,7 @@ class Tier2Investigator:
             "(ha_get_history, ha_get_logs, ha_get_automation_traces, ha_config_get_automation, ha_eval_template, ha_get_state, "
             "ha_get_entity, ha_get_device). "
             "If this turns out to be benign or expected, set alert=false, severity='none', "
-            "proposed_actions=[], and propose a concise one-line `suggested_baseline_note` so Tier 1 stops escalating it.\n"
+            "proposed_actions=[], and propose a concise one-line `suggested_baseline_note` so Tier 1 stops escalating it (for 24/7 automatic, thermostatic, or scheduled systems, state them as state-independent — do NOT qualify them with 'while Asleep', 'while Awake', or time of day).\n"
             "When alert=true, you may include up to 2 `proposed_actions` (short <=20 char `title`, "
             "`service`, and exact `entity_id`) ONLY from these safe-direction services when one-tap "
             "remediation directly helps: cover.close_cover, lock.lock, light.turn_off, switch.turn_off, "

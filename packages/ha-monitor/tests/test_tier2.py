@@ -132,6 +132,9 @@ class Tier2Test(unittest.TestCase):
             self.assertIn("--settings", captured_cmd)
             self.assertIn("--json-schema", captured_cmd)
             self.assertIn("gemini-4-neon-medium", captured_cmd)
+            prompt_text = captured_cmd[captured_cmd.index("-p") + 1]
+            self.assertIn("state-independent", prompt_text)
+            self.assertIn("while Asleep", prompt_text)
 
     def test_parse_agy_output_error_raises(self) -> None:
         with self.assertRaises(RuntimeError):

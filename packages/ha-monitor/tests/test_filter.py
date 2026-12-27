@@ -79,6 +79,17 @@ class TelemetryFilterTest(unittest.TestCase):
         ):
             self.assertIsNone(self.f.process(_change(eid, "off", "on"), self.awake_home))
 
+        for diag_eid in (
+            "sensor.garage_power_monitor_phase_a_frequency",
+            "sensor.garage_power_monitor_ct_clamp_a_daily_energy",
+            "sensor.bedroom_2_bluetooth_proxy_wi_fi_signal",
+            "sensor.bedroom_2_bluetooth_proxy_ip_address",
+            "sensor.closet_1_rack_sensor_pressure",
+        ):
+            self.assertIsNone(
+                self.f.process(_change(diag_eid, "on", "unavailable"), self.awake_home)
+            )
+
     def test_keeps_emporia_phase_voltage_with_deadband(self) -> None:
         eid = "sensor.garage_power_monitor_phase_a_voltage"
         self.assertIsNone(
@@ -108,26 +119,36 @@ class TelemetryFilterTest(unittest.TestCase):
         ev2 = self.f.process(_change(eid, "60.0", "110.0", device_class="power", unit="W"), self.awake_home)
         self.assertIsNotNone(ev2)
 
-        # Emporia main power uses 500W deadband (and 200W active threshold).
-        for main_eid in (
-            "sensor.garage_power_monitor_total_power",
-            "sensor.garage_power_monitor_phase_a_power",
-        ):
-            f_main = TelemetryFilter()
-            f_main.process(_change(main_eid, None, "10.0", device_class="power", unit="W", added=True), self.awake_home)
-            self.assertIsNone(
-                f_main.process(_change(main_eid, "10.0", "40.0", device_class="power", unit="W"), self.awake_home)
-            )
-            main_ev = f_main.process(_change(main_eid, "40.0", "220.0", device_class="power", unit="W"), self.awake_home)
-            self.assertIsNotNone(main_ev)
-            # Delta < 500W inside active band suppressed.
-            self.assertIsNone(
-                f_main.process(_change(main_eid, "220.0", "650.0", device_class="power", unit="W"), self.awake_home)
-            )
-            # Delta >= 500W from last emitted (220W) emits rounded watts.
-            main_ev2 = f_main.process(_change(main_eid, "650.0", "750.4", device_class="power", unit="W"), self.awake_home)
-            self.assertIsNotNone(main_ev2)
-            self.assertEqual(main_ev2.detail, "650W -> 750W")
+        # Emporia total_power uses 500W deadband + 200W active threshold; phase_a/phase_b use pure 500W deadband.
+        f_total = TelemetryFilter()
+        total_eid = "sensor.garage_power_monitor_total_power"
+        f_total.process(_change(total_eid, None, "10.0", device_class="power", unit="W", added=True), self.awake_home)
+        self.assertIsNone(
+            f_total.process(_change(total_eid, "10.0", "40.0", device_class="power", unit="W"), self.awake_home)
+        )
+        main_ev = f_total.process(_change(total_eid, "40.0", "220.0", device_class="power", unit="W"), self.awake_home)
+        self.assertIsNotNone(main_ev)
+        # Delta < 500W inside active band suppressed.
+        self.assertIsNone(
+            f_total.process(_change(total_eid, "220.0", "650.0", device_class="power", unit="W"), self.awake_home)
+        )
+        # Delta >= 500W from last emitted (220W) emits rounded watts.
+        main_ev2 = f_total.process(_change(total_eid, "650.0", "750.4", device_class="power", unit="W"), self.awake_home)
+        self.assertIsNotNone(main_ev2)
+        self.assertEqual(main_ev2.detail, "650W -> 750W")
+
+        f_phase = TelemetryFilter()
+        phase_a = "sensor.garage_power_monitor_phase_a_power"
+        f_phase.process(_change(phase_a, None, "70.0", device_class="power", unit="W", added=True), self.awake_home)
+        self.assertIsNone(
+            f_phase.process(_change(phase_a, "70.0", "204.0", device_class="power", unit="W"), self.awake_home)
+        )
+        self.assertIsNone(
+            f_phase.process(_change(phase_a, "204.0", "131.0", device_class="power", unit="W"), self.awake_home)
+        )
+        phase_ev = f_phase.process(_change(phase_a, "131.0", "580.0", device_class="power", unit="W"), self.awake_home)
+        self.assertIsNotNone(phase_ev)
+        self.assertEqual(phase_ev.detail, "131W -> 580W")
 
         # Emporia branch CT and fridge plugs use 150W deadband with no 15W crossing noise.
         ct11 = "sensor.garage_power_monitor_ct_clamp_11_power"
@@ -266,6 +287,12 @@ class TelemetryFilterTest(unittest.TestCase):
         desk_ev = self.f.process(_change("cover.bedroom_2_desk", "open", "unavailable"), self.awake_home)
         self.assertIsNotNone(desk_ev)
         self.assertFalse(desk_ev.urgent)
+        desk_height_ev = self.f.process(
+            _change("sensor.bedroom_2_desk_height", "49.9", "unavailable", unit="in"),
+            self.awake_home,
+        )
+        self.assertIsNotNone(desk_height_ev)
+        self.assertEqual(desk_height_ev.detail, "49.9in -> unavailable")
         tv_ev = self.f.process(_change("media_player.living_room_tv", "off", "unavailable"), self.awake_home)
         self.assertIsNotNone(tv_ev)
         self.assertFalse(tv_ev.urgent)

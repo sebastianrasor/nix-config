@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from datetime import datetime
 import hashlib
 import logging
 import signal
@@ -164,6 +165,19 @@ async def _run_tier2_escalation(
     )
 
 
+def _format_episode_summary(
+    events: list[SemanticEvent], now: float, max_items: int = 4
+) -> str:
+    ts_val = events[-1].timestamp if events else now
+    ts = datetime.fromtimestamp(ts_val).astimezone().strftime("%H:%M")
+    parts: list[str] = []
+    for ev in events[:max_items]:
+        obj_id = ev.entity_id.split(".", 1)[1] if "." in ev.entity_id else ev.entity_id
+        parts.append(f"{obj_id} ({ev.detail})")
+    suffix = f" (+{len(events) - max_items} more)" if len(events) > max_items else ""
+    return f"{ts} " + ", ".join(parts) + suffix
+
+
 async def _process_episode(
     config: MonitorConfig,
     events: list[SemanticEvent],
@@ -211,7 +225,7 @@ async def _process_episode(
     )
 
     if t1.action == "ignore":
-        recent_episodes.append(f"[ignore] {t1.reason or t1.note}")
+        recent_episodes.append(f"[ignore] {_format_episode_summary(events, now)}")
         return
 
     if t1.action == "escalate" and clearances.is_suppressed(

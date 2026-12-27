@@ -23,12 +23,19 @@ class SyntheticWatchdogTest(unittest.TestCase):
             entity_id="vacuum.laundry_room_vacuum_robot",
             state="error",
             attributes={"friendly_name": "Vacuum Robot"},
-            last_changed=now - 1000.0,
-            last_updated=now - 1000.0,
+            last_changed=now - 1080.0,
+            last_updated=now - 1080.0,
         )
         shadow.entities["sensor.bedroom_1_temp_hmd_sensor_temperature"] = EntityState(
             entity_id="sensor.bedroom_1_temp_hmd_sensor_temperature",
             state="69.0",
+            attributes={"device_class": "temperature", "unit_of_measurement": "°F"},
+            last_changed=now - 30_000.0,
+            last_updated=now - 30_000.0,
+        )
+        shadow.entities["sensor.hallway_2_temperature_sensor_temperature"] = EntityState(
+            entity_id="sensor.hallway_2_temperature_sensor_temperature",
+            state="68.9",
             attributes={"device_class": "temperature", "unit_of_measurement": "°F"},
             last_changed=now - 30_000.0,
             last_updated=now - 30_000.0,
@@ -52,19 +59,27 @@ class SyntheticWatchdogTest(unittest.TestCase):
         first = wd.scan(shadow, now)
         kinds = {(e.kind, e.entity_id) for e in first}
         self.assertIn(("dwell_exceeded", "binary_sensor.kitchen_bosch_fridge_fridge_door"), kinds)
-        self.assertIn(("dwell_exceeded", "vacuum.laundry_room_vacuum_robot"), kinds)
+        self.assertNotIn(("dwell_exceeded", "vacuum.laundry_room_vacuum_robot"), kinds)
         self.assertIn(("sensor_flatlined", "sensor.bedroom_1_temp_hmd_sensor_temperature"), kinds)
+        self.assertNotIn(("sensor_flatlined", "sensor.hallway_2_temperature_sensor_temperature"), kinds)
         self.assertNotIn(("sensor_flatlined", "sensor.home_dew_point"), kinds)
         self.assertNotIn(("dwell_exceeded", "sensor.bathroom_1_temp_hmd_sensor_humidity"), kinds)
 
         # Within cooldown: suppressed.
         self.assertEqual(wd.scan(shadow, now + 60.0), [])
 
-        # After humidity dwell elapsed (2700s): fires once.
+        # After humidity dwell elapsed (2700s): fires once (vacuum still < 3h).
         later = wd.scan(shadow, now + 2800.0)
         self.assertEqual(
             {(e.kind, e.entity_id) for e in later},
             {("dwell_exceeded", "sensor.bathroom_1_temp_hmd_sensor_humidity")},
+        )
+
+        # After vacuum error exceeds 3h (10800s): fires once.
+        vac_later = wd.scan(shadow, now + 10_000.0)
+        self.assertEqual(
+            {(e.kind, e.entity_id) for e in vac_later},
+            {("dwell_exceeded", "vacuum.laundry_room_vacuum_robot")},
         )
 
         # Resolve door, re-open past dwell: cooldown was cleared so it fires again.
