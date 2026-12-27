@@ -140,17 +140,16 @@ async fn archive_benign_transcript(
     if verdict.alert || verdict.conversation_id.is_empty() {
         return None;
     }
-    let agy_bin = config.agy_bin.clone();
-    let cid = verdict.conversation_id.clone();
-    let fp = verdict.fingerprint.clone();
-    let dir = config.transcripts_dir();
-    let max_files = config.max_saved_transcripts;
-    tokio::task::spawn_blocking(move || {
-        archive_and_clean_conversation(&agy_bin, &cid, &fp, &dir, None, max_files, None)
-    })
+    archive_and_clean_conversation(
+        &config.agy_bin,
+        &verdict.conversation_id,
+        &verdict.fingerprint,
+        &config.transcripts_dir(),
+        None,
+        config.max_saved_transcripts,
+        None,
+    )
     .await
-    .ok()
-    .flatten()
     .map(|p| p.to_string_lossy().into_owned())
 }
 
@@ -369,19 +368,14 @@ async fn run_tier2_escalation<T2: Tier2Runner + 'static>(
         None
     };
 
-    let events_for_t2 = events.clone();
-    let context_for_t2 = context_summary.clone();
-    let t1_for_t2 = t1.clone();
-    let recent_for_t2 = recent_list.clone();
-    let t2_result = tokio::task::spawn_blocking(move || {
-        tier2.investigate_escalation(&events_for_t2, &context_for_t2, &t1_for_t2, &recent_for_t2)
-    })
-    .await;
+    let t2_result = tier2
+        .investigate_escalation(&events, &context_summary, &t1, &recent_list)
+        .await;
     drop(permit);
 
     let t2 = match t2_result {
-        Ok(Ok(verdict)) => verdict,
-        Ok(Err(err)) => {
+        Ok(verdict) => verdict,
+        Err(err) => {
             error!("Tier-2 investigation failed: {err}");
             lock_unpoisoned(&shared).push_recent(format!("[tier2_error] {}", t1.label()));
             alerts.append_journal(&json!({
@@ -390,10 +384,6 @@ async fn run_tier2_escalation<T2: Tier2Runner + 'static>(
                 "tier1_reason": t1.reason,
                 "error": err.to_string(),
             }));
-            return;
-        }
-        Err(join_err) => {
-            error!("Tier-2 task panicked: {join_err}");
             return;
         }
     };
@@ -727,7 +717,7 @@ pub async fn run_audit_with<T2: Tier2Runner>(
     let now = now_unix_secs();
     let journal_excerpt = alerts.read_audit_journal_summary(100, DEFAULT_AUDIT_JOURNAL_MAX_BYTES);
     let active = alerts.active_fingerprints(now);
-    let verdict = tier2.run_deep_audit(&journal_excerpt, &active)?;
+    let verdict = tier2.run_deep_audit(&journal_excerpt, &active).await?;
     let notified = alerts.dispatch(&verdict, now, None).await?;
     let saved_transcript = archive_benign_transcript(config, &verdict).await;
     alerts.append_journal(&json!({
@@ -790,12 +780,14 @@ pub async fn run_baseline_review(config: &MonitorConfig, force: bool) -> Result<
     let curator_path = config.curator_conversation_id_file();
     let curator_id = read_trimmed_or_empty(&curator_path)?;
     let baseline_text = read_trimmed_or_empty(&config.baseline_file())?;
-    let (conv_id, _) = tier2.run_baseline_review(
-        &baseline_text,
-        &suggested_notes,
-        (!curator_id.is_empty()).then_some(curator_id.as_str()),
-        &config.curator_model,
-    )?;
+    let (conv_id, _) = tier2
+        .run_baseline_review(
+            &baseline_text,
+            &suggested_notes,
+            (!curator_id.is_empty()).then_some(curator_id.as_str()),
+            &config.curator_model,
+        )
+        .await?;
     if !conv_id.is_empty() && conv_id != curator_id {
         if let Some(parent) = curator_path.parent() {
             fs::create_dir_all(parent)?;

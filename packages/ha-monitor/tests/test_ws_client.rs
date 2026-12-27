@@ -449,3 +449,30 @@ async fn drive_ws_session_skips_partial_aliases_when_get_entries_fails() {
         ]
     );
 }
+
+struct HangingWs;
+
+impl WsSession for HangingWs {
+    fn send_json(
+        &mut self,
+        _payload: &Value,
+    ) -> impl std::future::Future<Output = Result<(), WsError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn recv_frame(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<WsFrame>, WsError>> + Send {
+        std::future::pending()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drive_ws_session_times_out_when_handshake_hangs() {
+    let mut ws = HangingWs;
+    let (_tx, mut stop_rx) = watch::channel(false);
+    let err = drive_ws_session(&mut ws, "tok", |_, _| {}, &mut stop_rx, None, 250)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WsError::Timeout(_)));
+}

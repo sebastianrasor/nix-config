@@ -12,8 +12,8 @@ use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::tier1::{Tier1Action, Tier1Verdict};
 use ha_monitor::tier2::{
     CommandOutput, CommandRunFn, EAGER_MCP_TOOLS, MAX_ARGV_PROMPT_BYTES, READONLY_MCP_TOOLS,
-    Tier2Error, Tier2Investigator, archive_and_clean_conversation, parse_agy_output,
-    sync_readonly_mcp_config,
+    Tier2Error, Tier2Investigator, archive_and_clean_conversation, default_run_subprocess,
+    parse_agy_output, sync_readonly_mcp_config,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -99,8 +99,8 @@ fn sync_readonly_mcp_config_sets_0600_and_allowlist() {
     }
 }
 
-#[test]
-fn parse_agy_output_and_investigate_command() {
+#[tokio::test]
+async fn parse_agy_output_and_investigate_command() {
     let envelope = json!({
         "status": "SUCCESS",
         "response": "",
@@ -174,6 +174,7 @@ fn parse_agy_output_and_investigate_command() {
             },
             &[],
         )
+        .await
         .unwrap();
     assert_eq!(result.fingerprint, "back_door_night");
     let cmd = captured_cmd.lock().unwrap();
@@ -197,8 +198,8 @@ fn parse_agy_output_error_raises() {
     assert!(matches!(err, Tier2Error::AgyFailed(_)));
 }
 
-#[test]
-fn run_baseline_review_resumes_and_falls_back() {
+#[tokio::test]
+async fn run_baseline_review_resumes_and_falls_back() {
     let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let calls_clone = Arc::clone(&calls);
     let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, _timeout| {
@@ -237,6 +238,7 @@ fn run_baseline_review_resumes_and_falls_back() {
             Some("stale-id"),
             "gemini-4-neon-low",
         )
+        .await
         .unwrap();
     assert_eq!(conv_id, "new-curator-id");
     assert_eq!(response, "1. Proposed rule");
@@ -248,8 +250,8 @@ fn run_baseline_review_resumes_and_falls_back() {
     drop(calls_guard);
 }
 
-#[test]
-fn archive_and_clean_conversation_copies_prunes_and_cleans() {
+#[tokio::test]
+async fn archive_and_clean_conversation_copies_prunes_and_cleans() {
     let cleaned_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let cmds_clone = Arc::clone(&cleaned_cmds);
     let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, _timeout| {
@@ -293,6 +295,7 @@ fn archive_and_clean_conversation_copies_prunes_and_cleans() {
         2,
         Some(&run_fn),
     )
+    .await
     .unwrap();
     assert!(saved.is_file());
     assert_eq!(fs::read_to_string(&saved).unwrap(), "{\"step\": 0}\n");
@@ -304,8 +307,8 @@ fn archive_and_clean_conversation_copies_prunes_and_cleans() {
     );
 }
 
-#[test]
-fn invoke_and_baseline_review_clamp_oversized_prompts() {
+#[tokio::test]
+async fn invoke_and_baseline_review_clamp_oversized_prompts() {
     let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let cap_clone = Arc::clone(&captured);
     let run_fn: CommandRunFn = Arc::new(move |cmd, _cwd, _timeout| {
@@ -350,13 +353,14 @@ fn invoke_and_baseline_review_clamp_oversized_prompts() {
         tmp.path().join("verdict-schema.json"),
     )
     .with_run_fn(run_fn);
-    inv.run_deep_audit(&huge, &[]).unwrap();
+    inv.run_deep_audit(&huge, &[]).await.unwrap();
     inv.run_baseline_review(
         &huge,
         &["- `fp1`: example".to_owned()],
         None,
         "gemini-4-neon-low",
     )
+    .await
     .unwrap();
 
     let cap = captured.lock().unwrap();
@@ -370,8 +374,8 @@ fn invoke_and_baseline_review_clamp_oversized_prompts() {
     }
 }
 
-#[test]
-fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
+#[tokio::test]
+async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
     let seen_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_timeouts: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
     let cmds_clone = Arc::clone(&seen_cmds);
@@ -407,7 +411,7 @@ fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
         tmp.path().join("verdict-schema.json"),
     )
     .with_run_fn(run_fn);
-    inv.run_deep_audit("sample", &[]).unwrap();
+    inv.run_deep_audit("sample", &[]).await.unwrap();
 
     let cmds = seen_cmds.lock().unwrap();
     assert_eq!(cmds.len(), 1);
@@ -448,4 +452,64 @@ fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
             .ha_websocket_url(),
         Err(ConfigError::UnsupportedScheme(_))
     ));
+}
+
+#[tokio::test]
+async fn default_run_subprocess_times_out_and_kills_on_abort() {
+    let tmp = tempdir().unwrap();
+    let args = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "echo hello; echo err >&2".to_owned(),
+    ];
+    let out = default_run_subprocess(&args, tmp.path(), 5.0)
+        .await
+        .unwrap();
+    assert_eq!(out.returncode, 0);
+    assert_eq!(out.stdout.trim(), "hello");
+    assert_eq!(out.stderr.trim(), "err");
+
+    // Timeout path kills child promptly instead of waiting for sleep.
+    let slow_args = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "exec sleep 30".to_owned(),
+    ];
+    let err = default_run_subprocess(&slow_args, tmp.path(), 0.1)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Tier2Error::Timeout(_)));
+
+    // Aborting the task drops the Child with kill_on_drop(true) and terminates it.
+    let pid_file = tmp.path().join("child.pid");
+    let abort_args = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("echo $$ > {}; exec sleep 30", pid_file.display()),
+    ];
+    let dir = tmp.path().to_path_buf();
+    let handle = tokio::spawn(async move { default_run_subprocess(&abort_args, &dir, 30.0).await });
+    for _ in 0..50 {
+        if pid_file.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    handle.abort();
+    let _ = handle.await;
+    let proc_path = Path::new("/proc").join(pid.to_string());
+    let mut exited = false;
+    for _ in 0..50 {
+        if !proc_path.exists() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(exited, "child process {pid} was not killed on task abort");
 }

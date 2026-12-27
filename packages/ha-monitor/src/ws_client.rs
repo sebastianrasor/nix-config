@@ -12,6 +12,10 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tracing::{info, warn};
 
 pub const ENTITY_REGISTRY_BATCH_SIZE: usize = 250;
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+pub const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Callback invoked whenever a complete entity registry alias snapshot is fetched.
 pub type AliasCallback<'a> = &'a mut (dyn FnMut(HashMap<String, Vec<String>>) + Send);
@@ -29,6 +33,8 @@ pub enum WsError {
     Json(#[from] serde_json::Error),
     #[error("WebSocket transport error: {0}")]
     Transport(#[from] tokio_tungstenite::tungstenite::Error),
+    #[error("WebSocket timed out: {0}")]
+    Timeout(String),
     #[error("WebSocket connection closed unexpectedly")]
     Closed,
 }
@@ -329,29 +335,34 @@ where
     W: WsSession,
     FE: FnMut(Value, bool) + Send,
 {
-    let (auth_prompt, prompt_raw) = recv_json_frame(ws).await?;
-    if auth_prompt.msg_type.as_deref() != Some("auth_required") {
-        return Err(WsError::UnexpectedGreeting(prompt_raw));
-    }
-
-    ws.send_json(&json!({"type": "auth", "access_token": token}))
-        .await?;
-    let (auth_reply, auth_raw) = recv_json_frame(ws).await?;
-    if auth_reply.msg_type.as_deref() != Some("auth_ok") {
-        return Err(WsError::AuthFailed(auth_raw));
-    }
-
     let mut state = SessionState::new(on_aliases.is_some());
-    sync_initial_aliases(&mut state, ws, &mut on_aliases, batch_size).await?;
+    let entities_sub_id = tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, async {
+        let (auth_prompt, prompt_raw) = recv_json_frame(ws).await?;
+        if auth_prompt.msg_type.as_deref() != Some("auth_required") {
+            return Err(WsError::UnexpectedGreeting(prompt_raw));
+        }
 
-    let entities_sub_id = state.alloc_id();
-    ws.send_json(&json!({"id": entities_sub_id, "type": "subscribe_entities"}))
-        .await?;
-    let (sub_reply, sub_raw) = state.await_result(ws, entities_sub_id).await?;
-    if !sub_reply.success {
-        return Err(WsError::SubscribeFailed(sub_raw));
-    }
-    state.maybe_flush_refresh_queue(ws).await?;
+        ws.send_json(&json!({"type": "auth", "access_token": token}))
+            .await?;
+        let (auth_reply, auth_raw) = recv_json_frame(ws).await?;
+        if auth_reply.msg_type.as_deref() != Some("auth_ok") {
+            return Err(WsError::AuthFailed(auth_raw));
+        }
+
+        sync_initial_aliases(&mut state, ws, &mut on_aliases, batch_size).await?;
+
+        let entities_sub_id = state.alloc_id();
+        ws.send_json(&json!({"id": entities_sub_id, "type": "subscribe_entities"}))
+            .await?;
+        let (sub_reply, sub_raw) = state.await_result(ws, entities_sub_id).await?;
+        if !sub_reply.success {
+            return Err(WsError::SubscribeFailed(sub_raw));
+        }
+        state.maybe_flush_refresh_queue(ws).await?;
+        Ok(entities_sub_id)
+    })
+    .await
+    .map_err(|_| WsError::Timeout("initial auth/subscribe handshake".to_owned()))??;
 
     let mut first_event = true;
     while !*stop_rx.borrow() {
@@ -471,14 +482,25 @@ impl<T> WsStream for T where
 struct TungsteniteSession<S> {
     stream: S,
     heartbeat: tokio::time::Interval,
+    pong_timeout: Duration,
+    pong_deadline: Option<tokio::time::Instant>,
 }
 
 impl<S: WsStream> TungsteniteSession<S> {
     fn new(stream: S) -> Self {
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+        Self::with_timings(stream, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_PONG_TIMEOUT)
+    }
+
+    fn with_timings(stream: S, heartbeat_interval: Duration, pong_timeout: Duration) -> Self {
+        let mut heartbeat = tokio::time::interval(heartbeat_interval);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.reset();
-        Self { stream, heartbeat }
+        Self {
+            stream,
+            heartbeat,
+            pong_timeout,
+            pong_deadline: None,
+        }
     }
 }
 
@@ -492,11 +514,24 @@ impl<S: WsStream> WsSession for TungsteniteSession<S> {
 
     async fn recv_frame(&mut self) -> Result<Option<WsFrame>, WsError> {
         loop {
+            let pong_sleep = async {
+                match self.pong_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
+                () = pong_sleep => {
+                    return Err(WsError::Timeout("heartbeat pong timeout".to_owned()));
+                }
                 _ = self.heartbeat.tick() => {
-                    self.stream.send(Message::Ping(Bytes::default())).await?;
+                    if self.pong_deadline.is_none() {
+                        self.stream.send(Message::Ping(Bytes::default())).await?;
+                        self.pong_deadline = Some(tokio::time::Instant::now() + self.pong_timeout);
+                    }
                 }
                 item = self.stream.next() => {
+                    self.pong_deadline = None;
                     match item {
                         Some(Ok(Message::Text(text))) => return Ok(Some(WsFrame::Text(text.to_string()))),
                         Some(Ok(Message::Ping(payload))) => {
@@ -529,8 +564,12 @@ pub async fn run_websocket_loop<FE, FA>(
     let mut backoff = initial_backoff;
 
     while !*stop_rx.borrow() {
-        match tokio_tungstenite::connect_async(ws_url).await {
-            Ok((ws_stream, _)) => {
+        let connect_result = tokio::select! {
+            _ = stop_rx.changed() => break,
+            res = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(ws_url)) => res,
+        };
+        match connect_result {
+            Ok(Ok((ws_stream, _))) => {
                 info!("Connected to {ws_url}");
                 let mut session = TungsteniteSession::new(ws_stream);
                 let alias_ref: Option<AliasCallback<'_>> =
@@ -549,7 +588,11 @@ pub async fn run_websocket_loop<FE, FA>(
                     Err(err) => warn!("WebSocket loop error ({err}); retrying in {backoff:.0}s"),
                 }
             }
-            Err(err) => warn!("WebSocket loop error ({err}); retrying in {backoff:.0}s"),
+            Ok(Err(err)) => warn!("WebSocket loop error ({err}); retrying in {backoff:.0}s"),
+            Err(_) => warn!(
+                "WebSocket connect timed out after {}s; retrying in {backoff:.0}s",
+                DEFAULT_CONNECT_TIMEOUT.as_secs()
+            ),
         }
 
         if *stop_rx.borrow() {
@@ -560,5 +603,107 @@ pub async fn run_websocket_loop<FE, FA>(
             () = tokio::time::sleep(Duration::from_secs_f64(backoff.max(0.05))) => {}
         }
         backoff = (backoff * 2.0).min(max_backoff);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    struct ChannelWsStream {
+        rx: mpsc::UnboundedReceiver<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+        tx: mpsc::UnboundedSender<Message>,
+    }
+
+    impl Stream for ChannelWsStream {
+        type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    impl Sink<Message> for ChannelWsStream {
+        type Error = tokio_tungstenite::tungstenite::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            let _ = self.tx.send(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tungstenite_session_times_out_when_pong_missing() {
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let stream = ChannelWsStream {
+            rx: in_rx,
+            tx: out_tx,
+        };
+        let mut session = TungsteniteSession::with_timings(
+            stream,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+        );
+
+        let err = session.recv_frame().await.unwrap_err();
+        assert!(matches!(err, WsError::Timeout(_)));
+        assert!(matches!(out_rx.try_recv(), Ok(Message::Ping(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tungstenite_session_stays_alive_when_pong_arrives() {
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let stream = ChannelWsStream {
+            rx: in_rx,
+            tx: out_tx,
+        };
+        let mut session = TungsteniteSession::with_timings(
+            stream,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+        );
+
+        let responder = tokio::spawn(async move {
+            let ping = out_rx.recv().await.unwrap();
+            assert!(matches!(ping, Message::Ping(_)));
+            let _ = in_tx.send(Ok(Message::Pong(Bytes::default())));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = in_tx.send(Ok(Message::Text("{\"type\":\"pong_ok\"}".into())));
+        });
+
+        let frame = session.recv_frame().await.unwrap();
+        assert_eq!(
+            frame,
+            Some(WsFrame::Text("{\"type\":\"pong_ok\"}".to_owned()))
+        );
+        responder.await.unwrap();
     }
 }

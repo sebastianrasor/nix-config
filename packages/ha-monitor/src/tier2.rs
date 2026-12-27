@@ -1,17 +1,18 @@
 //! Tier-2 deep investigator invoking read-only headless Antigravity CLI (`agy -p`).
 
 use std::fs;
-use std::io::Read;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 use tracing::warn;
 
 use crate::config::MonitorConfig;
@@ -123,7 +124,7 @@ pub struct CommandOutput {
 pub type CommandRunFn =
     Arc<dyn Fn(&[String], &Path, f64) -> Result<CommandOutput, Tier2Error> + Send + Sync>;
 
-/// Trait abstracting Tier-2 invocations so daemon logic can be tested with blocking stubs.
+/// Trait abstracting Tier-2 invocations so daemon logic can be tested with async stubs.
 pub trait Tier2Runner: Send + Sync {
     /// Investigate a Tier-1 escalation.
     ///
@@ -136,7 +137,7 @@ pub trait Tier2Runner: Send + Sync {
         context_summary: &str,
         tier1_verdict: &Tier1Verdict,
         recent_episodes: &[String],
-    ) -> Result<Tier2Verdict, Tier2Error>;
+    ) -> impl Future<Output = Result<Tier2Verdict, Tier2Error>> + Send;
 
     /// Run a scheduled deep audit.
     ///
@@ -147,7 +148,7 @@ pub trait Tier2Runner: Send + Sync {
         &self,
         journal_excerpt: &str,
         active_alerts: &[String],
-    ) -> Result<Tier2Verdict, Tier2Error>;
+    ) -> impl Future<Output = Result<Tier2Verdict, Tier2Error>> + Send;
 
     /// Curate staged baseline notes in a dedicated Antigravity conversation.
     ///
@@ -160,7 +161,7 @@ pub trait Tier2Runner: Send + Sync {
         suggested_notes: &[String],
         conversation_id: Option<&str>,
         model: &str,
-    ) -> Result<(String, String), Tier2Error>;
+    ) -> impl Future<Output = Result<(String, String), Tier2Error>> + Send;
 }
 
 #[derive(Deserialize)]
@@ -329,7 +330,7 @@ pub fn parse_agy_output(raw_stdout: &str) -> Result<Tier2Verdict, Tier2Error> {
 }
 
 /// Copy a benign Tier-2 transcript to disk, prune old copies, and remove it from `agy`'s sidebar.
-pub fn archive_and_clean_conversation(
+pub async fn archive_and_clean_conversation(
     agy_bin: &str,
     conversation_id: &str,
     fingerprint: &str,
@@ -393,10 +394,10 @@ pub fn archive_and_clean_conversation(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let result = run_fn.map_or_else(
-        || default_run_subprocess(&args, &cwd, 30.0),
-        |runner| runner(&args, &cwd, 30.0),
-    );
+    let result = match run_fn {
+        Some(runner) => runner(&args, &cwd, 30.0),
+        None => default_run_subprocess(&args, &cwd, 30.0).await,
+    };
     match result {
         Ok(res) if res.returncode != 0 => warn!(
             "Failed to clean benign conversation {conversation_id} (rc={}): {}",
@@ -464,23 +465,14 @@ fn clamp_prompt_with_warn(prompt: &str) -> String {
     safe
 }
 
-fn spawn_pipe_reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut reader) = pipe {
-            let _ = reader.read_to_end(&mut buf);
-        }
-        buf
-    })
-}
-
-/// Execute a subprocess with captured UTF-8 stdout/stderr and a wall-clock timeout.
+/// Execute a subprocess asynchronously with captured UTF-8 stdout/stderr, `kill_on_drop(true)`,
+/// and a wall-clock timeout.
 ///
 /// # Errors
 ///
 /// Returns [`Tier2Error::Io`] if spawning fails or [`Tier2Error::Timeout`] if the child exceeds
 /// `timeout_seconds`.
-pub fn default_run_subprocess(
+pub async fn default_run_subprocess(
     args: &[String],
     cwd: &Path,
     timeout_seconds: f64,
@@ -491,29 +483,43 @@ pub fn default_run_subprocess(
     let mut child = Command::new(program)
         .args(rest)
         .current_dir(cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
 
-    let stdout_handle = spawn_pipe_reader(child.stdout.take());
-    let stderr_handle = spawn_pipe_reader(child.stderr.take());
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_seconds.max(0.001));
-    let status = loop {
-        if let Some(exit_status) = child.try_wait()? {
-            break exit_status;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let timeout = Duration::from_secs_f64(timeout_seconds.max(0.001));
+
+    let read_stdout = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            pipe.read_to_end(&mut buf).await?;
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            return Err(Tier2Error::Timeout(timeout_seconds));
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    };
+    let read_stderr = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            pipe.read_to_end(&mut buf).await?;
         }
-        thread::sleep(Duration::from_millis(25));
+        Ok::<Vec<u8>, std::io::Error>(buf)
     };
 
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let run_fut = async {
+        let (status, stdout_bytes, stderr_bytes) =
+            tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
+        Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
+    };
+
+    let Ok(res) = tokio::time::timeout(timeout, run_fut).await else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(Tier2Error::Timeout(timeout_seconds));
+    };
+    let (status, stdout_bytes, stderr_bytes) = res?;
     Ok(CommandOutput {
         returncode: status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
@@ -602,11 +608,11 @@ impl Tier2Investigator {
         self
     }
 
-    fn exec(&self, cmd: &[String], timeout: f64) -> Result<CommandOutput, Tier2Error> {
-        self.run_fn.as_ref().map_or_else(
-            || default_run_subprocess(cmd, &self.workspace_dir, timeout),
-            |runner| runner(cmd, &self.workspace_dir, timeout),
-        )
+    async fn exec(&self, cmd: &[String], timeout: f64) -> Result<CommandOutput, Tier2Error> {
+        match self.run_fn.as_ref() {
+            Some(runner) => runner(cmd, &self.workspace_dir, timeout),
+            None => default_run_subprocess(cmd, &self.workspace_dir, timeout).await,
+        }
     }
 
     fn build_agy_cmd(&self, prompt: &str, model: &str, timeout_seconds: f64) -> Vec<String> {
@@ -627,7 +633,7 @@ impl Tier2Investigator {
         ]
     }
 
-    fn invoke(
+    async fn invoke(
         &self,
         prompt: &str,
         model: &str,
@@ -640,7 +646,7 @@ impl Tier2Investigator {
             "--json-schema".to_owned(),
             self.schema_file.to_string_lossy().into_owned(),
         ]);
-        let result = self.exec(&cmd, effective_timeout + 30.0)?;
+        let result = self.exec(&cmd, effective_timeout + 30.0).await?;
         if result.returncode != 0 {
             return Err(Tier2Error::AgyFailed(format!(
                 "agy failed (rc={}): {}",
@@ -656,7 +662,7 @@ impl Tier2Investigator {
     /// # Errors
     ///
     /// Returns [`Tier2Error`] on subprocess, timeout, or output parsing failure.
-    pub fn investigate_escalation(
+    pub async fn investigate_escalation(
         &self,
         events: &[SemanticEvent],
         context_summary: &str,
@@ -692,7 +698,7 @@ taps 'Normal (Learn)'.\n\n\
             format_bullets(recent_episodes),
             format_episode(events)
         );
-        self.invoke(&prompt, &self.tier2_model, None)
+        self.invoke(&prompt, &self.tier2_model, None).await
     }
 
     /// Run the scheduled deep audit of the Home Assistant installation.
@@ -700,7 +706,7 @@ taps 'Normal (Learn)'.\n\n\
     /// # Errors
     ///
     /// Returns [`Tier2Error`] on subprocess, timeout, or output parsing failure.
-    pub fn run_deep_audit(
+    pub async fn run_deep_audit(
         &self,
         journal_excerpt: &str,
         active_alerts: &[String],
@@ -728,6 +734,7 @@ media_player.turn_off, climate.turn_off, vacuum.return_to_base) only if immediat
             format_str_list(active_alerts, "none"),
         );
         self.invoke(&prompt, &self.audit_model, Some(self.audit_timeout_seconds))
+            .await
     }
 
     /// Post a deduplicated, safety-checked baseline curation proposal into an `agy` conversation.
@@ -735,7 +742,7 @@ media_player.turn_off, climate.turn_off, vacuum.return_to_base) only if immediat
     /// # Errors
     ///
     /// Returns [`Tier2Error`] on subprocess, timeout, or output parsing failure.
-    pub fn run_baseline_review(
+    pub async fn run_baseline_review(
         &self,
         baseline_text: &str,
         suggested_notes: &[String],
@@ -762,17 +769,15 @@ can reply with which numbers to approve/merge (e.g., `approve 1, 2; drop 3`) or 
             suggested_notes.join("\n"),
         );
         let safe_prompt = clamp_prompt_with_warn(&prompt);
-        let run_with = |resume_id: Option<&str>| {
-            let mut cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout_seconds);
-            if let Some(id) = resume_id {
-                cmd.extend(["--resume".to_owned(), id.to_owned()]);
-            }
-            self.exec(&cmd, self.timeout_seconds + 30.0)
-        };
 
-        let mut result = run_with(conversation_id)?;
+        let mut cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout_seconds);
+        if let Some(id) = conversation_id {
+            cmd.extend(["--resume".to_owned(), id.to_owned()]);
+        }
+        let mut result = self.exec(&cmd, self.timeout_seconds + 30.0).await?;
         if result.returncode != 0 && conversation_id.is_some() {
-            result = run_with(None)?;
+            let fresh_cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout_seconds);
+            result = self.exec(&fresh_cmd, self.timeout_seconds + 30.0).await?;
         }
         if result.returncode != 0 {
             return Err(Tier2Error::AgyFailed(format!(
@@ -793,7 +798,7 @@ can reply with which numbers to approve/merge (e.g., `approve 1, 2; drop 3`) or 
 }
 
 impl Tier2Runner for Tier2Investigator {
-    fn investigate_escalation(
+    async fn investigate_escalation(
         &self,
         events: &[SemanticEvent],
         context_summary: &str,
@@ -807,17 +812,18 @@ impl Tier2Runner for Tier2Investigator {
             tier1_verdict,
             recent_episodes,
         )
+        .await
     }
 
-    fn run_deep_audit(
+    async fn run_deep_audit(
         &self,
         journal_excerpt: &str,
         active_alerts: &[String],
     ) -> Result<Tier2Verdict, Tier2Error> {
-        Self::run_deep_audit(self, journal_excerpt, active_alerts)
+        Self::run_deep_audit(self, journal_excerpt, active_alerts).await
     }
 
-    fn run_baseline_review(
+    async fn run_baseline_review(
         &self,
         baseline_text: &str,
         suggested_notes: &[String],
@@ -825,5 +831,6 @@ impl Tier2Runner for Tier2Investigator {
         model: &str,
     ) -> Result<(String, String), Tier2Error> {
         Self::run_baseline_review(self, baseline_text, suggested_notes, conversation_id, model)
+            .await
     }
 }

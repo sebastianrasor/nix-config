@@ -1,6 +1,6 @@
 //! Integration tests for daemon Tier-2 decoupling, flush-time snapshots, and in-flight dedup.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ha_monitor::alerts::{AlertManager, BenignClearanceTracker};
@@ -13,7 +13,7 @@ use ha_monitor::tier2::{Tier2Error, Tier2Runner, Tier2Verdict};
 use regex::Regex;
 use serde_json::json;
 use tempfile::tempdir;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 struct StubTier1 {
@@ -38,44 +38,44 @@ impl Tier1Evaluator for StubTier1 {
     }
 }
 
-struct Gate {
+struct AsyncGate {
     flag: Mutex<bool>,
-    cv: Condvar,
+    notify: Notify,
 }
 
-impl Gate {
-    const fn new() -> Self {
+impl AsyncGate {
+    fn new() -> Self {
         Self {
             flag: Mutex::new(false),
-            cv: Condvar::new(),
+            notify: Notify::new(),
         }
     }
 
     fn set(&self) {
-        let mut guard = self.flag.lock().unwrap();
-        *guard = true;
-        drop(guard);
-        self.cv.notify_all();
+        *self.flag.lock().unwrap() = true;
+        self.notify.notify_waiters();
     }
 
-    fn wait_timeout(&self, timeout: Duration) -> bool {
-        let guard = self.flag.lock().unwrap();
-        let (guard, _) = self
-            .cv
-            .wait_timeout_while(guard, timeout, |flag| !*flag)
-            .unwrap();
-        *guard
+    async fn wait_timeout(&self, timeout: Duration) -> bool {
+        if *self.flag.lock().unwrap() {
+            return true;
+        }
+        let notified = self.notify.notified();
+        if *self.flag.lock().unwrap() {
+            return true;
+        }
+        tokio::time::timeout(timeout, notified).await.is_ok()
     }
 }
 
 struct BlockingTier2 {
-    started: Gate,
-    release: Gate,
+    started: AsyncGate,
+    release: AsyncGate,
     calls: Mutex<Vec<String>>,
 }
 
 impl Tier2Runner for BlockingTier2 {
-    fn investigate_escalation(
+    async fn investigate_escalation(
         &self,
         _events: &[SemanticEvent],
         context_summary: &str,
@@ -84,7 +84,7 @@ impl Tier2Runner for BlockingTier2 {
     ) -> Result<Tier2Verdict, Tier2Error> {
         self.calls.lock().unwrap().push(context_summary.to_owned());
         self.started.set();
-        self.release.wait_timeout(Duration::from_secs(5));
+        self.release.wait_timeout(Duration::from_secs(5)).await;
         Ok(Tier2Verdict {
             alert: false,
             severity: "none".to_owned(),
@@ -103,8 +103,8 @@ impl Tier2Runner for BlockingTier2 {
         &self,
         _journal_excerpt: &str,
         _active_alerts: &[String],
-    ) -> Result<Tier2Verdict, Tier2Error> {
-        unreachable!("not used")
+    ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!("not used"))
     }
 
     fn run_baseline_review(
@@ -113,8 +113,8 @@ impl Tier2Runner for BlockingTier2 {
         _suggested_notes: &[String],
         _conversation_id: Option<&str>,
         _model: &str,
-    ) -> Result<(String, String), Tier2Error> {
-        unreachable!("not used")
+    ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!("not used"))
     }
 }
 
@@ -141,8 +141,8 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
         seen_contexts: Mutex::new(Vec::new()),
     };
     let tier2 = Arc::new(BlockingTier2 {
-        started: Gate::new(),
-        release: Gate::new(),
+        started: AsyncGate::new(),
+        release: AsyncGate::new(),
         calls: Mutex::new(Vec::new()),
     });
     let alerts = Arc::new(AlertManager::new(
@@ -195,12 +195,7 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
     )
     .await;
     assert_eq!(tasks.len(), 1);
-    let tier2_wait = Arc::clone(&tier2);
-    let started = tokio::task::spawn_blocking(move || {
-        tier2_wait.started.wait_timeout(Duration::from_secs(2))
-    })
-    .await
-    .unwrap();
+    let started = tier2.started.wait_timeout(Duration::from_secs(2)).await;
     assert!(started);
     assert_eq!(tier1.seen_contexts.lock().unwrap()[0], flush_snapshot);
     assert_eq!(tier2.calls.lock().unwrap()[0], flush_snapshot);
@@ -283,8 +278,8 @@ async fn ignore_records_compact_factual_summary_not_tier1_prose() {
         seen_contexts: Mutex::new(Vec::new()),
     };
     let tier2 = Arc::new(BlockingTier2 {
-        started: Gate::new(),
-        release: Gate::new(),
+        started: AsyncGate::new(),
+        release: AsyncGate::new(),
         calls: Mutex::new(Vec::new()),
     });
     let alerts = Arc::new(AlertManager::new(
@@ -351,20 +346,20 @@ impl Tier2Runner for StubAuditTier2 {
         _context_summary: &str,
         _tier1_verdict: &Tier1Verdict,
         _recent_episodes: &[String],
-    ) -> Result<Tier2Verdict, Tier2Error> {
-        unreachable!()
+    ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!())
     }
 
     fn run_deep_audit(
         &self,
         journal_excerpt: &str,
         _active_alerts: &[String],
-    ) -> Result<Tier2Verdict, Tier2Error> {
+    ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
         self.seen_excerpts
             .lock()
             .unwrap()
             .push(journal_excerpt.to_owned());
-        Ok(Tier2Verdict {
+        std::future::ready(Ok(Tier2Verdict {
             alert: false,
             severity: "none".to_owned(),
             fingerprint: "audit_clean".to_owned(),
@@ -375,7 +370,7 @@ impl Tier2Runner for StubAuditTier2 {
             proposed_actions: vec![],
             raw_status: "SUCCESS".to_owned(),
             conversation_id: String::new(),
-        })
+        }))
     }
 
     fn run_baseline_review(
@@ -384,8 +379,8 @@ impl Tier2Runner for StubAuditTier2 {
         _suggested_notes: &[String],
         _conversation_id: Option<&str>,
         _model: &str,
-    ) -> Result<(String, String), Tier2Error> {
-        unreachable!()
+    ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!())
     }
 }
 
