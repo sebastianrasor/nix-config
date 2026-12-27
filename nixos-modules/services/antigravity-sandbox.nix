@@ -208,13 +208,54 @@ let
     fi
   '';
 
-  jjConfigFile = (pkgs.formats.toml { }).generate "jj-config.toml" {
-    user = {
-      name = cfg.jj.userName;
-      email = cfg.jj.userEmail;
-    };
-    git.write-change-id-header = false;
+  jjConfigFile = (pkgs.formats.toml { }).generate "jj-config.toml" (
+    {
+      user = {
+        name = cfg.jj.userName;
+        email = cfg.jj.userEmail;
+      };
+      git.write-change-id-header = false;
+    }
+    // lib.optionalAttrs cfg.githubApp.enable {
+      templates.git_push_bookmark = ''"${cfg.githubApp.branchPrefix}" ++ change_id.short()'';
+    }
+  );
+
+  gitConfigFile = pkgs.writeText "sandbox-git-config" ''
+    [credential "https://github.com"]
+      helper =
+      helper = !${lib.getExe pkgs.github-app-token} git-credential --config-dir ${lib.escapeShellArg cfg.githubApp.configDir}
+  '';
+
+  ghWrapped = pkgs.writeShellApplication {
+    name = "gh";
+    runtimeInputs = [ pkgs.github-app-token ];
+    text = ''
+      if [ -z "''${GH_TOKEN:-}" ] && [ -z "''${GITHUB_TOKEN:-}" ]; then
+        token="$(github-app-token token --optional --config-dir ${lib.escapeShellArg cfg.githubApp.configDir})" || true
+        if [ -n "$token" ]; then
+          export GH_TOKEN="$token"
+        fi
+      fi
+      exec ${lib.getExe pkgs.gh} "$@"
+    '';
   };
+
+  githubPrRuleFile = pkgs.writeText "github-pr-workflow.md" ''
+    ---
+    trigger: model_decision
+    description: "Use whenever preparing, pushing, updating, or checking pull requests or branches in GitHub repositories such as nix-config."
+    ---
+
+    When proposing changes in a GitHub repository from this sandbox:
+    - Fetch `origin` (`jj --no-pager git fetch --remote origin`) and base your work directly on `main@origin`.
+    - Keep every pull request strictly **1 commit** with a bookmark prefixed with `${cfg.githubApp.branchPrefix}`:
+      - **Single logical change:** create 1 commit atop `main@origin` on `${cfg.githubApp.branchPrefix}<short-topic>`, push it with `jj --no-pager git push --remote origin --bookmark <bookmark>`, and open a PR with `gh pr create --base main --head <bookmark> --title "..." --body "..."`.
+      - **Multi-step change that cleanly decomposes into independent commits:** stack single-commit bookmarks `${cfg.githubApp.branchPrefix}<step-1>`, `${cfg.githubApp.branchPrefix}<step-2>`, etc., push them together with `jj --no-pager git push --remote origin --bookmark <step-1> --bookmark <step-2> ...`, and open stacked PRs where the bottom PR targets `--base main` and each upper PR targets `--base ${cfg.githubApp.branchPrefix}<previous>`.
+    - Poll Hydra CI with `gh pr checks <PR#>` or `gh api repos/<owner>/<repo>/commits/<sha>/status` until `ci/hydra:required` finishes on every layer. If any check fails, fix it in the owning commit, let `jj` rebase any upper commits in the stack, push the updated `${cfg.githubApp.branchPrefix}` bookmark(s), and re-check until green.
+    - Never push to `main` and never merge pull requests — leave the green, single-commit PR (or stack) ready for the user to review and sign with their YubiKey.
+    - Forget local `${cfg.githubApp.branchPrefix}*` bookmarks once their changes have landed on `main@origin`.
+  '';
 
   guestVolumes = [
     {
@@ -417,6 +458,22 @@ in
         type = lib.types.str;
         default = "git@${constants.domain}";
         description = "Jujutsu user.email configured inside the MicroVM.";
+      };
+    };
+
+    githubApp = {
+      enable = lib.mkEnableOption "GitHub App authentication for pushing PR branches from the sandbox";
+
+      configDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/antigravity/home/.config/github-app";
+        description = "Directory containing app-id, installation-id, and private-key.pem inside the MicroVM.";
+      };
+
+      branchPrefix = lib.mkOption {
+        type = lib.types.str;
+        default = "agy/";
+        description = "Prefix applied to sandbox-pushed jj bookmarks.";
       };
     };
 
@@ -785,6 +842,13 @@ in
             ++ lib.optionals (cfg.mcpServers != { }) [
               "L+ /var/lib/antigravity/home/.gemini/config/mcp_config.json - - - - ${mcpConfigFile}"
             ]
+            ++ lib.optionals cfg.githubApp.enable [
+              "d ${cfg.githubApp.configDir} 0700 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.config/git 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.gemini/config/rules 0750 antigravity antigravity -"
+              "L+ /var/lib/antigravity/home/.config/git/config - - - - ${gitConfigFile}"
+              "L+ /var/lib/antigravity/home/.gemini/config/rules/github-pr-workflow.md - - - - ${githubPrRuleFile}"
+            ]
             ++ lib.optionals cfg.haMonitor.enable [
               "d ${haMonitorDir} 0750 antigravity antigravity -"
               "d ${haMonitorDir}/data 0750 antigravity antigravity -"
@@ -884,6 +948,10 @@ in
                 jujutsu
                 python3
                 ripgrep
+              ]
+              ++ lib.optionals cfg.githubApp.enable [
+                ghWrapped
+                pkgs.github-app-token
               ]
               ++ lib.optional cfg.haMonitor.enable pkgs.ha-monitor
               ++ cfg.extraPackages;
