@@ -59,15 +59,19 @@ in
         jinja = true;
         reasoning = "on";
         reasoning-format = "deepseek";
-        reasoning-budget = 256;
         cache-ram = 2048;
         parallel = 1;
         temp = 1.0;
         top-k = 64;
         top-p = 0.95;
-        no-webui = true;
       }
       // cfg.extraSettings;
+    };
+
+    sebastianrasor.reverse-proxy.proxies."llama" = {
+      target = "http://${cfg.host}:${toString cfg.port}";
+      proxyBuffering = false;
+      timeout = "300s";
     };
 
     boot.kernel.sysctl."net.ipv4.ip_nonlocal_bind" = lib.mkIf (

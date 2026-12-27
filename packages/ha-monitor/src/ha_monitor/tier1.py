@@ -222,6 +222,7 @@ class Tier1Watcher:
                 {"role": "user", "content": user_content},
             ],
             "max_tokens": 768,
+            "reasoning_budget_tokens": 256,
             "chat_template_kwargs": {"enable_thinking": True},
             "response_format": {
                 "type": "json_schema",

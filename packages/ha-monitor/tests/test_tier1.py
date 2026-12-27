@@ -79,6 +79,7 @@ class Tier1WatcherTest(unittest.TestCase):
                 {"enable_thinking": True},
             )
             self.assertEqual(captured[0]["payload"]["max_tokens"], 768)
+            self.assertEqual(captured[0]["payload"]["reasoning_budget_tokens"], 256)
             self.assertNotIn("temperature", captured[0]["payload"])
 
     def test_malformed_json_falls_back_to_log_watch(self) -> None:
