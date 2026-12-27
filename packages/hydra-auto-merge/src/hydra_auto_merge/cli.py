@@ -301,7 +301,6 @@ def run_once(
         cached_skip = state.skipped.get(pr_num)
         if cached_skip and cached_skip[0] == head_sha and cached_skip[1] in {
             "unsigned",
-            "multi_commit",
             "invalid_parents",
         }:
             continue
@@ -324,13 +323,6 @@ def run_once(
             continue
         if (full_pr.get("head") or {}).get("sha") != head_sha:
             continue
-        if full_pr.get("commits") != 1:
-            emit(
-                f"PR #{pr_num} ({head_sha[:12]}): expected 1 commit, "
-                f"found {full_pr.get('commits')}; skipping"
-            )
-            state.skipped[pr_num] = (head_sha, "multi_commit")
-            continue
 
         ref_path = urllib.parse.quote(base, safe="/")
         _, ref_payload, _ = client.request(
@@ -340,6 +332,16 @@ def run_once(
         main_sha = ((ref_payload or {}).get("object") or {}).get("sha") if isinstance(ref_payload, dict) else None
         if not isinstance(main_sha, str) or not main_sha:
             raise RuntimeError(f"Could not resolve HEAD SHA for {base}")
+
+        if full_pr.get("commits") != 1:
+            multi_key = f"multi_commit:{main_sha}"
+            if cached_skip != (head_sha, multi_key):
+                emit(
+                    f"PR #{pr_num} ({head_sha[:12]}): expected 1 commit, "
+                    f"found {full_pr.get('commits')}; skipping"
+                )
+            state.skipped[pr_num] = (head_sha, multi_key)
+            continue
 
         if cached_skip == (head_sha, f"outdated:{main_sha}"):
             continue

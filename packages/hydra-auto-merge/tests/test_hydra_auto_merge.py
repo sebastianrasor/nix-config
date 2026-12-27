@@ -345,8 +345,69 @@ class HydraAutoMergeTests(unittest.TestCase):
                 log=lambda _: None,
             )
             self.assertEqual(merged, 0)
-            self.assertEqual(state.skipped[15], ("a" * 40, "multi_commit"))
+            self.assertEqual(state.skipped[15], ("a" * 40, f"multi_commit:{fx.base_sha}"))
             self.assertNotIn(16, state.skipped)
+
+    def test_multi_commit_recovers_after_retarget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = GitRepoFixture(Path(tmp))
+            head_sha = fx._commit("rt.txt", "retarget\n", "retarget", sign_key=fx.good_key)
+            fx.push_pr_ref(19, head_sha)
+            pr_list_item = _pr_item(19, head_sha, commits=2)
+            client = FakeGitHubClient(
+                pulls_list=[pr_list_item],
+                full_prs={19: _pr_item(19, head_sha, commits=2)},
+                statuses=_success_status(head_sha),
+                main_sha=fx.base_sha,
+            )
+            state = cli.PollState()
+            logs: list[str] = []
+
+            merged1 = cli.run_once(
+                client=client,
+                state=state,
+                repo="owner/repo",
+                base="main",
+                required_context="ci/hydra:required",
+                allowed_signers=fx.allowed_signers,
+                verifier=fx.make_verifier(),
+                log=logs.append,
+            )
+            self.assertEqual(merged1, 0)
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(state.skipped[19], (head_sha, f"multi_commit:{fx.base_sha}"))
+
+            # Second poll with unchanged transient multi_commit does not spam logs.
+            merged2 = cli.run_once(
+                client=client,
+                state=state,
+                repo="owner/repo",
+                base="main",
+                required_context="ci/hydra:required",
+                allowed_signers=fx.allowed_signers,
+                verifier=fx.make_verifier(),
+                log=logs.append,
+            )
+            self.assertEqual(merged2, 0)
+            self.assertEqual(len(logs), 1)
+
+            # Once GitHub finishes retargeting and reports 1 commit, PR merges cleanly.
+            client.full_prs[19] = _pr_item(19, head_sha, commits=1)
+            merged3 = cli.run_once(
+                client=client,
+                state=state,
+                repo="owner/repo",
+                base="main",
+                required_context="ci/hydra:required",
+                allowed_signers=fx.allowed_signers,
+                verifier=fx.make_verifier(),
+                log=logs.append,
+            )
+            self.assertEqual(merged3, 1)
+            self.assertEqual(
+                client.patches,
+                [("/repos/owner/repo/git/refs/heads/main", {"sha": head_sha, "force": False})],
+            )
 
     def test_pending_status_retries_until_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
