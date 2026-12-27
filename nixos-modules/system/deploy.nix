@@ -18,6 +18,7 @@ let
       HOME = "/root";
     };
     runtimeInputs = [
+      pkgs.jq
       pkgs.natscli
       config.nix.package.out
       config.system.build.nixos-rebuild
@@ -26,6 +27,14 @@ let
     text = ''
       store_path="$1"
       suffix="$2"
+      deployment_id=""
+      read -r deployment_id _ <<< "$suffix" || true
+      log_key="${hostName}''${deployment_id:+_''${deployment_id}}"
+      prev_system=$(readlink -f /run/current-system 2>/dev/null || true)
+      started_at=$(date +%s)
+      log_file=$(mktemp)
+      diff_file=$(mktemp)
+      trap 'rm -f "$log_file" "$diff_file"' EXIT
 
       put_status() {
         local value="$1"
@@ -36,6 +45,38 @@ let
           sleep 2
         done
         return 1
+      }
+
+      put_log() {
+        local phase="$1" finished_at="''${2:-}" payload
+        payload=$(
+          jq -n \
+            --arg host "${hostName}" \
+            --arg store_path "$store_path" \
+            --arg prev_path "$prev_system" \
+            --arg phase "$phase" \
+            --argjson started_at "$started_at" \
+            --arg finished_at "$finished_at" \
+            --rawfile diff "$diff_file" \
+            --rawfile log "$log_file" \
+            '{
+              host: $host,
+              store_path: $store_path,
+              previous_path: $prev_path,
+              phase: $phase,
+              started_at: $started_at,
+              finished_at: (if $finished_at == "" then null else ($finished_at | tonumber) end),
+              diff: ($diff | if length > 20000 then "... (truncated)\n" + .[-19984:] else . end),
+              log: ($log | if length > 40000 then "... (truncated)\n" + .[-39984:] else . end)
+            }'
+        ) || return 0
+        for _ in 1 2 3; do
+          if printf '%s\n' "$payload" | nats --server="${serverUrl}" kv put deploy_logs "$log_key" >/dev/null 2>&1; then
+            return 0
+          fi
+          sleep 1
+        done
+        return 0
       }
 
       realise_closure() {
@@ -58,8 +99,9 @@ let
         nixos-rebuild switch --store-path "$store_path"
       }
 
-      put_status "in_progress $store_path$suffix" || true
       ${lib.optionalString (cfg.server.enable && peerHosts != [ ]) ''
+        put_log "waiting_for_peers"
+        put_status "in_progress $store_path$suffix" || true
         sleep 5
         for _ in {1..150}; do
           peers_busy=0
@@ -82,10 +124,24 @@ let
           sleep 2
         done
       ''}
-      if realise_closure && switch_system; then
+      put_log "realising"
+      put_status "in_progress $store_path$suffix" || true
+      if ! realise_closure 2>&1 | tee -a "$log_file"; then
+        put_log "failed_realise" "$(date +%s)"
+        put_status "failed $store_path$suffix" || true
+        exit 1
+      fi
+      if [ -n "$prev_system" ] && [ -e "$prev_system" ]; then
+        nix --extra-experimental-features nix-command store diff-closures "$prev_system" "$store_path" >"$diff_file" 2>/dev/null || true
+      fi
+      put_log "switching"
+      put_status "in_progress $store_path$suffix" || true
+      if switch_system 2>&1 | tee -a "$log_file"; then
+        put_log "succeeded" "$(date +%s)"
         put_status "succeeded $store_path$suffix" || true
         exit 0
       fi
+      put_log "failed_switch" "$(date +%s)"
       put_status "failed $store_path$suffix" || true
       exit 1
     '';

@@ -48,12 +48,12 @@
     homebox.enable = true;
     hydra = {
       enable = true;
-      autoMerge = {
-        enable = true;
+      githubApp = {
         appId = "6418435";
         installationId = "198127537";
         privateKeyFile = config.sops.secrets."github/apps/merger/privateKey".path;
       };
+      autoMerge.enable = true;
     };
     immich.enable = true;
     intel-arc.enable = true;
