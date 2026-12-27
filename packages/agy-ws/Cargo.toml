@@ -18,11 +18,14 @@ pedantic = "warn"
 nursery = "warn"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+brush-parser = "0.5"
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+fs-err = "3"
+nutype = { version = "0.8", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-shlex = "1"
-thiserror = "2"
-
-[dev-dependencies]
+soft-canonicalize = "0.5"
 tempfile = "3"
+thiserror = "2"

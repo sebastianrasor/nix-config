@@ -1,8 +1,12 @@
 //! CLI entrypoint for `agy-ws`.
 
-use std::io;
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
+use std::time::Duration;
 
+use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{Parser, Subcommand};
 
 use agy_ws::hook::run_hook_io;
@@ -10,49 +14,85 @@ use agy_ws::pool::{
     ConversationId, PoolConfig, PoolStatusReport, ReleaseMode, RepoName, WorkspacePool,
 };
 
+/// Optional timeout in seconds: treats empty env/flag values as unset, rejects invalid integers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OptSeconds(Option<u64>);
+
+impl FromStr for OptSeconds {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            Ok(Self(None))
+        } else {
+            trimmed.parse().map(|secs| Self(Some(secs)))
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "agy-ws",
     about = "Manage pooled Jujutsu workspaces for concurrent Antigravity sessions."
 )]
 struct Cli {
+    /// Workspace root containing canonical jj repositories.
+    #[arg(
+        long,
+        global = true,
+        env = "AGY_WS_ROOT",
+        value_parser = OsStringValueParser::new().map(PathBuf::from)
+    )]
+    root: Option<PathBuf>,
+    /// Directory for leases, locks, and hook orientation markers.
+    #[arg(
+        long,
+        global = true,
+        env = "AGY_WS_STATE_DIR",
+        value_parser = OsStringValueParser::new().map(PathBuf::from)
+    )]
+    state_dir: Option<PathBuf>,
+    /// Antigravity brain directory used to detect owner activity.
+    #[arg(
+        long,
+        global = true,
+        env = "AGY_WS_BRAIN_DIR",
+        value_parser = OsStringValueParser::new().map(PathBuf::from)
+    )]
+    brain_dir: Option<PathBuf>,
+    /// Idle timeout in seconds before a clean lease may be reclaimed.
+    #[arg(long, global = true, env = "AGY_WS_STALE_SECONDS")]
+    stale_seconds: Option<OptSeconds>,
     #[command(subcommand)]
-    command: Commands,
+    command: Command,
 }
 
 #[derive(Debug, Subcommand)]
-enum Commands {
+enum Command {
     /// Claim an isolated jj workspace for a conversation.
     Claim {
-        /// Canonical repo directory name under the workspace root (e.g. nix-config).
         repo: RepoName,
-        /// Antigravity conversation ID.
         #[arg(long)]
         conv: ConversationId,
     },
     /// Release a leased jj workspace back to the pool.
     Release {
-        /// Canonical repo directory name.
         repo: RepoName,
-        /// Antigravity conversation ID.
         #[arg(long)]
         conv: ConversationId,
-        /// Release even if working copy is dirty.
         #[arg(long)]
         force: bool,
     },
     /// Show pooled workspaces and active leases.
     Status {
-        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
     /// Forget and remove excess clean unleased slots.
     Prune {
-        /// Limit pruning to one repo.
         #[arg(long)]
         repo: Option<RepoName>,
-        /// Number of warm clean slots to keep per repo.
         #[arg(long, default_value_t = 2)]
         keep: usize,
     },
@@ -60,108 +100,140 @@ enum Commands {
     Hook,
 }
 
-fn print_status(report: &PoolStatusReport, as_json: bool) -> ExitCode {
+fn print_status(report: &PoolStatusReport, as_json: bool) -> anyhow::Result<()> {
     if as_json {
-        return match serde_json::to_string_pretty(report) {
-            Ok(text) => {
-                println!("{text}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        };
+        let mut out = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut out, report)?;
+        writeln!(out)?;
+        return Ok(());
     }
-
     if report.repos.is_empty() {
         println!(
             "No canonical jj repositories found under {}",
             report.root.display()
         );
-        return ExitCode::SUCCESS;
+        return Ok(());
     }
-
     for (repo, info) in &report.repos {
         println!("{repo} ({}):", info.canonical_path.display());
         if info.slots.is_empty() {
             println!("  (no pooled slots yet)");
-            continue;
         }
-        for slot in &info.slots {
-            let owner = slot
+        for s in &info.slots {
+            let owner = s
                 .conversation_id
                 .as_ref()
                 .map_or("unleased", ConversationId::as_str);
-            let stale = if slot.stale { " [stale]" } else { "" };
+            let stale = if s.stale { " [stale]" } else { "" };
             println!(
                 "  slot-{} ({}): state={} owner={owner}{stale} path={}",
-                slot.slot,
-                slot.workspace_name,
-                slot.state,
-                slot.path.display()
+                s.slot,
+                s.workspace_name,
+                s.state,
+                s.path.display()
             );
         }
     }
-    ExitCode::SUCCESS
+    Ok(())
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let pool = WorkspacePool::new(PoolConfig::from_env());
-
-    match cli.command {
-        Commands::Hook => {
-            let _ = run_hook_io(io::stdin().lock(), io::stdout().lock(), &pool);
-            ExitCode::SUCCESS
+fn run(command: Command, pool: &WorkspacePool) -> anyhow::Result<()> {
+    match command {
+        Command::Hook => {
+            // Antigravity hooks must fail open so broken pipes or bad input never wedge sessions.
+            let _ = run_hook_io(io::stdin().lock(), io::stdout().lock(), pool);
         }
-        Commands::Claim { repo, conv } => match pool.claim(&repo, &conv) {
-            Ok(lease) => {
-                println!("{}", lease.path.display());
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        Commands::Release { repo, conv, force } => {
+        Command::Claim { repo, conv } => println!("{}", pool.claim(&repo, &conv)?.path.display()),
+        Command::Release { repo, conv, force } => {
             let mode = if force {
                 ReleaseMode::Force
             } else {
                 ReleaseMode::IfClean
             };
-            match pool.release(&repo, &conv, mode) {
-                Ok(true) => {
-                    println!("released {repo} lease for {conv}");
-                    ExitCode::SUCCESS
-                }
-                Ok(false) => {
-                    println!("no active {repo} lease for {conv}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
+            let verb = if pool.release(&repo, &conv, mode)? {
+                "released"
+            } else {
+                "no active"
+            };
+            println!("{verb} {repo} lease for {conv}");
+        }
+        Command::Status { json } => print_status(&pool.status(), json)?,
+        Command::Prune { repo, keep } => {
+            let removed = pool.prune(repo.as_ref(), keep)?;
+            if removed.is_empty() {
+                println!("nothing to prune");
+            }
+            for path in removed {
+                println!("pruned {}", path.display());
             }
         }
-        Commands::Status { json: as_json } => print_status(&pool.status(), as_json),
-        Commands::Prune { repo, keep } => match pool.prune(repo.as_ref(), keep) {
-            Ok(removed) => {
-                if removed.is_empty() {
-                    println!("nothing to prune");
-                } else {
-                    for path in removed {
-                        println!("pruned {}", path.display());
-                    }
-                }
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let Cli {
+        root,
+        state_dir,
+        brain_dir,
+        stale_seconds,
+        command,
+    } = Cli::parse();
+    let mut cfg = PoolConfig::default();
+    if let Some(p) = root.filter(|p| !p.as_os_str().is_empty()) {
+        cfg = cfg.with_root(p);
+    }
+    if let Some(p) = state_dir.filter(|p| !p.as_os_str().is_empty()) {
+        cfg = cfg.with_state_dir(p);
+    }
+    if let Some(p) = brain_dir.filter(|p| !p.as_os_str().is_empty()) {
+        cfg = cfg.with_brain_dir(p);
+    }
+    if let Some(secs) = stale_seconds.and_then(|s| s.0) {
+        cfg = cfg.with_stale_timeout(Duration::from_secs(secs));
+    }
+    match run(command, &WorkspacePool::new(cfg)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_seconds_treats_empty_as_unset_and_rejects_invalid() {
+        assert_eq!(OptSeconds::from_str("120").unwrap(), OptSeconds(Some(120)));
+        assert_eq!(OptSeconds::from_str("").unwrap(), OptSeconds(None));
+        assert_eq!(OptSeconds::from_str("  ").unwrap(), OptSeconds(None));
+        assert!(OptSeconds::from_str("abc").is_err());
+
+        let parsed = Cli::try_parse_from(["agy-ws", "--stale-seconds", "120", "status"]).unwrap();
+        assert_eq!(parsed.stale_seconds, Some(OptSeconds(Some(120))));
+        let empty = Cli::try_parse_from(["agy-ws", "--stale-seconds", "", "status"]).unwrap();
+        assert_eq!(empty.stale_seconds, Some(OptSeconds(None)));
+        assert!(Cli::try_parse_from(["agy-ws", "--stale-seconds", "abc", "status"]).is_err());
+    }
+
+    #[test]
+    fn empty_path_flags_parse_and_are_ignored() {
+        let parsed = Cli::try_parse_from([
+            "agy-ws",
+            "--root",
+            "",
+            "--state-dir",
+            "",
+            "--brain-dir",
+            "",
+            "status",
+        ])
+        .unwrap();
+        assert_eq!(parsed.root, Some(PathBuf::new()));
+        assert_eq!(parsed.state_dir, Some(PathBuf::new()));
+        assert_eq!(parsed.brain_dir, Some(PathBuf::new()));
     }
 }
