@@ -451,6 +451,34 @@ class HydraAutoMergeTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             print_mock.assert_called_once()
 
+    def test_startup_logs_watching_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(cli, "fetch_app_token", return_value="ghs_test"),
+                mock.patch.object(cli, "run_once", return_value=0),
+                mock.patch("builtins.print") as print_mock,
+            ):
+                rc = cli.main(
+                    [
+                        "--repo",
+                        "owner/repo",
+                        "--base",
+                        "main",
+                        "--poll-interval",
+                        "20",
+                        "--allowed-signers",
+                        os.path.join(tmp, "allowed_signers"),
+                        "--github-app-dir",
+                        tmp,
+                        "--once",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            print_mock.assert_called_once_with(
+                "Watching owner/repo (base=main, interval=20s)",
+                flush=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

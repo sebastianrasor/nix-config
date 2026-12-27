@@ -26,6 +26,7 @@ class PollState:
     cached_pulls: list[dict] = field(default_factory=list)
     skipped: dict[int, tuple[str, str]] = field(default_factory=dict)
     waiting_for_creds_logged: bool = False
+    watching_logged: bool = False
 
 
 class GitHubAPIError(RuntimeError):
@@ -412,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
                 private_key=args.private_key,
             )
             if token is None:
+                state.watching_logged = False
                 if not state.waiting_for_creds_logged:
                     print(
                         f"Waiting for GitHub App credentials in {args.github_app_dir}",
@@ -420,6 +422,12 @@ def main(argv: list[str] | None = None) -> int:
                     state.waiting_for_creds_logged = True
             else:
                 state.waiting_for_creds_logged = False
+                if not state.watching_logged:
+                    print(
+                        f"Watching {args.repo} (base={args.base}, interval={args.poll_interval}s)",
+                        flush=True,
+                    )
+                    state.watching_logged = True
                 client = GitHubClient(token, api_base=args.api_base)
                 run_once(
                     client=client,
