@@ -1,4 +1,4 @@
-{ constants, ... }:
+{ constants, self, ... }:
 {
   config,
   lib,
@@ -7,9 +7,44 @@
 }:
 let
   cfg = config.sebastianrasor.hydra;
+  deployCfg = config.sebastianrasor.deploy;
+  irohServerActive = deployCfg.server.enable && deployCfg.iroh.serverEndpointId != null;
   natsUrl = "nats://127.0.0.1:${toString config.services.nats.port}";
   hydraApi = "http://${config.services.hydra.listenHost}:${toString config.services.hydra.port}";
   deployLogsUrl = "https://deploy-logs.${config.sebastianrasor.reverse-proxy.baseDomainName}";
+  harmoniaUrl =
+    if config.sebastianrasor.harmonia.enable then
+      let
+        rawHost = config.sebastianrasor.harmonia.host;
+        host =
+          if rawHost == "0.0.0.0" || rawHost == "::" then
+            "127.0.0.1"
+          else if lib.hasInfix ":" rawHost && !(lib.hasPrefix "[" rawHost) then
+            "[${rawHost}]"
+          else
+            rawHost;
+      in
+      "http://${host}:${toString config.sebastianrasor.harmonia.port}"
+    else
+      "http://127.0.0.1:5000";
+  serverSecretKeyPath =
+    if deployCfg.iroh.serverSecretKeyFile != null then
+      "${deployCfg.iroh.serverSecretKeyFile}"
+    else
+      config.sops.secrets."deploy/irohKeys/server".path;
+  irohPeerArgs = lib.pipe self.nixosConfigurations [
+    (lib.mapAttrsToList (
+      host: hostCfg:
+      let
+        id = hostCfg.config.sebastianrasor.deploy.iroh.endpointId;
+      in
+      lib.optionals (id != null) [
+        "--peer"
+        "${host}=${id}"
+      ]
+    ))
+    lib.concatLists
+  ];
 
   allowedSignersFile = pkgs.writeText "hydra-allowed-signers" (
     lib.concatMapStringsSep "\n" (
@@ -37,32 +72,45 @@ let
     "${cfg.githubApp.privateKeyFile}"
   ];
 
-  notifyDeploy = pkgs.writeShellScript "hydra-notify-deploy" ''
-    exec ${
-      lib.escapeShellArgs (
-        [
-          (lib.getExe pkgs.hydra-deploy)
-          "notify"
-          "--hydra-api"
-          hydraApi
-          "--hydra-url"
-          config.services.hydra.hydraURL
-          "--nats-url"
-          natsUrl
-        ]
-        ++ (
-          if cfg.verifyDeploySignature then
+  notifyDeploy =
+    if irohServerActive then
+      pkgs.writeShellScript "hydra-notify-deploy" ''
+        exec ${
+          lib.escapeShellArgs [
+            (lib.getExe' pkgs.nix-deploy "deploy")
+            "notify"
+            "--control-socket"
+            "/run/hydra-deploy/control.sock"
+          ]
+        }
+      ''
+    else
+      pkgs.writeShellScript "hydra-notify-deploy" ''
+        exec ${
+          lib.escapeShellArgs (
             [
-              "--allowed-signers"
-              "${allowedSignersFile}"
+              (lib.getExe pkgs.hydra-deploy)
+              "notify"
+              "--hydra-api"
+              hydraApi
+              "--hydra-url"
+              config.services.hydra.hydraURL
+              "--nats-url"
+              natsUrl
             ]
-          else
-            [ "--no-verify-signature" ]
-        )
-        ++ githubAppArgs
-      )
-    }
-  '';
+            ++ (
+              if cfg.verifyDeploySignature then
+                [
+                  "--allowed-signers"
+                  "${allowedSignersFile}"
+                ]
+              else
+                [ "--no-verify-signature" ]
+            )
+            ++ githubAppArgs
+          )
+        }
+      '';
 in
 {
   options.sebastianrasor.hydra = {
@@ -226,9 +274,93 @@ in
           "authentik.service"
           "nginx.service"
         ];
-        hydra-notify.after = [ "nats.service" ];
+        hydra-notify.after = if irohServerActive then [ "deploy-server.service" ] else [ "nats.service" ];
 
-        hydra-deploy-status = {
+        deploy-server = lib.mkIf irohServerActive {
+          description = "Iroh NixOS deployment hub, Harmonia proxy, GitHub sync, and log server";
+          after = [
+            "network-online.target"
+          ]
+          ++ lib.optionals deployCfg.legacyNatsBridge.enable [ "nats.service" ];
+          wants = [ "network-online.target" ];
+          wantedBy = [ "multi-user.target" ];
+          unitConfig = {
+            RequiresMountsFor = [
+              "/var/lib/hydra"
+              "/var/lib/hydra-deploy"
+            ];
+            StartLimitIntervalSec = 0;
+          };
+
+          serviceConfig = {
+            Type = "notify";
+            User = "hydra";
+            Group = "hydra";
+            Restart = "always";
+            RestartSec = "5s";
+            RuntimeDirectory = "hydra-deploy";
+            RuntimeDirectoryMode = "0750";
+            StateDirectory = "hydra-deploy";
+            StateDirectoryMode = "0750";
+            NoNewPrivileges = true;
+            CapabilityBoundingSet = "";
+            AmbientCapabilities = "";
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateDevices = true;
+            ProtectKernelTunables = true;
+            ProtectKernelModules = true;
+            ProtectControlGroups = true;
+            RestrictNamespaces = true;
+            RestrictRealtime = true;
+            LockPersonality = true;
+            SystemCallArchitectures = "native";
+            ReadWritePaths = [ "/tmp" ];
+            ExecStart = lib.escapeShellArgs (
+              [
+                (lib.getExe' pkgs.nix-deploy "deploy-server")
+                "--secret-key-file"
+                serverSecretKeyPath
+                "--self-host"
+                config.networking.hostName
+                "--db-path"
+                "/var/lib/hydra-deploy/state.db"
+                "--control-socket"
+                "/run/hydra-deploy/control.sock"
+                "--harmonia-url"
+                harmoniaUrl
+                "--hydra-api"
+                hydraApi
+                "--hydra-url"
+                config.services.hydra.hydraURL
+                "--queued-timeout"
+                (toString cfg.deploy.queuedTimeoutSeconds)
+                "--log-server-listen"
+                "127.0.0.1:${toString cfg.deploy.logServerPort}"
+                "--deploy-logs-url"
+                deployLogsUrl
+              ]
+              ++ (
+                if cfg.verifyDeploySignature then
+                  [
+                    "--allowed-signers"
+                    "${allowedSignersFile}"
+                  ]
+                else
+                  [ "--no-verify-signature" ]
+              )
+              ++ lib.optionals deployCfg.legacyNatsBridge.enable [
+                "--legacy-nats-url"
+                natsUrl
+              ]
+              ++ lib.optional (!deployCfg.iroh.mdns.enable) "--disable-mdns"
+              ++ irohPeerArgs
+              ++ githubAppArgs
+            );
+          };
+        };
+
+        hydra-deploy-status = lib.mkIf (!irohServerActive) {
           description = "Forward NATS NixOS deployment statuses and logs to GitHub Deployments and Check Runs";
           after = [
             "network-online.target"

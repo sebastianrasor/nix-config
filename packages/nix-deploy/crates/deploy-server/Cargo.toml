@@ -1,0 +1,50 @@
+[package]
+name = "deploy-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Iroh deployment hub, Harmonia proxy, GitHub sync, log server, and operator CLI"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "deploy-server"
+path = "src/bin/deploy_server.rs"
+
+[[bin]]
+name = "deploy"
+path = "src/bin/deploy.rs"
+
+[dependencies]
+anyhow.workspace = true
+askama = { workspace = true, features = ["derive"] }
+async-nats.workspace = true
+axum = { workspace = true, features = ["http1", "query", "tokio"] }
+clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
+deploy-protocol = { path = "../deploy-protocol" }
+futures-util.workspace = true
+hex.workspace = true
+iroh = { workspace = true, features = ["tls-ring-ml-kem", "portmapper"] }
+iroh-base = { workspace = true, features = ["key"] }
+iroh-mdns-address-lookup.workspace = true
+jiff.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider", "json", "http2", "charset", "stream"] }
+rusqlite = { workspace = true, features = ["bundled"] }
+rustls = { workspace = true, features = ["ring", "tls12", "logging"] }
+sd-notify.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+strip-ansi-escapes.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
+tracing = { workspace = true, features = ["attributes"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+deploy-agent = { path = "../deploy-agent" }

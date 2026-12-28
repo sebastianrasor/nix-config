@@ -104,9 +104,6 @@ in
     users.users = {
       root = {
         hashedPassword = "!";
-        openssh.authorizedKeys.keys = [
-          constants.deploySshPublicKey
-        ];
       };
       sebastian = {
         isNormalUser = true;

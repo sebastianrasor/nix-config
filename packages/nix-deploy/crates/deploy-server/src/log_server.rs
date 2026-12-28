@@ -1,0 +1,403 @@
+//! Embedded read-only HTTP server serving private deploy logs and fleet history over Tailscale.
+
+use std::net::SocketAddr;
+
+use askama::Template;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use deploy_protocol::is_safe_host;
+use serde::Deserialize;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::format::{
+    format_duration, non_empty, parse_digits, safe_http_url, short_store_hash, strip_ansi,
+};
+use crate::github::GitHubApi;
+use crate::orchestrator::Orchestrator;
+use crate::store::DeploymentRecord;
+
+const CSP_VALUE: &str = "default-src 'none'; style-src 'unsafe-inline'";
+
+/// Handle to a running embedded deploy log HTTP server.
+#[derive(Debug)]
+pub struct LogServerHandle {
+    pub addr: SocketAddr,
+    pub task: JoinHandle<()>,
+}
+
+fn clean_section(raw: &str, empty_fallback: &str) -> String {
+    let cleaned = strip_ansi(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        empty_fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[derive(Template)]
+#[template(path = "deploy_log.html")]
+struct DeployLogTemplate<'a> {
+    host: &'a str,
+    deployment_id: u64,
+    phase: &'a str,
+    in_progress: bool,
+    duration: String,
+    rev: &'a str,
+    store_path: &'a str,
+    prev_path: &'a str,
+    env_url: Option<String>,
+    runlog_url: Option<String>,
+    diff_text: String,
+    log_text: String,
+}
+
+fn build_log_template<'a>(dep: &'a DeploymentRecord, raw_log: &str) -> DeployLogTemplate<'a> {
+    DeployLogTemplate {
+        host: &dep.host,
+        deployment_id: dep.id,
+        phase: dep.phase.as_str(),
+        in_progress: dep.phase.is_in_progress(),
+        duration: format_duration(dep.duration_seconds()),
+        rev: dep.rev.as_deref().unwrap_or(""),
+        store_path: &dep.store_path,
+        prev_path: dep.previous_path.as_deref().unwrap_or(""),
+        env_url: safe_http_url(dep.environment_url.as_deref()),
+        runlog_url: safe_http_url(dep.log_url.as_deref()),
+        diff_text: clean_section(dep.diff.as_deref().unwrap_or(""), "(no package changes)"),
+        log_text: clean_section(raw_log, "(no log output captured)"),
+    }
+}
+
+/// Render a deploy log entry as plain text.
+#[must_use]
+pub fn render_deploy_log_text(dep: &DeploymentRecord, raw_log: &str) -> String {
+    let tmpl = build_log_template(dep, raw_log);
+    let mut header = vec![
+        format!("Host: {}", tmpl.host),
+        format!("Deployment: {}", tmpl.deployment_id),
+        format!("Phase: {}", tmpl.phase),
+    ];
+    for (label, value) in [
+        ("Duration", tmpl.duration.as_str()),
+        ("Revision", tmpl.rev),
+        ("Store path", tmpl.store_path),
+        ("Previous path", tmpl.prev_path),
+    ] {
+        if !value.is_empty() {
+            header.push(format!("{label}: {value}"));
+        }
+    }
+    format!(
+        "{}\n\n=== Closure diff ===\n{}\n\n=== Deploy switch log ===\n{}\n",
+        header.join("\n"),
+        tmpl.diff_text,
+        tmpl.log_text
+    )
+}
+
+/// Render a deploy log entry as a minimal, auto-escaped HTML5 document.
+#[must_use]
+pub fn render_deploy_log_html(dep: &DeploymentRecord, raw_log: &str) -> String {
+    let mut html = build_log_template(dep, raw_log)
+        .render()
+        .unwrap_or_default();
+    html.push('\n');
+    html
+}
+
+struct HostRow {
+    host: String,
+    online_label: &'static str,
+    path_kind: &'static str,
+    current_hash: String,
+    latest_deployment_id: Option<u64>,
+    state: String,
+}
+
+struct RecentRow {
+    id: u64,
+    host: String,
+    short_hash: String,
+    phase: String,
+    duration: String,
+}
+
+#[derive(Template)]
+#[template(path = "index.html")]
+struct IndexTemplate {
+    hosts: Vec<HostRow>,
+    recent: Vec<RecentRow>,
+}
+
+/// Render the HTML fleet dashboard with live host state and recent deployment history.
+///
+/// # Errors
+/// Returns an error if querying SQLite or rendering the template fails.
+pub async fn try_render_index_html<G: GitHubApi>(orch: &Orchestrator<G>) -> anyhow::Result<String> {
+    let snapshot = orch.status_snapshot().await?;
+    let hosts = snapshot
+        .into_iter()
+        .map(|h| HostRow {
+            host: h.host,
+            online_label: if h.online { "online" } else { "offline" },
+            path_kind: h.path_kind.as_str(),
+            current_hash: h
+                .current_system
+                .as_deref()
+                .map_or_else(|| "—".to_owned(), short_store_hash),
+            latest_deployment_id: h.latest_deployment_id,
+            state: h
+                .phase
+                .map_or_else(|| "—".to_owned(), |p| p.as_str().to_owned()),
+        })
+        .collect();
+    let recent = orch
+        .store
+        .recent_deployments(30)?
+        .into_iter()
+        .map(|d| RecentRow {
+            duration: format_duration(d.duration_seconds()),
+            short_hash: short_store_hash(&d.store_path),
+            id: d.id,
+            host: d.host,
+            phase: d.phase.as_str().to_owned(),
+        })
+        .collect();
+    let mut html = IndexTemplate { hosts, recent }.render()?;
+    html.push('\n');
+    Ok(html)
+}
+
+/// Render the HTML fleet dashboard, falling back to an empty string on error.
+pub async fn render_index_html<G: GitHubApi>(orch: &Orchestrator<G>) -> String {
+    try_render_index_html(orch).await.unwrap_or_default()
+}
+
+fn build_response(status: StatusCode, body: String, is_html: bool, is_head: bool) -> Response {
+    let mut resp = if is_head {
+        (status, Body::empty()).into_response()
+    } else {
+        (status, body).into_response()
+    };
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(if is_html {
+            "text/html; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        }),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if is_html {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP_VALUE),
+        );
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct RawQuery {
+    raw: Option<String>,
+}
+
+fn parse_raw_flag(
+    has_txt_ext: bool,
+    query: Result<Query<RawQuery>, QueryRejection>,
+) -> Result<bool, (StatusCode, &'static str)> {
+    let raw_param = query
+        .map(|Query(q)| q.raw)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid query parameters.\n"))?;
+    match (has_txt_ext, raw_param.as_deref()) {
+        (true, None) | (_, Some("1")) => Ok(true),
+        (false, None) => Ok(false),
+        (_, Some(_)) => Err((StatusCode::BAD_REQUEST, "Invalid raw parameter.\n")),
+    }
+}
+
+fn serve_deploy_log<G: GitHubApi>(
+    orch: &Orchestrator<G>,
+    host: &str,
+    deployment_id: u64,
+    raw: bool,
+    is_head: bool,
+) -> Response {
+    let dep = match orch.store.get_deployment(deployment_id) {
+        Ok(Some(dep)) => dep,
+        Ok(None) => {
+            return build_response(
+                StatusCode::NOT_FOUND,
+                "Deploy log not found.\n".to_owned(),
+                false,
+                is_head,
+            );
+        }
+        Err(err) => {
+            tracing::error!(deployment_id, error = %format!("{err:#}"), "failed to load deployment");
+            return build_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error.\n".to_owned(),
+                false,
+                is_head,
+            );
+        }
+    };
+    if dep.host != host {
+        return build_response(
+            StatusCode::NOT_FOUND,
+            "Deploy log not found.\n".to_owned(),
+            false,
+            is_head,
+        );
+    }
+    let log_text = match orch.store.get_log_text(deployment_id) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::error!(deployment_id, error = %format!("{err:#}"), "failed to load deployment logs");
+            return build_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error.\n".to_owned(),
+                false,
+                is_head,
+            );
+        }
+    };
+    if raw {
+        return build_response(
+            StatusCode::OK,
+            render_deploy_log_text(&dep, &log_text),
+            false,
+            is_head,
+        );
+    }
+    match build_log_template(&dep, &log_text).render() {
+        Ok(mut html) => {
+            html.push('\n');
+            build_response(StatusCode::OK, html, true, is_head)
+        }
+        Err(err) => {
+            tracing::error!(deployment_id, error = %err, "failed to render deploy log HTML");
+            build_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error.\n".to_owned(),
+                false,
+                is_head,
+            )
+        }
+    }
+}
+
+async fn handle_request<G: GitHubApi>(
+    State(orch): State<Orchestrator<G>>,
+    method: Method,
+    uri: Uri,
+    query: Result<Query<RawQuery>, QueryRejection>,
+) -> Response {
+    let is_head = method == Method::HEAD;
+    if method != Method::GET && !is_head {
+        return build_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method not allowed.\n".to_owned(),
+            false,
+            false,
+        );
+    }
+    let path = uri.path();
+    if path.starts_with("//") || uri.authority().is_some() {
+        return build_response(
+            StatusCode::NOT_FOUND,
+            "Not found.\n".to_owned(),
+            false,
+            is_head,
+        );
+    }
+    if path == "/healthz" {
+        return build_response(StatusCode::OK, "ok\n".to_owned(), false, is_head);
+    }
+    if path == "/" {
+        return match try_render_index_html(&orch).await {
+            Ok(html) => build_response(StatusCode::OK, html, true, is_head),
+            Err(err) => {
+                tracing::error!(error = %format!("{err:#}"), "failed to render deploy index");
+                build_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error.\n".to_owned(),
+                    false,
+                    is_head,
+                )
+            }
+        };
+    }
+
+    let mut segs = path.trim_start_matches('/').split('/');
+    let (Some(host), Some(raw_dep), None) = (segs.next(), segs.next(), segs.next()) else {
+        return build_response(
+            StatusCode::NOT_FOUND,
+            "Not found.\n".to_owned(),
+            false,
+            is_head,
+        );
+    };
+    let (dep_str, has_txt_ext) = raw_dep
+        .strip_suffix(".txt")
+        .map_or((raw_dep, false), |stem| (stem, true));
+    let raw = match parse_raw_flag(has_txt_ext, query) {
+        Ok(flag) => flag,
+        Err((status, msg)) => return build_response(status, msg.to_owned(), false, is_head),
+    };
+    if !is_safe_host(host) || non_empty(Some(dep_str)).is_none() {
+        return build_response(
+            StatusCode::NOT_FOUND,
+            "Not found.\n".to_owned(),
+            false,
+            is_head,
+        );
+    }
+    let Some(deployment_id) = parse_digits(dep_str) else {
+        return build_response(
+            StatusCode::NOT_FOUND,
+            "Not found.\n".to_owned(),
+            false,
+            is_head,
+        );
+    };
+    serve_deploy_log(&orch, host, deployment_id, raw, is_head)
+}
+
+/// Build the Axum router backed by `orch`.
+pub fn build_router<G: GitHubApi>(orch: Orchestrator<G>) -> Router {
+    Router::new().fallback(handle_request::<G>).with_state(orch)
+}
+
+/// Bind and spawn the embedded read-only deploy log HTTP server.
+///
+/// # Errors
+/// Returns an error if binding `listen` fails.
+pub async fn start_log_server<G: GitHubApi>(
+    listen: &str,
+    orch: Orchestrator<G>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<LogServerHandle> {
+    let listener = TcpListener::bind(listen).await?;
+    let addr = listener.local_addr()?;
+    let app = build_router(orch);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await;
+    });
+    Ok(LogServerHandle { addr, task })
+}

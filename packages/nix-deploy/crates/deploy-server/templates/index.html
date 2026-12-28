@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NixOS Deployments</title>
+<style>
+:root{color-scheme:light dark;font-family:system-ui,sans-serif;line-height:1.45}
+body{max-width:72rem;margin:2rem auto;padding:0 1rem}
+table{border-collapse:collapse;width:100%;margin-bottom:2rem}
+th,td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid rgba(128,128,128,.35)}
+</style>
+</head>
+<body>
+<h1>NixOS Deployments</h1>
+<h2>Hosts</h2>
+{% if hosts.is_empty() %}<p>No hosts configured yet.</p>{% else %}<table><thead><tr><th>Host</th><th>Link</th><th>Path</th><th>Current hash</th><th>Latest deployment</th><th>State</th></tr></thead><tbody>{% for h in hosts %}<tr><td><code>{{ h.host }}</code></td><td>{{ h.online_label }}</td><td><code>{{ h.path_kind }}</code></td><td><code>{{ h.current_hash }}</code></td><td>{% if let Some(dep_id) = h.latest_deployment_id %}<a href="/{{ h.host }}/{{ dep_id }}">#{{ dep_id }}</a>{% else %}—{% endif %}</td><td><code>{{ h.state }}</code></td></tr>{% endfor %}</tbody></table>{% endif %}
+<h2>Recent deployments</h2>
+{% if recent.is_empty() %}<p>No deployments recorded yet.</p>{% else %}<table><thead><tr><th>ID</th><th>Host</th><th>Store hash</th><th>Phase</th><th>Duration</th></tr></thead><tbody>{% for d in recent %}<tr><td><a href="/{{ d.host }}/{{ d.id }}">#{{ d.id }}</a></td><td><code>{{ d.host }}</code></td><td><code>{{ d.short_hash }}</code></td><td><code>{{ d.phase }}</code></td><td>{{ d.duration }}</td></tr>{% endfor %}</tbody></table>{% endif %}
+</body>
+</html>

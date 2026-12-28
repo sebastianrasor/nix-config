@@ -12,10 +12,265 @@ let
     root = ./.;
     fileset = lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
   };
+  deployModule = ./nixos-modules/system/deploy.nix;
+  hydraModule = ./nixos-modules/services/hydra/default.nix;
+  deployEvalTest =
+    let
+      dummyId = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+      evalNixos = import (pkgs.path + "/nixos/lib/eval-config.nix");
+      mkSys =
+        modules:
+        evalNixos {
+          system = "x86_64-linux";
+          modules = [
+            {
+              options.sebastianrasor = {
+                headscale.enable = lib.mkEnableOption "headscale";
+                harmonia = {
+                  enable = lib.mkEnableOption "harmonia";
+                  host = lib.mkOption {
+                    type = lib.types.str;
+                    default = "127.0.0.1";
+                  };
+                  port = lib.mkOption {
+                    type = lib.types.port;
+                    default = 5000;
+                  };
+                };
+                laptop.enable = lib.mkEnableOption "laptop";
+                systemd-networkd.enable = lib.mkEnableOption "systemd-networkd";
+                networkmanager.enable = lib.mkEnableOption "networkmanager";
+                wireguard.listenPort = lib.mkOption {
+                  type = lib.types.nullOr lib.types.port;
+                  default = null;
+                };
+                reverse-proxy = {
+                  baseDomainName = lib.mkOption {
+                    type = lib.types.str;
+                    default = "ts.example.test";
+                  };
+                  proxies = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
+                };
+                persistence.directories = lib.mkOption {
+                  type = lib.types.listOf lib.types.anything;
+                  default = [ ];
+                };
+              };
+              options.sops = {
+                secrets = lib.mkOption {
+                  type = lib.types.attrsOf (
+                    lib.types.submodule (
+                      { name, ... }:
+                      {
+                        options = {
+                          path = lib.mkOption {
+                            type = lib.types.str;
+                            default = "/run/secrets/${name}";
+                          };
+                          owner = lib.mkOption {
+                            type = lib.types.str;
+                            default = "root";
+                          };
+                          group = lib.mkOption {
+                            type = lib.types.str;
+                            default = "root";
+                          };
+                          mode = lib.mkOption {
+                            type = lib.types.str;
+                            default = "0400";
+                          };
+                        };
+                      }
+                    )
+                  );
+                  default = { };
+                };
+                templates = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.anything;
+                  default = { };
+                };
+                placeholder = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.str;
+                  default = { };
+                };
+              };
+              config = {
+                fileSystems."/" = {
+                  device = "/dev/null";
+                  fsType = "tmpfs";
+                };
+                boot.loader.systemd-boot.enable = true;
+                system.stateVersion = "25.11";
+                nixpkgs.pkgs = pkgs;
+              };
+            }
+          ]
+          ++ modules;
+        };
+      mkSrv =
+        {
+          hostName ? "srv",
+          extraConfig ? { },
+        }:
+        mkSys [
+          (lib.modules.importApply deployModule {
+            constants = {
+              domain = "example.test";
+              sshPublicKeys = [ ];
+            };
+            self = syntheticSelf;
+          })
+          (lib.modules.importApply hydraModule {
+            constants = {
+              domain = "example.test";
+              sshPublicKeys = [ ];
+            };
+            self = syntheticSelf;
+          })
+          (lib.recursiveUpdate {
+            networking.hostName = hostName;
+            sops = {
+              secrets."oidc/clientSecrets/hydra".path = "/run/secrets/hydra-oidc";
+              templates."hydra/secrets.conf".path = "/run/secrets/hydra.conf";
+              placeholder = {
+                "github/personalAccessTokens/hydra" = "pat";
+                "github/webhookSecrets/hydra" = "wh";
+              };
+            };
+            sebastianrasor = {
+              hydra.enable = true;
+              harmonia = {
+                enable = true;
+                host = "0.0.0.0";
+                port = 5000;
+              };
+              deploy = {
+                server.enable = true;
+                client.enable = true;
+                iroh = {
+                  endpointId = dummyId;
+                  serverEndpointId = dummyId;
+                };
+              };
+            };
+          } extraConfig)
+        ];
+      mkCli =
+        {
+          hostName,
+          extraConfig ? { },
+        }:
+        mkSys [
+          (lib.modules.importApply deployModule {
+            constants = {
+              domain = "example.test";
+              sshPublicKeys = [ ];
+            };
+            self = syntheticSelf;
+          })
+          {
+            options.sebastianrasor.hydra.enable = lib.mkEnableOption "hydra";
+            config = lib.recursiveUpdate {
+              networking.hostName = hostName;
+              sebastianrasor.deploy = {
+                client.enable = true;
+                iroh.endpointId = dummyId;
+              };
+            } extraConfig;
+          }
+        ];
+      syntheticSelf = {
+        nixosConfigurations = {
+          srv = mkSrv { };
+          srvNoBridge = mkSrv {
+            extraConfig.sebastianrasor.deploy.legacyNatsBridge.enable = false;
+          };
+          srvStage2a = mkSrv {
+            extraConfig.sebastianrasor.deploy.iroh.endpointId = null;
+          };
+          cli = mkCli { hostName = "cli"; };
+          vps = mkCli {
+            hostName = "vps";
+            extraConfig.sebastianrasor.wireguard.listenPort = 51820;
+          };
+        };
+      };
+      srvCfg = syntheticSelf.nixosConfigurations.srv.config;
+      srvNoBridgeCfg = syntheticSelf.nixosConfigurations.srvNoBridge.config;
+      srvStage2aCfg = syntheticSelf.nixosConfigurations.srvStage2a.config;
+      cliCfg = syntheticSelf.nixosConfigurations.cli.config;
+      vpsCfg = syntheticSelf.nixosConfigurations.vps.config;
+      srvSvc = srvCfg.systemd.services;
+      cliSvc = cliCfg.systemd.services;
+      vpsSvc = vpsCfg.systemd.services;
+      srvCriticalUnits = srvCfg.sebastianrasor.deploy.rollback.criticalUnits;
+      srvServerKey = srvCfg.sops.secrets."deploy/irohKeys/server";
+      srvAgentKey = srvCfg.sops.secrets."deploy/irohKeys/srv";
+      cliAgentKey = cliCfg.sops.secrets."deploy/irohKeys/cli";
+      vpsAgentKey = vpsCfg.sops.secrets."deploy/irohKeys/vps";
+    in
+    assert srvSvc ? deploy-server;
+    assert !(srvSvc ? hydra-deploy-status);
+    assert srvSvc ? deploy-agent;
+    assert !(srvSvc ? deploy-client);
+    assert cliSvc ? deploy-agent;
+    assert !(cliSvc ? deploy-client);
+    assert vpsSvc ? deploy-agent;
+    assert srvServerKey.owner == "hydra";
+    assert srvServerKey.group == "hydra";
+    assert srvServerKey.mode == "0400";
+    assert srvServerKey.path == "/run/secrets/deploy/irohKeys/server";
+    assert srvAgentKey.owner == "root";
+    assert srvAgentKey.group == "root";
+    assert srvAgentKey.mode == "0400";
+    assert srvAgentKey.path == "/run/secrets/deploy/irohKeys/srv";
+    assert cliAgentKey.owner == "root";
+    assert cliAgentKey.group == "root";
+    assert cliAgentKey.mode == "0400";
+    assert cliAgentKey.path == "/run/secrets/deploy/irohKeys/cli";
+    assert vpsAgentKey.owner == "root";
+    assert vpsAgentKey.group == "root";
+    assert vpsAgentKey.mode == "0400";
+    assert vpsAgentKey.path == "/run/secrets/deploy/irohKeys/vps";
+    assert lib.elem 5353 cliCfg.networking.firewall.allowedUDPPorts;
+    assert lib.elem 5353 srvStage2aCfg.networking.firewall.allowedUDPPorts;
+    assert !(lib.elem 5353 vpsCfg.networking.firewall.allowedUDPPorts);
+    assert lib.hasInfix "--disable-mdns" vpsSvc.deploy-agent.serviceConfig.ExecStart;
+    assert !srvNoBridgeCfg.services.nats.enable;
+    assert
+      !(lib.hasInfix "--legacy-nats-url" srvNoBridgeCfg.systemd.services.deploy-server.serviceConfig.ExecStart);
+    assert !(lib.elem "nats.service" srvNoBridgeCfg.systemd.services.deploy-server.after);
+    assert lib.elem "harmonia.socket" srvCriticalUnits;
+    assert !(lib.elem "harmonia.service" srvCriticalUnits);
+    assert !(lib.elem "tailscaled.service" srvCriticalUnits);
+    assert !(lib.elem "tailscaled.service" cliCfg.sebastianrasor.deploy.rollback.criticalUnits);
+    assert lib.isString srvSvc.deploy-server.serviceConfig.ExecStart;
+    assert lib.hasInfix "--harmonia-url http://127.0.0.1:5000"
+      srvSvc.deploy-server.serviceConfig.ExecStart;
+    assert !(lib.hasInfix "0.0.0.0" srvSvc.deploy-server.serviceConfig.ExecStart);
+    assert lib.hasInfix srvServerKey.path srvSvc.deploy-server.serviceConfig.ExecStart;
+    assert srvSvc.deploy-server.serviceConfig.NoNewPrivileges;
+    assert !(srvSvc.deploy-server.serviceConfig.PrivateTmp or false);
+    assert lib.isString srvSvc.deploy-agent.serviceConfig.ExecStart;
+    assert lib.hasInfix srvAgentKey.path srvSvc.deploy-agent.serviceConfig.ExecStart;
+    assert lib.isString cliSvc.deploy-agent.serviceConfig.ExecStart;
+    assert lib.hasInfix cliAgentKey.path cliSvc.deploy-agent.serviceConfig.ExecStart;
+    assert lib.isString vpsSvc.deploy-agent.serviceConfig.ExecStart;
+    assert lib.hasInfix vpsAgentKey.path vpsSvc.deploy-agent.serviceConfig.ExecStart;
+    pkgs.runCommand "check-deploy-iroh-eval" { } ''
+      touch "$out"
+    '';
 in
 packages
 // packageChecks
+// lib.optionalAttrs (packages ? nix-deploy) {
+  nix-deploy-agent = packages.nix-deploy.passthru.agent;
+}
 // {
+  deploy-iroh-eval = deployEvalTest;
   formatting =
     pkgs.runCommand "check-formatting"
       {

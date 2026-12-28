@@ -1,7 +1,6 @@
 rec {
   domain = "rasor.us";
   binaryCachePublicKey = "cache.ts.${domain}-1:f2inISwhx2bWqv3HkEjsZw6VXJpKGxKqzTAqRl6rJWc=";
-  deploySshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIBkrE2bWnp2A0RmoNxwMMtEAwi9kplYp7kJ+YxAHnF9";
   gpgKey = builtins.toFile "0xE346A2A083D90F7D.asc" ''
     -----BEGIN PGP PUBLIC KEY BLOCK-----
 

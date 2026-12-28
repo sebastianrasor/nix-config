@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/deploy-protocol",
+    "crates/deploy-agent",
+    "crates/deploy-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = "warn"
+nursery = "warn"
+
+[workspace.dependencies]
+anyhow = "1"
+askama = { version = "0.16", default-features = false, features = ["std"] }
+async-nats = "0.49"
+axum = { version = "0.8", default-features = false }
+clap = { version = "4", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+iroh = { version = "1.7", default-features = false }
+iroh-base = { version = "1.7", default-features = false }
+iroh-mdns-address-lookup = "0.6"
+jiff = { version = "1", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false }
+rusqlite = { version = "0.44", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+sd-notify = "0.4"
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+sha2 = "0.10"
+strip-ansi-escapes = "0.2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std"] }
+url = "2"
+uuid = { version = "1", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"

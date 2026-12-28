@@ -1,0 +1,1611 @@
+use std::collections::{BTreeMap, HashMap};
+use std::future::{Future, ready};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::get;
+use deploy_agent::cache_proxy::start_cache_proxy;
+use deploy_agent::daemon::{DaemonConfig, MdnsMode, SwitchLauncher, run_agent_with_endpoint};
+use deploy_agent::switch::{HostRole, RollbackMode, SleepInhibit, SwitchPolicy};
+use deploy_protocol::frames::{read_frame, write_frame};
+use deploy_protocol::keys::generate_keypair;
+use deploy_protocol::{
+    ControlEvent, ControlRequest, DEPLOY_ALPN, DeployCommand, DeployPhase, PathKind, PhaseReport,
+};
+use deploy_server::control_socket::start_control_socket;
+use deploy_server::format::{
+    HostBuild, MAX_CHECK_OUTPUT_TEXT_CHARS, build_runlog_url, extract_flake_rev,
+    extract_host_builds, format_check_output, format_queued_check_output, safe_http_url,
+};
+use deploy_server::github::{
+    CreateCheckRun, CreateDeployment, CreateDeploymentStatus, GitHubApi, GitHubClient, GitHubError,
+    TokenSource, UpdateCheckRun,
+};
+use deploy_server::github_sync::{
+    GitHubSync, GitHubSyncConfig, create_queued_on_github, supersede_queued, sync_deployment_phase,
+    timeout_deployment,
+};
+use deploy_server::iroh_hub::run_iroh_hub;
+use deploy_server::log_server::{render_deploy_log_html, render_index_html, start_log_server};
+use deploy_server::notify::{
+    CommitVerifier, HydraFetcher, NotifyConfig, NotifyError, NotifyInput, run_notify,
+    verify_commit_signature,
+};
+use deploy_server::orchestrator::{BatchContext, Orchestrator};
+use deploy_server::store::{
+    DeploymentKind, DeploymentRecord, LogAppendOutcome, MAX_LOG_BYTES_PER_DEPLOYMENT,
+    NewDeployment, PhaseUpdate, PhaseUpdateOutcome, Store, TimeoutState,
+};
+use iroh::Endpoint;
+use iroh::endpoint::presets;
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, UnixStream};
+use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct FakeGhState {
+    next_id: u64,
+    latest_status: HashMap<u64, (String, String)>,
+    fail_422_once: Vec<u64>,
+    fail_check_update_once: Vec<u64>,
+    fail_status_once: Vec<u64>,
+    check_runs: Vec<(u64, String, Option<String>)>,
+    check_run_summaries: Vec<(u64, String, Option<String>)>,
+    deployments_created: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct FakeGitHub {
+    state: Arc<Mutex<FakeGhState>>,
+}
+
+impl GitHubApi for FakeGitHub {
+    fn create_deployment(
+        &self,
+        _repo: &str,
+        req: CreateDeployment<'_>,
+    ) -> impl Future<Output = Result<u64, GitHubError>> + Send {
+        let id = {
+            let mut st = self.state.lock().expect("lock");
+            st.next_id += 1;
+            let id = st.next_id;
+            st.deployments_created.push(req.environment.to_owned());
+            id
+        };
+        ready(Ok(id))
+    }
+
+    fn get_latest_deployment_status(
+        &self,
+        _repo: &str,
+        deployment_id: u64,
+    ) -> impl Future<Output = Result<(Option<String>, Option<String>), GitHubError>> + Send {
+        let pair = self
+            .state
+            .lock()
+            .expect("lock")
+            .latest_status
+            .get(&deployment_id)
+            .cloned()
+            .map_or((None, None), |(s, d)| (Some(s), Some(d)));
+        ready(Ok(pair))
+    }
+
+    fn create_deployment_status(
+        &self,
+        _repo: &str,
+        deployment_id: u64,
+        req: CreateDeploymentStatus<'_>,
+    ) -> impl Future<Output = Result<Value, GitHubError>> + Send {
+        let res = {
+            let mut st = self.state.lock().expect("lock");
+            if let Some(pos) = st
+                .fail_status_once
+                .iter()
+                .position(|&id| id == deployment_id)
+            {
+                st.fail_status_once.remove(pos);
+                Err(GitHubError::Api {
+                    status: 503,
+                    message: "unavailable".to_owned(),
+                })
+            } else if let Some(pos) = st.fail_422_once.iter().position(|&id| id == deployment_id) {
+                st.fail_422_once.remove(pos);
+                st.latest_status.insert(
+                    deployment_id,
+                    ("inactive".to_owned(), "inactive".to_owned()),
+                );
+                Err(GitHubError::Api {
+                    status: 422,
+                    message: "inactive".to_owned(),
+                })
+            } else {
+                st.latest_status.insert(
+                    deployment_id,
+                    (req.state.to_owned(), req.description.to_owned()),
+                );
+                drop(st);
+                Ok(json!({ "state": req.state }))
+            }
+        };
+        ready(res)
+    }
+
+    fn create_check_run(
+        &self,
+        _repo: &str,
+        req: CreateCheckRun<'_>,
+    ) -> impl Future<Output = Result<u64, GitHubError>> + Send {
+        let id = {
+            let mut st = self.state.lock().expect("lock");
+            st.next_id += 1;
+            let id = st.next_id;
+            let summary = req.output.as_ref().map(|o| o.summary.clone());
+            let text = req.output.and_then(|o| o.text);
+            st.check_runs.push((id, req.status.to_owned(), text));
+            st.check_run_summaries
+                .push((id, req.status.to_owned(), summary));
+            id
+        };
+        ready(Ok(id))
+    }
+
+    fn update_check_run(
+        &self,
+        _repo: &str,
+        check_run_id: u64,
+        req: UpdateCheckRun<'_>,
+    ) -> impl Future<Output = Result<Value, GitHubError>> + Send {
+        let res = {
+            let mut st = self.state.lock().expect("lock");
+            if let Some(pos) = st
+                .fail_check_update_once
+                .iter()
+                .position(|&id| id == check_run_id)
+            {
+                st.fail_check_update_once.remove(pos);
+                Err(GitHubError::Api {
+                    status: 500,
+                    message: "transient".to_owned(),
+                })
+            } else {
+                let summary = req.output.as_ref().map(|o| o.summary.clone());
+                let text = req.output.and_then(|o| o.text);
+                let label = req.conclusion.unwrap_or("updated").to_owned();
+                st.check_runs.push((check_run_id, label.clone(), text));
+                st.check_run_summaries.push((check_run_id, label, summary));
+                drop(st);
+                Ok(json!({ "id": check_run_id }))
+            }
+        };
+        ready(res)
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeLauncher {
+    launched: Arc<Mutex<Vec<DeployCommand>>>,
+    rollbacks: Arc<Mutex<Vec<u64>>>,
+}
+
+impl SwitchLauncher for FakeLauncher {
+    fn is_active(&self) -> impl Future<Output = bool> + Send {
+        ready(false)
+    }
+
+    fn launch_deploy(
+        &self,
+        _cfg: &DaemonConfig,
+        cmd: &DeployCommand,
+        _cache_proxy_url: &str,
+        _cache_priority: u16,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        self.launched.lock().expect("lock").push(cmd.clone());
+        ready(Ok(()))
+    }
+
+    fn launch_rollback(
+        &self,
+        _cfg: &DaemonConfig,
+        deployment_id: u64,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        self.rollbacks.lock().expect("lock").push(deployment_id);
+        ready(Ok(()))
+    }
+}
+
+fn install_ring() {
+    #[expect(
+        deprecated,
+        reason = "rustls ring provider installation keeps aws-lc-sys out of the build"
+    )]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+fn make_orch(store: &Store, self_host: Option<&str>, hosts: &[&str]) -> Orchestrator<FakeGitHub> {
+    let sync = GitHubSync::new(
+        FakeGitHub::default(),
+        store.clone(),
+        GitHubSyncConfig {
+            repo: "owner/repo".to_owned(),
+            deploy_logs_url: Some("https://deploy-logs.example.test".to_owned()),
+            queued_timeout_secs: 60,
+        },
+    );
+    Orchestrator::new(
+        store.clone(),
+        sync,
+        None,
+        self_host.map(str::to_owned),
+        Duration::from_secs(5),
+        60,
+        hosts.iter().copied().map(str::to_owned).collect(),
+    )
+}
+
+async fn bind_minimal_server(secret: iroh_base::SecretKey) -> (Endpoint, Vec<SocketAddr>) {
+    let ep = Endpoint::builder(presets::Minimal)
+        .secret_key(secret)
+        .alpns(vec![DEPLOY_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("bind minimal server");
+    let addrs: Vec<SocketAddr> = ep.addr().ip_addrs().copied().collect();
+    (ep, addrs)
+}
+
+async fn spawn_fake_harmonia(shutdown: &CancellationToken) -> SocketAddr {
+    let app = Router::new()
+        .route(
+            "/nix-cache-info",
+            get(|| async { "StoreDir: /nix/store\n" }),
+        )
+        .route("/nar/sample.nar.zst", get(|| async { "NAR-BYTES-OK" }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await;
+    });
+    addr
+}
+
+async fn assert_proxy_serves_and_validates(
+    agent_ep: &Endpoint,
+    server_addr: iroh::EndpointAddr,
+    shutdown: &CancellationToken,
+) {
+    let conn = agent_ep
+        .connect(server_addr, DEPLOY_ALPN)
+        .await
+        .expect("connect for proxy");
+    let (conn_tx, conn_rx) = watch::channel(Some(conn));
+    let proxy = start_cache_proxy(conn_rx, shutdown.clone())
+        .await
+        .expect("start proxy");
+    let client = reqwest::Client::new();
+    let info = client
+        .get(format!("{}/nix-cache-info", proxy.url()))
+        .send()
+        .await
+        .expect("cache-info");
+    assert_eq!(info.status(), StatusCode::OK);
+    assert_eq!(info.text().await.expect("body"), "StoreDir: /nix/store\n");
+
+    let nar = client
+        .get(format!("{}/nar/sample.nar.zst", proxy.url()))
+        .send()
+        .await
+        .expect("nar");
+    assert_eq!(nar.status(), StatusCode::OK);
+    assert_eq!(nar.text().await.expect("nar body"), "NAR-BYTES-OK");
+
+    assert_eq!(
+        client
+            .get(format!("{}/secret", proxy.url()))
+            .send()
+            .await
+            .expect("bad")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/nix-cache-info?evil=1", proxy.url()))
+            .send()
+            .await
+            .expect("query")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    drop(conn_tx);
+    proxy.task.abort();
+}
+
+#[tokio::test]
+async fn iroh_end_to_end_auth_dispatch_and_harmonia_proxy() {
+    install_ring();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (server_secret, server_id) = generate_keypair();
+    let (agent_secret, agent_id) = generate_keypair();
+    let (rogue_secret, _) = generate_keypair();
+    let shutdown = CancellationToken::new();
+    let harmonia_addr = spawn_fake_harmonia(&shutdown).await;
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, Some("carbon"), &["nephele"]);
+
+    let (server_ep, server_addrs) = bind_minimal_server(server_secret).await;
+    let peers = Arc::new(BTreeMap::from([(agent_id, "nephele".to_owned())]));
+    let hub_task = tokio::spawn(run_iroh_hub(
+        server_ep,
+        peers,
+        format!("http://{harmonia_addr}"),
+        true,
+        orch.clone(),
+        shutdown.clone(),
+    ));
+
+    let server_addr = server_addrs
+        .iter()
+        .fold(iroh::EndpointAddr::new(server_id), |a, &ip| {
+            a.with_ip_addr(ip)
+        });
+    let rogue_ep = Endpoint::builder(presets::Minimal)
+        .secret_key(rogue_secret)
+        .bind()
+        .await
+        .expect("rogue");
+    if let Ok(conn) = rogue_ep.connect(server_addr.clone(), DEPLOY_ALPN).await {
+        let _ = conn.closed().await;
+    }
+    assert!(!orch.sessions.is_online("nephele").await);
+    rogue_ep.close().await;
+
+    let agent_ep = Endpoint::builder(presets::Minimal)
+        .secret_key(agent_secret)
+        .bind()
+        .await
+        .expect("agent");
+    let launcher = FakeLauncher::default();
+    let agent_cfg = DaemonConfig {
+        host: "nephele".to_owned(),
+        server_endpoint_id: server_id,
+        state_dir: tmp.path().join("agent"),
+        worker_socket: tmp.path().join("worker.sock"),
+        policy: SwitchPolicy {
+            role: HostRole::Agent,
+            rollback: RollbackMode::Enabled,
+            confirm_timeout_secs: 10,
+            critical_units: Vec::new(),
+            inhibit_sleep: SleepInhibit::Disabled,
+        },
+        server_addr_hints: server_addrs,
+        mdns: MdnsMode::Disabled,
+    };
+    let agent_ep_c = agent_ep.clone();
+    let launcher_c = launcher.clone();
+    let stop_c = shutdown.clone();
+    let agent_task = tokio::spawn(async move {
+        run_agent_with_endpoint(&agent_cfg, agent_ep_c, launcher_c, stop_c).await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !orch.sessions.is_online("nephele").await {
+        assert!(tokio::time::Instant::now() < deadline, "agent offline");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let ctx = BatchContext {
+        rev: "a".repeat(40),
+        req_build_id: 1,
+        runlog_uuid: None,
+        log_url: "https://hydra.example.test/build/1".to_owned(),
+        hydra_web_base: "https://hydra.example.test".to_owned(),
+    };
+    let builds = [HostBuild {
+        host: "nephele".to_owned(),
+        build_id: 2,
+        store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nephele".to_owned(),
+    }];
+    orch.dispatch_batch(&builds, &ctx, &|_| {})
+        .await
+        .expect("dispatch");
+
+    let wait_launch = tokio::time::Instant::now() + Duration::from_secs(5);
+    while launcher.launched.lock().expect("lock").is_empty() {
+        assert!(tokio::time::Instant::now() < wait_launch, "no deploy cmd");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_proxy_serves_and_validates(&agent_ep, server_addr, &shutdown).await;
+    shutdown.cancel();
+    let _ = agent_task.await;
+    let _ = hub_task.await;
+}
+
+#[tokio::test]
+async fn sqlite_retention_and_log_idempotency() {
+    let store = Store::open_in_memory().expect("store");
+    for i in 0..60 {
+        let dep = store
+            .create_deployment(&NewDeployment {
+                host: "azalea".to_owned(),
+                rev: None,
+                store_path: format!("/nix/store/{i:032}-sys"),
+                build_id: Some(i),
+                req_build_id: None,
+                runlog_uuid: None,
+                log_url: None,
+                environment_url: None,
+                now: 100 + i64::try_from(i).expect("fit"),
+                force: false,
+                initial_phase: DeployPhase::Queued,
+                is_rollback: false,
+            })
+            .expect("insert");
+        assert!(matches!(
+            store
+                .append_log_chunk(dep.id, "azalea", 0, "line1\n")
+                .expect("c0"),
+            LogAppendOutcome::Inserted { seq: 0, .. }
+        ));
+        assert_eq!(
+            store
+                .append_log_chunk(dep.id, "azalea", 0, "dup\n")
+                .expect("dup"),
+            LogAppendOutcome::Ignored
+        );
+        assert!(matches!(
+            store
+                .append_log_chunk(dep.id, "azalea", 1, "line2\n")
+                .expect("c1"),
+            LogAppendOutcome::Inserted { seq: 1, .. }
+        ));
+        assert_eq!(store.get_log_text(dep.id).expect("log"), "line1\nline2\n");
+    }
+    assert_eq!(store.recent_deployments(100).expect("recent").len(), 50);
+}
+
+#[tokio::test]
+async fn phased_rollout_holds_self_behind_online_peer() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, Some("carbon"), &["carbon", "nephele", "dahlia"]);
+    let (self_tx, mut self_rx) = tokio::sync::mpsc::channel(8);
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(8);
+    let _ = orch
+        .sessions
+        .register("carbon", self_tx, PathKind::Direct)
+        .await;
+    let _ = orch
+        .sessions
+        .register("nephele", peer_tx, PathKind::Direct)
+        .await;
+
+    let builds = extract_host_builds(
+        &json!([
+            { "id": 1, "buildstatus": 0, "job": "nixosConfigurations.carbon", "buildoutputs": { "out": { "path": "/nix/store/cccccccc-carbon" } } },
+            { "id": 2, "buildstatus": 0, "job": "nixosConfigurations.nephele", "buildoutputs": { "out": { "path": "/nix/store/nnnnnnnn-nephele" } } },
+            { "id": 3, "buildstatus": 0, "job": "nixosConfigurations.dahlia", "buildoutputs": { "out": { "path": "/nix/store/dddddddd-dahlia" } } }
+        ]),
+        Some("carbon"),
+    );
+    assert_eq!(builds.last().map(|b| b.host.as_str()), Some("carbon"));
+    let ctx = BatchContext {
+        rev: "b".repeat(40),
+        req_build_id: 99,
+        runlog_uuid: None,
+        log_url: "https://hydra.example.test/build/99".to_owned(),
+        hydra_web_base: "https://hydra.example.test".to_owned(),
+    };
+    orch.dispatch_batch(&builds, &ctx, &|_| {})
+        .await
+        .expect("batch");
+    let peer_cmd = tokio::time::timeout(Duration::from_secs(1), peer_rx.recv())
+        .await
+        .expect("peer cmd")
+        .expect("some");
+    let deploy_protocol::ServerMessage::Deploy(cmd) = peer_cmd else {
+        panic!("expected deploy cmd, got {peer_cmd:?}");
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), self_rx.recv())
+            .await
+            .is_err()
+    );
+    orch.handle_phase_update(
+        "nephele",
+        &PhaseReport {
+            deployment_id: cmd.deployment_id,
+            store_path: cmd.store_path.clone(),
+            previous_path: None,
+            phase: DeployPhase::Succeeded,
+            started_at: 10,
+            finished_at: Some(20),
+            diff: None,
+        },
+    )
+    .await
+    .expect("phase update");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), self_rx.recv())
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn github_sync_422_replacement_timeout_and_no_raw_logs() {
+    let store = Store::open_in_memory().expect("store");
+    let gh = FakeGitHub::default();
+    let cfg = GitHubSyncConfig {
+        repo: "owner/repo".to_owned(),
+        deploy_logs_url: Some("https://deploy-logs.example.test".to_owned()),
+        queued_timeout_secs: 900,
+    };
+    let dep = store
+        .create_deployment(&NewDeployment {
+            host: "azalea".to_owned(),
+            rev: Some("c".repeat(40)),
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-azalea".to_owned(),
+            build_id: Some(12),
+            req_build_id: Some(10),
+            runlog_uuid: None,
+            log_url: Some("https://hydra.example.test/build/10".to_owned()),
+            environment_url: Some("https://hydra.example.test/build/12".to_owned()),
+            now: 1000,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("dep");
+    store
+        .append_log_chunk(dep.id, "azalea", 0, "SECRET_SWITCH_LOG_LINE\n")
+        .expect("log");
+
+    create_queued_on_github(&gh, &store, &cfg.repo, dep.id).await;
+    timeout_deployment(&gh, &store, &cfg, dep.id, 2000).await;
+    let after_timeout = store.get_deployment(dep.id).expect("get").expect("some");
+    assert!(after_timeout.is_timed_out());
+    assert!(after_timeout.check_run_completed);
+
+    let orig_gh_id = after_timeout.gh_deployment_id.expect("gh dep id");
+    gh.state
+        .lock()
+        .expect("lock")
+        .fail_422_once
+        .push(orig_gh_id);
+    store
+        .update_phase(
+            dep.id,
+            "azalea",
+            &PhaseUpdate {
+                phase: DeployPhase::Succeeded,
+                previous_path: Some("/nix/store/prev"),
+                started_at: Some(2100),
+                finished_at: Some(2115),
+                diff: Some("foo: 1 -> 2\n"),
+                now: 2115,
+            },
+        )
+        .expect("update");
+    let fps = AsyncMutex::new(BTreeMap::new());
+    sync_deployment_phase(&gh, &store, &cfg, &fps, dep.id, 2115).await;
+    let final_dep = store.get_deployment(dep.id).expect("get").expect("some");
+    assert_ne!(
+        final_dep.gh_active_deployment_id,
+        final_dep.gh_deployment_id
+    );
+
+    let check = format_check_output(
+        &final_dep,
+        false,
+        Some("https://deploy-logs.example.test/azalea/1"),
+    );
+    let text = check.text.unwrap_or_default();
+    assert!(text.contains("foo: 1 -> 2"));
+    assert!(!text.contains("SECRET_SWITCH_LOG_LINE"));
+}
+
+#[tokio::test]
+async fn log_server_html_escaping_refresh_and_control_socket() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["sakura"]);
+    let dep = store
+        .create_deployment(&NewDeployment {
+            host: "sakura".to_owned(),
+            rev: Some("d".repeat(40)),
+            store_path: "/nix/store/dddddddd-sakura".to_owned(),
+            build_id: Some(1),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 100,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("dep");
+    store
+        .update_phase(
+            dep.id,
+            "sakura",
+            &PhaseUpdate {
+                phase: DeployPhase::Switching,
+                previous_path: None,
+                started_at: Some(100),
+                finished_at: None,
+                diff: Some("<script>alert(1)</script>"),
+                now: 101,
+            },
+        )
+        .expect("phase");
+    let cur = store.get_deployment(dep.id).expect("get").expect("some");
+    let html = render_deploy_log_html(&cur, "<img src=x onerror=alert(1)>");
+    assert!(html.contains("http-equiv=\"refresh\""));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("<img src=x"));
+    assert!(render_index_html(&orch).await.contains("sakura"));
+
+    let shutdown = CancellationToken::new();
+    let server = start_log_server("127.0.0.1:0", orch.clone(), shutdown.clone())
+        .await
+        .expect("log server");
+    let resp = reqwest::get(format!("http://{}/sakura/{}", server.addr, dep.id))
+        .await
+        .expect("get page");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; style-src 'unsafe-inline'")
+    );
+
+    let sock = tmp.path().join("control.sock");
+    let notify_cfg = Arc::new(NotifyConfig {
+        hydra_api: "http://127.0.0.1:1".to_owned(),
+        hydra_url: "https://hydra.example.test".to_owned(),
+        repo: "owner/repo".to_owned(),
+        verify_signature: false,
+        allowed_signers: None,
+        clone_url: None,
+    });
+    let ctrl_task =
+        start_control_socket(&sock, orch, notify_cfg, shutdown.clone()).expect("control socket");
+    let mut stream = UnixStream::connect(&sock).await.expect("connect sock");
+    write_frame(&mut stream, &ControlRequest::Status)
+        .await
+        .expect("write status");
+    let ev: ControlEvent = read_frame(&mut stream).await.expect("read").expect("some");
+    assert!(matches!(ev, ControlEvent::StatusSnapshot { hosts } if hosts.len() == 1));
+    shutdown.cancel();
+    let _ = server.task.await;
+    let _ = ctrl_task.await;
+}
+
+struct FakeFetcher {
+    responses: HashMap<String, Value>,
+}
+
+impl HydraFetcher for FakeFetcher {
+    fn fetch_json(&self, url: &str) -> impl Future<Output = Result<Value, NotifyError>> + Send {
+        ready(
+            self.responses
+                .get(url)
+                .cloned()
+                .ok_or_else(|| NotifyError::HydraFetch {
+                    url: url.to_owned(),
+                    message: "not found".to_owned(),
+                }),
+        )
+    }
+}
+
+struct AcceptVerifier;
+
+impl CommitVerifier for AcceptVerifier {
+    fn verify(
+        &self,
+        _repo: &str,
+        _rev: &str,
+        _allowed_signers: &Path,
+        _clone_url: Option<&str>,
+    ) -> impl Future<Output = Result<(), NotifyError>> + Send {
+        ready(Ok(()))
+    }
+}
+
+fn run_cmd(cmd: &mut std::process::Command) {
+    let status = cmd.status().expect("spawn command");
+    assert!(status.success(), "command failed: {cmd:?} ({status})");
+}
+
+fn setup_signed_git_repo(tmp: &Path) -> (String, String, String, std::path::PathBuf) {
+    let key_path = tmp.join("id_ed25519");
+    run_cmd(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key_path),
+    );
+    let pub_key = std::fs::read_to_string(tmp.join("id_ed25519.pub")).expect("pubkey");
+    let allowed_signers = tmp.join("allowed_signers");
+    std::fs::write(
+        &allowed_signers,
+        format!("tester@example.test namespaces=\"git\" {}", pub_key.trim()),
+    )
+    .expect("allowed_signers");
+    let repo_dir = tmp.join("origin");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir");
+    let git = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.test")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.test");
+        cmd
+    };
+    run_cmd(&mut git(&["init", "-q", "-b", "main"]));
+    std::fs::write(repo_dir.join("a.txt"), "unsigned\n").expect("write");
+    run_cmd(&mut git(&["add", "a.txt"]));
+    run_cmd(&mut git(&["commit", "-q", "-m", "unsigned"]));
+    let unsigned_sha = String::from_utf8(
+        git(&["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_owned();
+    std::fs::write(repo_dir.join("a.txt"), "signed\n").expect("write");
+    run_cmd(&mut git(&["add", "a.txt"]));
+    run_cmd(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["-c", "gpg.format=ssh", "-c"])
+            .arg(format!("user.signingkey={}", key_path.display()))
+            .args(["commit", "-q", "-S", "-m", "signed"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.test")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.test"),
+    );
+    let signed_sha = String::from_utf8(
+        git(&["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_owned();
+    (
+        format!("file://{}", repo_dir.display()),
+        unsigned_sha,
+        signed_sha,
+        allowed_signers,
+    )
+}
+
+#[tokio::test]
+async fn notify_and_ssh_commit_signature_verification() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo_url, unsigned_sha, signed_sha, allowed_signers) = setup_signed_git_repo(tmp.path());
+    verify_commit_signature(
+        "owner/repo",
+        &signed_sha,
+        &allowed_signers,
+        Some(&repo_url),
+        Duration::from_millis(10),
+    )
+    .await
+    .expect("signed commit must verify");
+    assert!(
+        verify_commit_signature(
+            "owner/repo",
+            &unsigned_sha,
+            &allowed_signers,
+            Some(&repo_url),
+            Duration::from_millis(10),
+        )
+        .await
+        .is_err()
+    );
+
+    let hydra_json = tmp.path().join("hydra.json");
+    std::fs::write(&hydra_json, r#"{"buildStatus": 0, "build": 100}"#).expect("hydra json");
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, Some("carbon"), &["nephele"]);
+    let fetcher = FakeFetcher {
+        responses: HashMap::from([
+            (
+                "http://hydra.local/build/100".to_owned(),
+                json!({ "jobsetevals": [7] }),
+            ),
+            (
+                "http://hydra.local/eval/7".to_owned(),
+                json!({ "flake": format!("github:owner/repo/{unsigned_sha}") }),
+            ),
+            (
+                "http://hydra.local/eval/7/builds".to_owned(),
+                json!([
+                    {
+                        "id": 101,
+                        "buildstatus": 0,
+                        "job": "nixosConfigurations.nephele",
+                        "buildoutputs": { "out": { "path": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nephele" } }
+                    }
+                ]),
+            ),
+        ]),
+    };
+    let cfg = NotifyConfig {
+        hydra_api: "http://hydra.local".to_owned(),
+        hydra_url: "https://hydra.example.test".to_owned(),
+        repo: "owner/repo".to_owned(),
+        verify_signature: true,
+        allowed_signers: Some(allowed_signers),
+        clone_url: Some(repo_url),
+    };
+    let rejected = run_notify(
+        &cfg,
+        NotifyInput {
+            hydra_json_path: &hydra_json,
+            runlog_uuid: None,
+        },
+        &orch,
+        &fetcher,
+        &deploy_server::notify::GitCommitVerifier,
+        &|_| {},
+        &|_| {},
+    )
+    .await
+    .expect("unsigned");
+    assert_eq!(rejected, 1);
+    assert_eq!(
+        store.recent_deployments(10).expect("recent"),
+        Vec::<DeploymentRecord>::new()
+    );
+
+    let accepted = run_notify(
+        &cfg,
+        NotifyInput {
+            hydra_json_path: &hydra_json,
+            runlog_uuid: Some("11111111-1111-1111-1111-111111111111".to_owned()),
+        },
+        &orch,
+        &fetcher,
+        &AcceptVerifier,
+        &|_| {},
+        &|_| {},
+    )
+    .await
+    .expect("accepted");
+    assert_eq!(accepted, 0);
+    assert_eq!(store.recent_deployments(10).expect("recent").len(), 1);
+}
+
+#[tokio::test]
+async fn cross_host_phase_and_log_rejection() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["azalea", "nephele"]);
+    let dep = store
+        .create_deployment(&NewDeployment {
+            host: "azalea".to_owned(),
+            rev: None,
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-azalea".to_owned(),
+            build_id: Some(1),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 10,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("dep");
+
+    let phase_res = orch
+        .handle_phase_update(
+            "nephele",
+            &PhaseReport {
+                deployment_id: dep.id,
+                store_path: dep.store_path.clone(),
+                previous_path: None,
+                phase: DeployPhase::FailedSwitch,
+                started_at: 11,
+                finished_at: Some(12),
+                diff: Some("spoofed".to_owned()),
+            },
+        )
+        .await
+        .expect("outcome");
+    assert_eq!(phase_res, PhaseUpdateOutcome::WrongHost);
+    let unchanged = store.get_deployment(dep.id).expect("get").expect("some");
+    assert_eq!(unchanged.phase, DeployPhase::Queued);
+    assert!(unchanged.diff.is_none());
+
+    assert_eq!(
+        store
+            .append_log_chunk(dep.id, "nephele", 0, "spoofed\n")
+            .expect("log"),
+        LogAppendOutcome::WrongHost
+    );
+    assert_eq!(store.get_log_text(dep.id).expect("empty"), "");
+}
+
+#[tokio::test]
+async fn rollback_reconnect_and_retry_skips_rollback() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["azalea"]);
+    let normal = store
+        .create_deployment(&NewDeployment {
+            host: "azalea".to_owned(),
+            rev: Some("a".repeat(40)),
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-azalea".to_owned(),
+            build_id: Some(7),
+            req_build_id: Some(5),
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 10,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("normal");
+    let rb = orch.rollback_host("azalea").await.expect("rollback");
+    assert!(rb.is_rollback());
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let (conn_id, _cancel) = orch.sessions.register("azalea", tx, PathKind::Direct).await;
+    let msg = orch
+        .handle_hello(
+            "azalea",
+            conn_id,
+            Some(&normal.store_path),
+            None,
+            None,
+            PathKind::Direct,
+        )
+        .await
+        .expect("hello");
+    assert_eq!(
+        msg,
+        Some(deploy_protocol::ServerMessage::Rollback {
+            deployment_id: rb.id
+        })
+    );
+
+    let retried = orch.retry_host("azalea").await.expect("retry");
+    assert!(!retried.is_rollback());
+    assert_eq!(retried.store_path, normal.store_path);
+    assert_eq!(retried.build_id, normal.build_id);
+}
+
+#[tokio::test]
+async fn self_host_starts_waiting_and_resets_to_queued_when_offline() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, Some("carbon"), &["carbon", "nephele"]);
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(8);
+    let _ = orch
+        .sessions
+        .register("nephele", peer_tx, PathKind::Direct)
+        .await;
+    let builds = [
+        HostBuild {
+            host: "nephele".to_owned(),
+            build_id: 1,
+            store_path: "/nix/store/11111111111111111111111111111111-nephele".to_owned(),
+        },
+        HostBuild {
+            host: "carbon".to_owned(),
+            build_id: 2,
+            store_path: "/nix/store/22222222222222222222222222222222-carbon".to_owned(),
+        },
+    ];
+    let ctx = BatchContext {
+        rev: "e".repeat(40),
+        req_build_id: 10,
+        runlog_uuid: None,
+        log_url: "https://hydra.example.test/build/10".to_owned(),
+        hydra_web_base: "https://hydra.example.test".to_owned(),
+    };
+    orch.dispatch_batch(&builds, &ctx, &|_| {})
+        .await
+        .expect("dispatch");
+    let self_dep = store
+        .latest_deployment_for_host("carbon")
+        .expect("get")
+        .expect("some");
+    assert_eq!(self_dep.phase, DeployPhase::WaitingForPeers);
+
+    let peer_cmd = peer_rx.recv().await.expect("peer cmd");
+    let deploy_protocol::ServerMessage::Deploy(cmd) = peer_cmd else {
+        panic!("expected deploy cmd");
+    };
+    orch.handle_phase_update(
+        "nephele",
+        &PhaseReport {
+            deployment_id: cmd.deployment_id,
+            store_path: cmd.store_path,
+            previous_path: None,
+            phase: DeployPhase::Succeeded,
+            started_at: 10,
+            finished_at: Some(15),
+            diff: None,
+        },
+    )
+    .await
+    .expect("update");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur = store
+            .get_deployment(self_dep.id)
+            .expect("get")
+            .expect("some");
+        if cur.phase == DeployPhase::Queued {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "self_dep stayed in {:?}",
+            cur.phase
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn control_socket_logs_chunking_over_1mib_and_host_check() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["sakura", "azalea"]);
+    let dep = store
+        .create_deployment(&NewDeployment {
+            host: "sakura".to_owned(),
+            rev: None,
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-sakura".to_owned(),
+            build_id: Some(1),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 100,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("dep");
+    let big = "x".repeat(1_200_000);
+    store
+        .append_log_chunk(dep.id, "sakura", 0, &big)
+        .expect("big");
+    let too_much = "y".repeat(MAX_LOG_BYTES_PER_DEPLOYMENT);
+    store
+        .append_log_chunk(dep.id, "sakura", 1, &too_much)
+        .expect("cap");
+    assert_eq!(
+        store
+            .append_log_chunk(dep.id, "sakura", 2, "dropped\n")
+            .expect("dropped"),
+        LogAppendOutcome::Ignored
+    );
+
+    let shutdown = CancellationToken::new();
+    let sock = tmp.path().join("control.sock");
+    let notify_cfg = Arc::new(NotifyConfig {
+        hydra_api: "http://127.0.0.1:1".to_owned(),
+        hydra_url: "https://hydra.example.test".to_owned(),
+        repo: "owner/repo".to_owned(),
+        verify_signature: false,
+        allowed_signers: None,
+        clone_url: None,
+    });
+    let ctrl_task =
+        start_control_socket(&sock, orch, notify_cfg, shutdown.clone()).expect("control socket");
+
+    let mut wrong_stream = UnixStream::connect(&sock).await.expect("connect");
+    write_frame(
+        &mut wrong_stream,
+        &ControlRequest::Logs {
+            host: "azalea".to_owned(),
+            deployment_id: Some(dep.id),
+            follow: false,
+        },
+    )
+    .await
+    .expect("write");
+    let err_ev: ControlEvent = read_frame(&mut wrong_stream)
+        .await
+        .expect("read")
+        .expect("some");
+    assert!(matches!(err_ev, ControlEvent::Error { .. }));
+
+    let mut stream = UnixStream::connect(&sock).await.expect("connect");
+    write_frame(
+        &mut stream,
+        &ControlRequest::Logs {
+            host: "sakura".to_owned(),
+            deployment_id: Some(dep.id),
+            follow: false,
+        },
+    )
+    .await
+    .expect("write");
+    let mut received = String::new();
+    let mut chunks = 0usize;
+    loop {
+        match read_frame::<_, ControlEvent>(&mut stream)
+            .await
+            .expect("read")
+            .expect("some")
+        {
+            ControlEvent::LogChunk { text } => {
+                received.push_str(&text);
+                chunks += 1;
+            }
+            ControlEvent::Done { exit_code } => {
+                assert_eq!(exit_code, 0);
+                break;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(chunks > 2, "expected chunked log frames, got {chunks}");
+    assert!(received.len() > MAX_LOG_BYTES_PER_DEPLOYMENT);
+    assert!(received.contains("log truncated at 4 MiB limit"));
+    shutdown.cancel();
+    let _ = ctrl_task.await;
+}
+
+#[tokio::test]
+async fn supersede_queued_guards_stale_phase_and_utf8_rev() {
+    let store = Store::open_in_memory().expect("store");
+    let gh = FakeGitHub::default();
+    let dep = store
+        .create_deployment(&NewDeployment {
+            host: "azalea".to_owned(),
+            rev: Some("a".repeat(40)),
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-azalea".to_owned(),
+            build_id: Some(1),
+            req_build_id: Some(1),
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 100,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("dep");
+    create_queued_on_github(&gh, &store, "owner/repo", dep.id).await;
+    store
+        .update_phase(
+            dep.id,
+            "azalea",
+            &PhaseUpdate {
+                phase: DeployPhase::Switching,
+                previous_path: None,
+                started_at: Some(101),
+                finished_at: None,
+                diff: None,
+                now: 101,
+            },
+        )
+        .expect("phase");
+    supersede_queued(&gh, &store, "owner/repo", dep.id, "ééééééééé", 102).await;
+    assert!(
+        !store
+            .get_deployment(dep.id)
+            .expect("get")
+            .expect("some")
+            .superseded
+    );
+
+    let queued = store
+        .create_deployment(&NewDeployment {
+            host: "dahlia".to_owned(),
+            rev: Some("b".repeat(40)),
+            store_path: "/nix/store/11111111111111111111111111111111-dahlia".to_owned(),
+            build_id: Some(2),
+            req_build_id: Some(2),
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 200,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("queued");
+    create_queued_on_github(&gh, &store, "owner/repo", queued.id).await;
+    supersede_queued(&gh, &store, "owner/repo", queued.id, "🚀ééééééé", 201).await;
+    assert!(
+        store
+            .get_deployment(queued.id)
+            .expect("get")
+            .expect("some")
+            .superseded
+    );
+}
+
+#[tokio::test]
+async fn timeout_retry_on_check_failure_and_resumed_banner() {
+    let store = Store::open_in_memory().expect("store");
+    let gh = FakeGitHub::default();
+    let cfg = GitHubSyncConfig {
+        repo: "owner/repo".to_owned(),
+        deploy_logs_url: Some("https://deploy-logs.example.test".to_owned()),
+        queued_timeout_secs: 60,
+    };
+    let dep = store
+        .create_deployment(&NewDeployment {
+            host: "nephele".to_owned(),
+            rev: Some("f".repeat(40)),
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nephele".to_owned(),
+            build_id: Some(1),
+            req_build_id: Some(1),
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 100,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("dep");
+    create_queued_on_github(&gh, &store, &cfg.repo, dep.id).await;
+    let check_id = store
+        .get_deployment(dep.id)
+        .expect("get")
+        .expect("some")
+        .check_run_id
+        .expect("check id");
+    gh.state
+        .lock()
+        .expect("lock")
+        .fail_check_update_once
+        .push(check_id);
+
+    timeout_deployment(&gh, &store, &cfg, dep.id, 200).await;
+    assert!(
+        !store
+            .get_deployment(dep.id)
+            .expect("get")
+            .expect("some")
+            .is_timed_out()
+    );
+
+    timeout_deployment(&gh, &store, &cfg, dep.id, 230).await;
+    let timed = store.get_deployment(dep.id).expect("get").expect("some");
+    assert!(timed.is_timed_out());
+    assert!(timed.check_run_completed);
+
+    store
+        .update_phase(
+            dep.id,
+            "nephele",
+            &PhaseUpdate {
+                phase: DeployPhase::Realising,
+                previous_path: None,
+                started_at: Some(300),
+                finished_at: None,
+                diff: None,
+                now: 300,
+            },
+        )
+        .expect("resume");
+    let resumed = store.get_deployment(dep.id).expect("get").expect("some");
+    assert!(!resumed.is_timed_out());
+    assert!(resumed.is_resumed_from_timeout());
+
+    let fps = AsyncMutex::new(BTreeMap::new());
+    sync_deployment_phase(&gh, &store, &cfg, &fps, dep.id, 300).await;
+    let after_sync = store.get_deployment(dep.id).expect("get").expect("some");
+    assert!(!after_sync.is_resumed_from_timeout());
+    let has_banner = gh
+        .state
+        .lock()
+        .expect("lock")
+        .check_run_summaries
+        .iter()
+        .any(|(_, _, s)| {
+            s.as_deref()
+                .is_some_and(|t| t.contains("Resumed and reported status"))
+        });
+    assert!(has_banner, "expected resumed banner in GitHub Check Run");
+}
+
+struct CountingTokenSource {
+    calls: Arc<Mutex<usize>>,
+}
+
+impl TokenSource for CountingTokenSource {
+    fn get_token(
+        &self,
+        _force_refresh: bool,
+    ) -> impl Future<Output = Result<String, GitHubError>> + Send {
+        let count = {
+            let mut c = self.calls.lock().expect("lock");
+            *c += 1;
+            *c
+        };
+        ready(Ok(format!("tok-{count}")))
+    }
+}
+
+async fn spawn_mock_github(
+    stop: &CancellationToken,
+) -> (
+    SocketAddr,
+    Arc<Mutex<usize>>,
+    Arc<Mutex<usize>>,
+    Arc<Mutex<usize>>,
+) {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+    use axum::routing::{get as get_route, post};
+
+    let post_hits = Arc::new(Mutex::new(0usize));
+    let status_hits = Arc::new(Mutex::new(0usize));
+    let rate_hits = Arc::new(Mutex::new(0usize));
+    let post_hits_c = Arc::clone(&post_hits);
+    let status_hits_c = Arc::clone(&status_hits);
+    let rate_hits_c = Arc::clone(&rate_hits);
+
+    let app = Router::new()
+        .route(
+            "/repos/o/r/deployments",
+            post(move || {
+                *post_hits_c.lock().expect("lock") += 1;
+                async move { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }
+            }),
+        )
+        .route(
+            "/repos/o/r/deployments/1/statuses",
+            get_route(move |headers: axum::http::HeaderMap| {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let hits = Arc::clone(&status_hits_c);
+                async move {
+                    *hits.lock().expect("lock") += 1;
+                    if auth == "Bearer tok-1" {
+                        (StatusCode::UNAUTHORIZED, "stale").into_response()
+                    } else {
+                        (StatusCode::OK, "").into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/repos/o/r/deployments/2/statuses",
+            get_route(move || {
+                let n = {
+                    let mut c = rate_hits_c.lock().expect("lock");
+                    *c += 1;
+                    *c
+                };
+                async move {
+                    if n == 1 {
+                        let mut resp = (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+                        resp.headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static("0"));
+                        resp
+                    } else {
+                        (
+                            StatusCode::OK,
+                            r#"[{"id":9,"state":"queued","description":"ok"}]"#,
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop_c = stop.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(stop_c.cancelled_owned())
+            .await;
+    });
+    (addr, post_hits, status_hits, rate_hits)
+}
+
+#[tokio::test]
+async fn github_client_401_refresh_dedup_no_post_retry_429_and_empty_statuses() {
+    install_ring();
+    let stop = CancellationToken::new();
+    let (addr, post_hits, status_hits, rate_hits) = spawn_mock_github(&stop).await;
+
+    let calls = Arc::new(Mutex::new(0usize));
+    let client = GitHubClient::new(
+        CountingTokenSource {
+            calls: Arc::clone(&calls),
+        },
+        &format!("http://{addr}"),
+    )
+    .expect("client")
+    .with_backoff([Duration::from_millis(1), Duration::from_millis(1)]);
+
+    let err = client
+        .create_deployment(
+            "o/r",
+            CreateDeployment {
+                ref_name: "main",
+                environment: "azalea",
+                description: "desc",
+            },
+        )
+        .await
+        .expect_err("500 must fail");
+    assert!(err.is_status(500));
+    assert_eq!(*post_hits.lock().expect("lock"), 1, "POST must not retry");
+
+    let (r1, r2) = tokio::join!(
+        client.get_latest_deployment_status("o/r", 1),
+        client.get_latest_deployment_status("o/r", 1),
+    );
+    assert!(matches!(r1, Err(GitHubError::InvalidResponse(_))));
+    assert!(matches!(r2, Err(GitHubError::InvalidResponse(_))));
+    assert_eq!(*calls.lock().expect("lock"), 2, "401 refresh must dedup");
+    assert_eq!(*status_hits.lock().expect("lock"), 4);
+
+    let (state, desc) = client
+        .get_latest_deployment_status("o/r", 2)
+        .await
+        .expect("429 retry");
+    assert_eq!(state.as_deref(), Some("queued"));
+    assert_eq!(desc.as_deref(), Some("ok"));
+    assert_eq!(*rate_hits.lock().expect("lock"), 2);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn verify_commit_signature_rejects_option_injection_and_bad_schemes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let signers = tmp.path().join("allowed_signers");
+    std::fs::write(&signers, "").expect("signers");
+    let good_rev = "a".repeat(40);
+    assert!(
+        verify_commit_signature(
+            "owner/repo",
+            &good_rev,
+            &signers,
+            Some("--upload-pack=evil"),
+            Duration::from_millis(1),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        verify_commit_signature(
+            "owner/repo",
+            &good_rev,
+            &signers,
+            Some("ext::sh -c true"),
+            Duration::from_millis(1),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        verify_commit_signature(
+            "owner/repo",
+            "--all",
+            &signers,
+            None,
+            Duration::from_millis(1),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        verify_commit_signature(
+            "../evil",
+            &good_rev,
+            &signers,
+            None,
+            Duration::from_millis(1),
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[test]
+fn format_edge_cases_urls_fences_rev_and_builds() {
+    assert_eq!(safe_http_url(Some("https://example.test/a\nb")), None);
+    assert_eq!(safe_http_url(Some("https://example.test/a(b)")), None);
+    assert_eq!(safe_http_url(Some("https://example.test/a<b")), None);
+    assert_eq!(
+        safe_http_url(Some("https://example.test/ok")),
+        Some("https://example.test/ok".to_owned())
+    );
+    assert_eq!(
+        extract_flake_rev(&format!("github:o/r/{}", "ABCDEF01".repeat(5))),
+        Some("abcdef01".repeat(5))
+    );
+    assert_eq!(
+        extract_flake_rev(&format!("github:o/r/{}", "a".repeat(41))),
+        None
+    );
+    assert!(
+        build_runlog_url("https://hydra.example.test", 9, Some("../evil"))
+            .ends_with("#tabs-runcommandlogs")
+    );
+    assert!(
+        build_runlog_url(
+            "https://hydra.example.test",
+            9,
+            Some("11111111-1111-1111-1111-111111111111")
+        )
+        .ends_with("/runcommandlog/11111111-1111-1111-1111-111111111111")
+    );
+
+    let builds = extract_host_builds(
+        &json!([
+            { "id": 1, "buildstatus": 0, "job": "nixosConfigurations.../bad", "buildoutputs": { "out": { "path": "/nix/store/aaaa-bad" } } },
+            { "id": 2, "buildstatus": 0, "job": "nixosConfigurations.azalea", "buildoutputs": { "out": { "path": "/nix/store/aaaa/../bad" } } },
+            { "id": 3, "buildstatus": 0, "job": "nixosConfigurations.azalea", "buildoutputs": { "out": { "path": "/nix/store/0123-old" } } },
+            { "id": 4, "buildstatus": 0, "job": "nixosConfigurations.azalea", "buildoutputs": { "out": { "path": "/nix/store/4567-new" } } }
+        ]),
+        None,
+    );
+    assert_eq!(builds.len(), 1);
+    assert_eq!(builds[0].build_id, 4);
+
+    let dep = DeploymentRecord {
+        id: 1,
+        host: "azalea".to_owned(),
+        rev: Some("a".repeat(40)),
+        store_path: "/nix/store/0123-azalea".to_owned(),
+        previous_path: None,
+        build_id: Some(1),
+        req_build_id: Some(1),
+        runlog_uuid: None,
+        log_url: Some("https://hydra.example.test/1".to_owned()),
+        environment_url: Some("https://hydra.example.test/env".to_owned()),
+        gh_deployment_id: None,
+        gh_active_deployment_id: None,
+        check_run_id: None,
+        check_run_completed: false,
+        last_check_key: None,
+        phase: DeployPhase::Succeeded,
+        queued_at: 1,
+        started_at: Some(2),
+        finished_at: Some(3),
+        updated_at: 3,
+        timeout: TimeoutState::None,
+        diff: Some(format!("{}\n{}", "z".repeat(65_000), "`".repeat(20))),
+        force: false,
+        kind: DeploymentKind::Deploy,
+        superseded: false,
+    };
+    let out = format_check_output(&dep, false, Some("https://logs.example.test/azalea/1"));
+    let text = out.text.expect("text");
+    assert!(text.chars().count() <= MAX_CHECK_OUTPUT_TEXT_CHARS);
+    assert!(text.contains(&format!("### Closure diff\n\n{}text\n", "`".repeat(21))));
+    assert!(format_queued_check_output(&dep).summary.len() <= MAX_CHECK_OUTPUT_TEXT_CHARS);
+}

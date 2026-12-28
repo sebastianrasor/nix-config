@@ -1,0 +1,33 @@
+[package]
+name = "deploy-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Pull-based NixOS deployment agent over Iroh with Harmonia proxy and auto-rollback"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
+deploy-protocol = { path = "../deploy-protocol" }
+futures-util.workspace = true
+iroh = { workspace = true, features = ["tls-ring-ml-kem", "portmapper"] }
+iroh-base = { workspace = true, features = ["key"] }
+iroh-mdns-address-lookup.workspace = true
+jiff.workspace = true
+rustls = { workspace = true, features = ["ring", "tls12", "logging"] }
+sd-notify.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
+tracing = { workspace = true, features = ["attributes"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
