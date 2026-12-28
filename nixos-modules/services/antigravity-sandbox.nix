@@ -390,13 +390,14 @@ let
     + lib.optionalString (cfg.observability.hydraUrl != null) ''
 
       ## Hydra read-only logs (`$HYDRA_READONLY_URL` = `${cfg.observability.hydraUrl}`)
+      - Pass `-L` to `curl` on raw log and `latest-eval` endpoints (Hydra responds with 301/302 redirects to `/log/<drv>`, `/build/<id>/step/<step>/log/...`, `/runcommandlog/<uuid>`, or `/eval/<id>`)
       - `GET $HYDRA_READONLY_URL/build/<id>` — build summary (send `Accept: application/json` for JSON)
       - `GET $HYDRA_READONLY_URL/build/<id>/constituents` — constituent builds of an aggregate job such as `required`
-      - `GET $HYDRA_READONLY_URL/build/<id>/log/raw` — raw build log
-      - `GET $HYDRA_READONLY_URL/build/<id>/nixlog/<step>/raw` — raw log for a specific derivation step
-      - `GET $HYDRA_READONLY_URL/build/<id>/runcommandlog/<uuid>` — runcommand hook output (e.g., `deploy notify`)
+      - `GET $HYDRA_READONLY_URL/build/<id>/log/raw` — raw build log (redirects to `/log/<drv>`)
+      - `GET $HYDRA_READONLY_URL/build/<id>/step/<step>/log/raw` — raw log for a specific derivation step (legacy `/build/<id>/nixlog/<step>/raw` redirects here; use `/log/<drv>?tail=50` for raw tail)
+      - `GET $HYDRA_READONLY_URL/build/<id>/runcommandlog/<uuid>/raw` — raw runcommand hook output (redirects to `/runcommandlog/<uuid>`)
       - `GET $HYDRA_READONLY_URL/eval/<id>` and `/eval/<id>/builds` — evaluation metadata and builds
-      - `GET $HYDRA_READONLY_URL/jobset/<project>/<jobset>` (`/evals`, `/latest-eval`, `/errors`) and `/project/<project>`
+      - `GET $HYDRA_READONLY_URL/jobset/<project>/<jobset>` (`/evals`, `/latest-eval`, `/errors`) and `/project/<project>` — `/errors` shows Nix evaluation errors when a job fails to evaluate
       - `GET $HYDRA_READONLY_URL/queue-summary`, `/status`, `/steps`, `/api/latestbuilds`
     ''
   );
@@ -1046,8 +1047,8 @@ in
                   ExecStart = "${lib.getExe pkgs.socat} STDIO VSOCK-CONNECT:2:${toString cfg.nix.vsockPort}";
                   StandardInput = "socket";
                   StandardError = "journal";
-                  User = "nobody";
-                  Group = "nogroup";
+                  User = "nix-vsock-proxy";
+                  Group = "nix-vsock-proxy";
                   CapabilityBoundingSet = "";
                   LockPersonality = true;
                   MemoryDenyWriteExecute = true;
@@ -1236,6 +1237,7 @@ in
             nrBuildUsers = 0;
             registry.nixpkgs.flake = nixpkgs;
             settings = {
+              allow-import-from-derivation = false;
               experimental-features = [
                 "nix-command"
                 "flakes"
@@ -1246,7 +1248,12 @@ in
 
           users = {
             mutableUsers = false;
-            groups.antigravity = { };
+            groups = {
+              antigravity = { };
+            }
+            // lib.optionalAttrs cfg.nix.enable {
+              nix-vsock-proxy = { };
+            };
             users = {
               root = {
                 hashedPassword = "!";
@@ -1260,6 +1267,12 @@ in
                 createHome = true;
                 linger = true;
                 openssh.authorizedKeys.keys = constants.sshPublicKeys;
+              };
+            }
+            // lib.optionalAttrs cfg.nix.enable {
+              nix-vsock-proxy = {
+                isSystemUser = true;
+                group = "nix-vsock-proxy";
               };
             };
           };
@@ -1294,6 +1307,7 @@ in
               [
                 agy-ws
                 antigravity-cli
+                binutils
                 curl
                 deadnix
                 fd
