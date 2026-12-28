@@ -193,7 +193,8 @@ fn is_safe_nar_name(name: &str) -> bool {
 
 /// Validate a Harmonia binary-cache request path against a strict allowlist.
 ///
-/// Permits only `/nix-cache-info`, `/<32-nixbase32>.narinfo`, and `/nar/<safe-name>`.
+/// Permits only `/nix-cache-info`, `/<32-nixbase32>.narinfo`, and
+/// `/nar/<safe-name>` (optionally with `?hash=<32-nixbase32>`).
 ///
 /// # Errors
 /// Returns [`ProtocolError::InvalidCachePath`] for any path outside the allowlist.
@@ -208,10 +209,15 @@ pub fn validate_cache_path(path: &str) -> Result<(), ProtocolError> {
     {
         return Ok(());
     }
-    if let Some(name) = path.strip_prefix("/nar/")
-        && is_safe_nar_name(name)
-    {
-        return Ok(());
+    if let Some(rest) = path.strip_prefix("/nar/") {
+        let (name, query) = match rest.split_once('?') {
+            Some((name, query)) => (name, Some(query)),
+            None => (rest, None),
+        };
+        let query_valid = query.is_none_or(|q| q.strip_prefix("hash=").is_some_and(is_nix_base32));
+        if is_safe_nar_name(name) && query_valid {
+            return Ok(());
+        }
     }
     Err(ProtocolError::InvalidCachePath(path.to_owned()))
 }
@@ -411,6 +417,12 @@ mod tests {
         assert!(validate_cache_path("/0123456789abcdfghijklmnpqrsvwxyz.narinfo").is_ok());
         assert!(validate_cache_path("/nar/0123abc-pkg.nar.xz").is_ok());
         assert!(validate_cache_path("/nar/0123abc.nar.zst").is_ok());
+        assert!(
+            validate_cache_path(
+                "/nar/04fni1dnlb4bzqg6sdxcsys9r321yg7k2mjg1ni46qnncalgrfdv.nar?hash=1h187avfwnrs2cgs8m3ymn5m8k9scpl7"
+            )
+            .is_ok()
+        );
 
         for bad in [
             "/",
@@ -419,9 +431,15 @@ mod tests {
             "/nar/../secret",
             "/nar/.hidden",
             "/nar/sub/file.nar",
+            "/nar/sample.nar?",
+            "/nar/sample.nar?evil=1",
+            "/nar/sample.nar?hash=short",
+            "/nar/sample.nar?hash=0123456789abcdeo0123456789abcde",
+            "/nar/sample.nar?hash=1h187avfwnrs2cgs8m3ymn5m8k9scpl7&extra=1",
             "//nix-cache-info",
             "/short.narinfo",
             "/0123456789abcdeo0123456789abcde.narinfo", // 'e' and 'o' invalid in nix base32
+            "/0123456789abcdfghijklmnpqrsvwxyz.narinfo?hash=1h187avfwnrs2cgs8m3ymn5m8k9scpl7",
             "/0123456789abcdfghijklmnpqrsvwxyz.narinfo#frag",
             "/metrics",
             "/secret",

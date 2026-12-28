@@ -169,12 +169,18 @@ async fn handle_cache_request(
         Method::HEAD => CacheMethod::Head,
         _ => return plain_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n"),
     };
-    if uri.query().is_some() || uri.authority().is_some() {
+    if uri.authority().is_some() {
         return plain_error(StatusCode::BAD_REQUEST, "invalid cache URI\n");
     }
-    let path = uri.path();
-    if validate_cache_path(path).is_err() {
-        return plain_error(StatusCode::NOT_FOUND, "not found\n");
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| uri.path(), axum::http::uri::PathAndQuery::as_str);
+    if validate_cache_path(path_and_query).is_err() {
+        return if uri.query().is_some() {
+            plain_error(StatusCode::BAD_REQUEST, "invalid cache URI\n")
+        } else {
+            plain_error(StatusCode::NOT_FOUND, "not found\n")
+        };
     }
     let Ok(permit) = Arc::clone(&state.permits).try_acquire_owned() else {
         return plain_error(StatusCode::SERVICE_UNAVAILABLE, "cache proxy busy\n");
@@ -188,7 +194,7 @@ async fn handle_cache_request(
     };
     let req = StreamKind::CacheProxy(CacheRequest {
         method: cache_method,
-        path: path.to_owned(),
+        path: path_and_query.to_owned(),
     });
     if !matches!(
         tokio::time::timeout(WRITE_FRAME_TIMEOUT, write_frame(&mut send, &req)).await,

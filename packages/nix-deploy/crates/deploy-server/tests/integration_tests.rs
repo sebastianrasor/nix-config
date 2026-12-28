@@ -268,7 +268,21 @@ async fn spawn_fake_harmonia(shutdown: &CancellationToken) -> SocketAddr {
             "/nix-cache-info",
             get(|| async { "StoreDir: /nix/store\n" }),
         )
-        .route("/nar/sample.nar.zst", get(|| async { "NAR-BYTES-OK" }));
+        .route("/nar/sample.nar.zst", get(|| async { "NAR-BYTES-OK" }))
+        .route(
+            "/nar/04fni1dnlb4bzqg6sdxcsys9r321yg7k2mjg1ni46qnncalgrfdv.nar",
+            get(
+                |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+                    if query.get("hash").map(String::as_str)
+                        == Some("1h187avfwnrs2cgs8m3ymn5m8k9scpl7")
+                    {
+                        (StatusCode::OK, "HARMONIA-QUERY-NAR-OK")
+                    } else {
+                        (StatusCode::NOT_FOUND, "missing outhash")
+                    }
+                },
+            ),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let stop = shutdown.clone();
@@ -309,6 +323,30 @@ async fn assert_proxy_serves_and_validates(
         .expect("nar");
     assert_eq!(nar.status(), StatusCode::OK);
     assert_eq!(nar.text().await.expect("nar body"), "NAR-BYTES-OK");
+
+    let query_nar = client
+        .get(format!(
+            "{}/nar/04fni1dnlb4bzqg6sdxcsys9r321yg7k2mjg1ni46qnncalgrfdv.nar?hash=1h187avfwnrs2cgs8m3ymn5m8k9scpl7",
+            proxy.url()
+        ))
+        .send()
+        .await
+        .expect("query nar");
+    assert_eq!(query_nar.status(), StatusCode::OK);
+    assert_eq!(
+        query_nar.text().await.expect("query nar body"),
+        "HARMONIA-QUERY-NAR-OK"
+    );
+
+    assert_eq!(
+        client
+            .get(format!("{}/nar/sample.nar.zst?evil=1", proxy.url()))
+            .send()
+            .await
+            .expect("bad nar query")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 
     assert_eq!(
         client
