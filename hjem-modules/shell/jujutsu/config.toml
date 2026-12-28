@@ -1,4 +1,8 @@
 [aliases]
+pr = ["util", "exec", "--", "bash", "-c", """
+  jj git push -c "${1:-@-}" && \
+  gh pr create --head "$(jj bookmark list -r "${1:-@-}" -T 'name')" --fill
+""", ""]
 sign-pr = ["util", "exec", "--", "jj-sign-pr"]
 
 [revsets]
