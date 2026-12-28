@@ -1,0 +1,5 @@
+{
+  "name": "rust-guidelines-guard",
+  "description": "Stop-hook guard that ensures execution turns editing Rust files actively consult rust-docs and run verification before stopping.",
+  "version": "0.1.0"
+}

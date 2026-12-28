@@ -1,0 +1,46 @@
+{
+  "plugins": {
+    "egm": {
+      "url": "https://github.com/google/elephant-goldfish-model",
+      "rev": "b60338cdfbccfd2783ada25473513f3b2a20ac5f",
+      "hash": "sha256-z6Ch1zJZyp/Pzbooa3aKnDhPnT3x9Fp58spq8/Mugtk="
+    },
+    "jj-sensei": {
+      "url": "https://github.com/msmorgan/jj-sensei",
+      "rev": "8e9b12ff526e7a4ea914a31dad5eb612cdf4506e",
+      "hash": "sha256-oAKonhuzqk2wsz4AQuRsG25WsO3LxTjS0kufNBv4trw="
+    }
+  },
+  "rustDocs": {
+    "api-guidelines": {
+      "url": "https://github.com/rust-lang/api-guidelines",
+      "rev": "97a0969cb07fe4cabb0eed8a56234053f47d83dc",
+      "hash": "sha256-8Ri5DdFpJ5zQI1FcXjLIYUK9XSE0M/BaD29xl5VBxkE="
+    },
+    "book": {
+      "url": "https://github.com/rust-lang/book",
+      "rev": "0dc9b6b273e51160f839868c1b8287a4e4221cec",
+      "hash": "sha256-Ldtm0pyik9etGjYSAVdx26ETk6GrervHNnS56O0e1TM="
+    },
+    "edition-guide": {
+      "url": "https://github.com/rust-lang/edition-guide",
+      "rev": "ab8544aeed7b792984366aa122ac19bd47ad9a2f",
+      "hash": "sha256-a9avzID5jNB7Sv/NlvKhjZsBf5+lQdlqxOWsS9bc288="
+    },
+    "ms-guidelines": {
+      "url": "https://github.com/microsoft/rust-guidelines",
+      "rev": "28f83063c12243ff21247bf19f7d746328b5c293",
+      "hash": "sha256-qgs0kkcHsPFMngJsiLA1ji1XAJSpRuiHQoGxm5xp/H4="
+    },
+    "nomicon": {
+      "url": "https://github.com/rust-lang/nomicon",
+      "rev": "b0bb569883a3e65ab19d4f1adf1b8dbc1629d0a6",
+      "hash": "sha256-3SV8hLbqgzzEmtgIvZPfc8LLq6m3BhsINWuceo2Qx88="
+    },
+    "patterns": {
+      "url": "https://github.com/rust-unofficial/patterns",
+      "rev": "36fdd17cdebfffd7af94479a4caa9375e40bde80",
+      "hash": "sha256-lgDunWqcPDUpJLbJB5QWScVljbHvuWvuLNdv43uTOY4="
+    }
+  }
+}

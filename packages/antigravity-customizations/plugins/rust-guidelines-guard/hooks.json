@@ -1,0 +1,11 @@
+{
+  "rust-guidelines-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/stop_audit.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

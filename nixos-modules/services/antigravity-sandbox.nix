@@ -379,6 +379,48 @@ let
     }
   );
 
+  sandboxEnvironmentRuleFile = pkgs.writeText "sandbox-environment.md" (
+    ''
+      ---
+      trigger: always_on
+      ---
+
+      # Antigravity Sandbox Environment
+
+      - **Host & permissions:** `x86_64-linux` NixOS MicroVM (`${cfg.vmName}`). `sudo` is disabled; network access is restricted to allowlisted targets.
+    ''
+    + lib.optionalString cfg.nix.enable ''
+      - **Nix:** Talks to the host `nix-daemon` over vsock (`NIX_REMOTE=daemon`). Configured with `allow-import-from-derivation = false` (matching Hydra), `sandbox = true`, `warn-dirty = false`, and `experimental-features = nix-command flakes`. Always pass `--no-link` to `nix build` inside worktrees to avoid `result` symlinks.
+    ''
+    + ''
+      - **Workspace layout (`/var/lib/antigravity/home/workspace`):** Contains canonical `jj` checkouts (`nix-config`, `esphome-configs`) and pooled worktrees under `.worktrees/<repo>/slot-N`.
+      - **Rust & direnv:** `CARGO_TARGET_DIR` is shared at `/var/lib/antigravity/home/.cache/cargo-target`. `direnv`/`nix-direnv` auto-loads on `cd` inside `/var/lib/antigravity/home/workspace` and `.worktrees/*`.
+      - **Pre-installed tools:** `agy-ws`, `jj`, `git`, ${
+        if cfg.githubApp.enable then
+          "`gh` (pre-wrapped with `github-app-token` scoped to `${cfg.githubApp.branchPrefix}*` branches), `gh-stack`, "
+        else
+          ""
+      }`nixfmt`, `statix`, `deadnix`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `binutils`.
+      - **Customization ownership:** `~/.gemini/config/hooks.json`, `~/.gemini/antigravity-cli/settings.json`,${
+        lib.optionalString (cfg.mcpServers != { }) " `~/.gemini/config/mcp_config.json`,"
+      } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/rust-guidelines`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, and this file are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. ${
+        if cfg.mcpServers == { } then
+          "`~/.gemini/config/mcp_config.json` and `~/.gemini/config/config.json` are local runtime state."
+        else
+          "`~/.gemini/config/config.json` is local runtime state."
+      }
+    ''
+  );
+
+  nixConfigRuleFile = pkgs.writeText "nix-config.md" ''
+    ---
+    trigger: model_decision
+    description: "Use whenever inspecting, editing, updating, or verifying the nix-config repository."
+    ---
+
+    ${builtins.readFile ../../AGENTS.md}
+  '';
+
   githubPrRuleFile = pkgs.writeText "github-pr-workflow.md" ''
     ---
     trigger: model_decision
@@ -386,14 +428,16 @@ let
     ---
 
     When proposing changes in a GitHub repository from this sandbox:
-    - If your project root is `/var/lib/antigravity/home/workspace`, never edit or run mutating `jj` commands inside the shared canonical checkout (`/var/lib/antigravity/home/workspace/<repo>`). Before editing a `jj` repository, claim an isolated pooled workspace with `agy-ws claim <repo> --conv <conversation-id>`, run all edits and `jj` commands inside the returned directory, and after parking `@` on `main@origin`, release it with `agy-ws release <repo> --conv <conversation-id>`.
-    - Fetch `origin` (`jj --no-pager git fetch --remote origin`) and base your work directly on `main@origin`. Tracking `${cfg.githubApp.branchPrefix}*` bookmarks lets `jj git fetch --remote origin` automatically delete merged local bookmarks once GitHub deletes the remote branches; forget any remaining stale local `${cfg.githubApp.branchPrefix}*` bookmarks whose PRs are already merged or closed.
+    - If your project root is `/var/lib/antigravity/home/workspace`, never edit or run mutating `jj` commands inside the shared canonical checkout (`/var/lib/antigravity/home/workspace/<repo>`). For read-only `jj` inspection in a canonical checkout, always pass `--ignore-working-copy` (bare `jj` commands snapshot `@`).
+    - Before editing a `jj` repository, claim an isolated pooled workspace with `agy-ws claim <repo>` (`--conv` defaults to `$ANTIGRAVITY_CONVERSATION_ID`). `agy-ws claim` automatically fetches `origin`, syncs the canonical checkout, and parks `@` cleanly atop `main@origin` — no immediate follow-up `jj git fetch` is needed.
+    - Each claimed slot (`.worktrees/<repo>/slot-N`) is a real colocated `git` worktree (`.git` file pointing into `<repo>/.git/worktrees/slot-N`), so `git rev-parse --show-toplevel`, `nix run`, `nix eval`, and `nix build` inside the slot all resolve to the claimed slot rather than the canonical checkout. When evaluating or building newly added uncommitted files in a linked worktree before `jj` syncs the git worktree index, use `path:.#...` (do not run mutating `git add`).
+    - Tracking `${cfg.githubApp.branchPrefix}*` bookmarks lets `jj git fetch --remote origin` automatically delete merged local bookmarks once GitHub deletes the remote branches; forget any remaining stale local `${cfg.githubApp.branchPrefix}*` bookmarks whose PRs are already merged or closed.
     - Keep every pull request strictly **1 commit** with a bookmark prefixed with `${cfg.githubApp.branchPrefix}`:
       - **Single logical change:** create 1 commit atop `main@origin` on `${cfg.githubApp.branchPrefix}<short-topic>`, push it with `jj --no-pager git push --remote origin --bookmark <bookmark>`, and open a PR with `gh pr create --base main --head <bookmark> --title "..." --body "..."`.
       - **Multi-step change or multi-PR batch:** stack single-commit bookmarks `${cfg.githubApp.branchPrefix}<step-1>`, `${cfg.githubApp.branchPrefix}<step-2>`, etc., push them together with `jj --no-pager git push --remote origin --bookmark <step-1> --bookmark <step-2> ...`, and open stacked PRs where the bottom PR targets `--base main` and each upper PR targets `--base ${cfg.githubApp.branchPrefix}<previous>`. Then register the ordered PR numbers (bottom-to-top) as a native GitHub Stack via `gh stack link <bottom-pr> <next-pr> ... <top-pr>` (fallback if `gh stack` is unavailable: `jq -n --argjson prs '[<bottom>, ..., <top>]' '{pull_requests: $prs}' | gh api --method POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2026-03-10" repos/<owner>/<repo>/stacks --input -`). Never run local branch-mutating `gh stack` commands (`init`, `add`, `rebase`, `modify`, `sync`) because `jj` owns version control, and never use GitHub's server-side "Rebase stack" button — commits rebased on GitHub lack the user's YubiKey SSH signature required by `hydra-auto-merge`.
-    - Poll Hydra CI with `gh pr checks <PR#>` or `gh api repos/<owner>/<repo>/commits/<sha>/status` until `ci/hydra:required` finishes on every layer. If any check fails, fix it in the owning commit, let `jj` rebase any upper commits in the stack, push the updated `${cfg.githubApp.branchPrefix}` bookmark(s), and re-check until green.
+    - Poll Hydra CI with `gh pr checks <PR#>` or `gh api repos/<owner>/<repo>/commits/<sha>/status` until `ci/hydra:required` finishes on every layer (use `schedule` timers rather than shell `sleep`; Hydra polls PR jobsets every 60s, and failure logs are reachable read-only via `$HYDRA_READONLY_URL` per `deploy-and-hydra-logs.md`). If any check fails, fix it in the owning commit, let `jj` rebase any upper commits in the stack, push the updated `${cfg.githubApp.branchPrefix}` bookmark(s), and re-check until green.
     - Never push to `main` and never merge pull requests — leave the green, single-commit PR (or stack) ready for the user to review and sign with their YubiKey.
-    - Once the `${cfg.githubApp.branchPrefix}*` bookmark(s) are pushed, PR(s) are open, and CI is green, park `@` on `main@origin` (`jj --no-pager new main@origin`) rather than atop the unsigned `${cfg.githubApp.branchPrefix}*` commit so the next `jj git fetch --remote origin` automatically deletes the merged `${cfg.githubApp.branchPrefix}*` bookmarks and abandons the superseded unsigned commits cleanly.
+    - Once the `${cfg.githubApp.branchPrefix}*` bookmark(s) are pushed, PR(s) are open, and CI is green, park `@` on `main@origin` (`jj --no-pager new main@origin`) and run `agy-ws release <repo>`. (`agy-ws release` refuses dirty/unparked slots and cleans stray `result` symlinks; parking on `main@origin` ensures the next fetch cleanly deletes merged `${cfg.githubApp.branchPrefix}*` bookmarks and abandons superseded unsigned commits.)
   '';
 
   hasObservability = cfg.observability.deployLogsUrl != null || cfg.observability.hydraUrl != null;
@@ -1260,23 +1304,34 @@ in
               "d /var/lib/antigravity/home/.gemini 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini/antigravity-cli 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini/config 0700 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.gemini/config/rules 0750 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.gemini/config/skills 0750 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.gemini/config/plugins 0750 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.local 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.local/share 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/workspace/.agents 0750 antigravity antigravity -"
+              "d /var/lib/antigravity/home/workspace/.agents/rules 0750 antigravity antigravity -"
               "L+ /var/lib/antigravity/home/.config/jj/config.toml - - - - ${jjConfigFile}"
               "L+ /var/lib/antigravity/home/.gemini/antigravity-cli/settings.json - - - - ${antigravitySettingsFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/hooks.json - - - - ${hooksConfigFile}"
+              "L+ /var/lib/antigravity/home/workspace/.agents/rules/sandbox-environment.md - - - - ${sandboxEnvironmentRuleFile}"
+              "L+ /var/lib/antigravity/home/.gemini/config/rules/home-assistant.md - - - - ${pkgs.antigravity-customizations}/rules/home-assistant.md"
+              "L+ /var/lib/antigravity/home/.gemini/config/rules/nix-config.md - - - - ${nixConfigRuleFile}"
+              "L+ /var/lib/antigravity/home/.gemini/config/rules/rust-guidelines.md - - - - ${pkgs.antigravity-customizations}/rules/rust-guidelines.md"
+              "L+ /var/lib/antigravity/home/.gemini/config/skills/rust-guidelines - - - - ${pkgs.antigravity-customizations}/skills/rust-guidelines"
+              "L+ /var/lib/antigravity/home/.gemini/config/plugins/egm - - - - ${pkgs.antigravity-customizations}/plugins/egm"
+              "L+ /var/lib/antigravity/home/.gemini/config/plugins/jj-sensei - - - - ${pkgs.antigravity-customizations}/plugins/jj-sensei"
+              "L+ /var/lib/antigravity/home/.gemini/config/plugins/rust-guidelines-guard - - - - ${pkgs.antigravity-customizations}/plugins/rust-guidelines-guard"
+              "L+ /var/lib/antigravity/home/.local/share/rust-docs - - - - ${pkgs.antigravity-customizations}/share/rust-docs"
             ]
             ++ lib.optionals (cfg.mcpServers != { }) [
               "L+ /var/lib/antigravity/home/.gemini/config/mcp_config.json - - - - ${mcpConfigFile}"
-            ]
-            ++ lib.optionals (cfg.githubApp.enable || hasObservability) [
-              "d /var/lib/antigravity/home/.gemini/config/rules 0750 antigravity antigravity -"
             ]
             ++ lib.optionals cfg.githubApp.enable [
               "d ${cfg.githubApp.configDir} 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.config/git 0755 antigravity antigravity -"
               "L+ /var/lib/antigravity/home/.config/git/config - - - - ${gitConfigFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/github-pr-workflow.md - - - - ${githubPrRuleFile}"
-              "d /var/lib/antigravity/home/.local 0755 antigravity antigravity -"
-              "d /var/lib/antigravity/home/.local/share 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.local/share/gh 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.local/share/gh/extensions 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.local/share/gh/extensions/gh-stack 0755 antigravity antigravity -"

@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""Local SQLite FTS5 search CLI for canonical open-source Rust documentation."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import NamedTuple
+
+DEFAULT_DATA_DIR = Path("/var/lib/antigravity/home/.local/share/rust-docs")
+BUNDLED_DATA_DIR = Path(__file__).resolve().parents[3] / "share" / "rust-docs"
+DATA_DIR = Path(
+    os.environ["RUST_DOCS_DATA_DIR"]
+    if "RUST_DOCS_DATA_DIR" in os.environ
+    else (DEFAULT_DATA_DIR if (DEFAULT_DATA_DIR / "index.db").is_file() else BUNDLED_DATA_DIR)
+)
+SOURCES_DIR = DATA_DIR / "sources"
+DB_PATH = DATA_DIR / "index.db"
+TOC_PATH = DATA_DIR / "TOC.md"
+
+
+def source_rel_path(path: Path) -> str:
+    return path.relative_to(SOURCES_DIR).as_posix()
+
+
+def display_file_path(stored: str) -> str:
+    p = Path(stored)
+    return str(p if p.is_absolute() else SOURCES_DIR / p)
+
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+ANCHOR_ATTR_RE = re.compile(r"\s*\{\s*#[^}]+\}\s*$")
+C_ID_RE = re.compile(r"\((C-[A-Z0-9-]+)\)")
+INCLUDE_RE = re.compile(r"^\s*\{\{#(?:rustdoc_include|include)\s+([^}]+)\}\}\s*$")
+ANCHOR_LINE_RE = re.compile(r"^\s*//\s*ANCHOR(?:_END)?:\s*(.+?)\s*$")
+XML_TAG_RE = re.compile(r"<(why|version)>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how",
+    "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "use",
+    "vs", "when", "with",
+}
+
+
+class Section(NamedTuple):
+    ref_id: str
+    guideline_id: str | None
+    source: str
+    category: str
+    title: str
+    file_path: str
+    start_line: int
+    end_line: int
+    weight: float
+    body: str
+
+
+def read_text_clean(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+
+
+def slugify(text: str) -> str:
+    s = text.lower()
+    s = re.sub(r"[`*_~]", "", s)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s or "section"
+
+
+def strip_md_heading_suffix(text: str) -> str:
+    text = ANCHOR_ATTR_RE.sub("", text).strip()
+    text = re.sub(r"\s+#+\s*$", "", text).strip()
+    return text
+
+
+def clean_ms_metadata(text: str) -> str:
+    """Clean <why>/<version> tags and leading copyright comments outside code fences."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    buf: list[str] = []
+
+    def flush_prose() -> None:
+        if not buf:
+            return
+        chunk = "\n".join(buf)
+        buf.clear()
+        chunk = HTML_COMMENT_RE.sub("", chunk)
+
+        def repl_tag(m: re.Match[str]) -> str:
+            label = m.group(1).capitalize()
+            inner = m.group(2).strip()
+            return f"**{label}:** {inner}"
+
+        chunk = XML_TAG_RE.sub(repl_tag, chunk)
+        out.extend(chunk.splitlines())
+
+    for line in text.splitlines():
+        m = FENCE_RE.match(line)
+        if m:
+            marker = m.group(1)
+            if not fence_char:
+                flush_prose()
+                fence_char, fence_len = marker[0], len(marker)
+                out.append(line)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and not line[m.end():].strip():
+                fence_char, fence_len = "", 0
+                out.append(line)
+                continue
+        if fence_char:
+            out.append(line)
+        else:
+            buf.append(line)
+    flush_prose()
+    return "\n".join(out).strip()
+
+
+def resolve_mdbook_includes(text: str, md_path: Path) -> str:
+    """Resolve {{#include ...}} and {{#rustdoc_include ...}} directives."""
+    base_dir = md_path.parent
+    out_lines: list[str] = []
+
+    for line in text.splitlines():
+        m = INCLUDE_RE.match(line)
+        if not m:
+            out_lines.append(line)
+            continue
+
+        spec = m.group(1).strip()
+        parts = spec.split(":")
+        rel_target = parts[0].strip()
+        target = (base_dir / rel_target).resolve()
+        if not target.is_file():
+            out_lines.append(line)
+            continue
+
+        src_lines = read_text_clean(target).splitlines()
+        rest = parts[1:]
+
+        if not rest:
+            selected = src_lines
+        elif len(rest) == 1 and rest[0] and not rest[0].isdigit():
+            anchor = rest[0].strip()
+            in_anchor = False
+            collected: list[str] = []
+            for sline in src_lines:
+                am = re.match(r"^\s*//\s*(ANCHOR(?:_END)?):\s*(.+?)\s*$", sline)
+                if am:
+                    kind, name = am.group(1), am.group(2).strip()
+                    if kind == "ANCHOR" and name == anchor:
+                        in_anchor = True
+                    elif kind == "ANCHOR_END" and name == anchor:
+                        in_anchor = False
+                    continue
+                if in_anchor:
+                    collected.append(sline)
+            selected = collected if collected else None
+        else:
+            try:
+                start_s = rest[0].strip() if len(rest) >= 1 else ""
+                end_s = rest[1].strip() if len(rest) >= 2 else ""
+                if len(rest) == 1:
+                    idx = int(start_s) - 1
+                    selected = [src_lines[idx]] if 0 <= idx < len(src_lines) else []
+                else:
+                    start = int(start_s) - 1 if start_s else 0
+                    end = int(end_s) if end_s else len(src_lines)
+                    selected = src_lines[max(0, start) : min(len(src_lines), end)]
+            except ValueError:
+                selected = None
+
+        if selected is None:
+            out_lines.append(line)
+        else:
+            out_lines.extend(selected)
+
+    return "\n".join(out_lines)
+
+
+def split_markdown_by_level(
+    text: str, target_level: int = 2
+) -> tuple[str | None, list[tuple[str | None, int, int, str]]]:
+    """
+    Fence-aware split on headings of `target_level`.
+    Returns (page_h1, [(heading_text_or_None, start_line, end_line, body), ...]).
+    """
+    lines = text.splitlines()
+    fence_char = ""
+    fence_len = 0
+    page_h1: str | None = None
+    splits: list[tuple[int, str]] = []
+
+    for idx, line in enumerate(lines, start=1):
+        fm = FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not fence_char:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not line[fm.end():].strip():
+                fence_char, fence_len = "", 0
+            continue
+        if fence_char:
+            continue
+
+        hm = HEADING_RE.match(line)
+        if not hm:
+            continue
+        level = len(hm.group(1))
+        title = strip_md_heading_suffix(hm.group(2))
+        if level == 1 and page_h1 is None:
+            page_h1 = title
+        if level == target_level:
+            splits.append((idx, title))
+
+    if not lines:
+        return page_h1, []
+
+    if not splits:
+        return page_h1, [(None, 1, len(lines), "\n".join(lines).strip())]
+
+    sections: list[tuple[str | None, int, int, str]] = []
+    first_start = splits[0][0]
+    if first_start > 1:
+        preamble_lines = lines[: first_start - 1]
+        non_empty = [
+            ln for ln in preamble_lines
+            if ln.strip() and not ln.strip().startswith("# ") and not ln.strip().startswith("<a ")
+        ]
+        if len(non_empty) > 3:
+            sections.append((None, 1, first_start - 1, "\n".join(preamble_lines).strip()))
+
+    for i, (start, heading) in enumerate(splits):
+        end = (splits[i + 1][0] - 1) if (i + 1 < len(splits)) else len(lines)
+        body = "\n".join(lines[start - 1 : end]).strip()
+        sections.append((heading, start, end, body))
+
+    return page_h1, sections
+
+
+def first_heading(text: str, preferred_levels: tuple[int, ...] = (1, 2)) -> str | None:
+    """Return the first Markdown heading outside code fences."""
+    fence_char = ""
+    fence_len = 0
+    fallback: str | None = None
+    for line in text.splitlines():
+        fm = FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not fence_char:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not line[fm.end():].strip():
+                fence_char, fence_len = "", 0
+            continue
+        if fence_char:
+            continue
+        hm = HEADING_RE.match(line)
+        if not hm:
+            continue
+        level = len(hm.group(1))
+        title = strip_md_heading_suffix(hm.group(2))
+        if level == preferred_levels[0]:
+            return title
+        if level in preferred_levels and fallback is None:
+            fallback = title
+    return fallback
+
+
+def make_unique_ref(candidate: str, seen: set[str]) -> str:
+    if candidate not in seen:
+        seen.add(candidate)
+        return candidate
+    n = 2
+    while f"{candidate}-{n}" in seen:
+        n += 1
+    unique = f"{candidate}-{n}"
+    seen.add(unique)
+    return unique
+
+
+def collect_api_guidelines(seen: set[str]) -> list[Section]:
+    root = SOURCES_DIR / "api-guidelines" / "src"
+    if not root.is_dir():
+        return []
+    exclude = {"SUMMARY.md", "checklist.md", "external-links.md", "about.md"}
+    sections: list[Section] = []
+    for path in sorted(root.glob("*.md")):
+        if path.name in exclude:
+            continue
+        text = read_text_clean(path)
+        page_h1, chunks = split_markdown_by_level(text, target_level=2)
+        category = path.stem
+        for heading, start, end, body in chunks:
+            if not body:
+                continue
+            if heading is None:
+                title = page_h1 or category
+                gid = None
+                ref_raw = f"api-guidelines/{category}"
+            else:
+                cm = C_ID_RE.search(heading)
+                gid = cm.group(1) if cm else None
+                title = heading
+                ref_raw = gid if gid else f"api-guidelines/{category}#{slugify(heading)}"
+            sections.append(
+                Section(
+                    ref_id=make_unique_ref(ref_raw, seen),
+                    guideline_id=gid,
+                    source="api-guidelines",
+                    category=category,
+                    title=title,
+                    file_path=source_rel_path(path),
+                    start_line=start,
+                    end_line=end,
+                    weight=1.0,
+                    body=body,
+                )
+            )
+    return sections
+
+
+def collect_ms_guidelines(seen: set[str]) -> list[Section]:
+    root = SOURCES_DIR / "ms-guidelines" / "src" / "guidelines"
+    if not root.is_dir():
+        return []
+    sections: list[Section] = []
+    for path in sorted(root.rglob("M-*.md")):
+        rel_parent = path.parent.relative_to(root).as_posix()
+        category = rel_parent if rel_parent != "." else "general"
+        gid = path.stem
+        raw = read_text_clean(path)
+        line_count = len(raw.splitlines())
+        body = clean_ms_metadata(raw)
+        title = first_heading(body, preferred_levels=(2, 1)) or gid
+        sections.append(
+            Section(
+                ref_id=make_unique_ref(gid, seen),
+                guideline_id=gid,
+                source="ms-guidelines",
+                category=category,
+                title=title,
+                file_path=source_rel_path(path),
+                start_line=1,
+                end_line=max(1, line_count),
+                weight=1.0,
+                body=body,
+            )
+        )
+    return sections
+
+
+def collect_patterns(seen: set[str]) -> list[Section]:
+    root = SOURCES_DIR / "patterns" / "src"
+    if not root.is_dir():
+        return []
+    skip_names = {"SUMMARY.md", "translations.md", "intro.md", "index.md"}
+    sections: list[Section] = []
+    for path in sorted(root.rglob("*.md")):
+        if path.name in skip_names:
+            continue
+        rel_no_ext = path.relative_to(root).with_suffix("").as_posix()
+        rel_parent = path.parent.relative_to(root).as_posix()
+        category = rel_parent if rel_parent != "." else "general"
+        body = read_text_clean(path).strip()
+        if not body:
+            continue
+        title = first_heading(body, preferred_levels=(1, 2)) or path.stem
+        sections.append(
+            Section(
+                ref_id=make_unique_ref(f"patterns/{rel_no_ext}", seen),
+                guideline_id=None,
+                source="patterns",
+                category=category,
+                title=title,
+                file_path=source_rel_path(path),
+                start_line=1,
+                end_line=max(1, len(body.splitlines())),
+                weight=1.0,
+                body=body,
+            )
+        )
+    return sections
+
+
+def collect_edition_2024(seen: set[str]) -> list[Section]:
+    root = SOURCES_DIR / "edition-guide" / "src" / "rust-2024"
+    if not root.is_dir():
+        return []
+    sections: list[Section] = []
+    for path in sorted(root.rglob("*.md")):
+        rel_no_ext = path.relative_to(root).with_suffix("").as_posix()
+        body = read_text_clean(path).strip()
+        if not body:
+            continue
+        title = first_heading(body, preferred_levels=(1, 2)) or path.stem
+        sections.append(
+            Section(
+                ref_id=make_unique_ref(f"edition-2024/{rel_no_ext}", seen),
+                guideline_id=None,
+                source="edition-2024",
+                category="rust-2024",
+                title=title,
+                file_path=source_rel_path(path),
+                start_line=1,
+                end_line=max(1, len(body.splitlines())),
+                weight=1.1,
+                body=body,
+            )
+        )
+    return sections
+
+
+def collect_nomicon(seen: set[str]) -> list[Section]:
+    root = SOURCES_DIR / "nomicon" / "src"
+    if not root.is_dir():
+        return []
+    sections: list[Section] = []
+    for path in sorted(root.rglob("*.md")):
+        if path.name == "SUMMARY.md":
+            continue
+        rel_no_ext = path.relative_to(root).with_suffix("").as_posix()
+        rel_parent = path.parent.relative_to(root).as_posix()
+        category = rel_parent if rel_parent != "." else "nomicon"
+        text = read_text_clean(path)
+        page_h1, chunks = split_markdown_by_level(text, target_level=2)
+        for heading, start, end, body in chunks:
+            if not body:
+                continue
+            if heading is None:
+                title = page_h1 or path.stem
+                ref_raw = f"nomicon/{rel_no_ext}"
+            else:
+                title = f"{page_h1} — {heading}" if page_h1 else heading
+                ref_raw = f"nomicon/{rel_no_ext}#{slugify(heading)}"
+            sections.append(
+                Section(
+                    ref_id=make_unique_ref(ref_raw, seen),
+                    guideline_id=None,
+                    source="nomicon",
+                    category=category,
+                    title=title,
+                    file_path=source_rel_path(path),
+                    start_line=start,
+                    end_line=end,
+                    weight=0.75,
+                    body=body,
+                )
+            )
+    return sections
+
+
+def collect_book(seen: set[str]) -> list[Section]:
+    root = SOURCES_DIR / "book" / "src"
+    if not root.is_dir():
+        return []
+    sections: list[Section] = []
+    for path in sorted(root.rglob("*.md")):
+        if path.name == "SUMMARY.md":
+            continue
+        raw = read_text_clean(path)
+        orig_lines = len(raw.splitlines())
+        resolved = resolve_mdbook_includes(raw, path)
+        page_h1, chunks = split_markdown_by_level(raw, target_level=2)
+        _, res_chunks = split_markdown_by_level(resolved, target_level=2)
+        # Keep accurate original line ranges while storing resolved body when chunk counts match.
+        use_res = len(res_chunks) == len(chunks)
+        for idx, (heading, start, end, body) in enumerate(chunks):
+            final_body = res_chunks[idx][3] if use_res else resolve_mdbook_includes(body, path)
+            if not final_body.strip():
+                continue
+            if heading is None:
+                title = page_h1 or path.stem
+                ref_raw = f"book/{path.stem}"
+            else:
+                title = f"{page_h1} — {heading}" if page_h1 else heading
+                ref_raw = f"book/{path.stem}#{slugify(heading)}"
+            sections.append(
+                Section(
+                    ref_id=make_unique_ref(ref_raw, seen),
+                    guideline_id=None,
+                    source="book",
+                    category="book",
+                    title=title,
+                    file_path=source_rel_path(path),
+                    start_line=start,
+                    end_line=min(end, max(1, orig_lines)),
+                    weight=0.35,
+                    body=final_body,
+                )
+            )
+    return sections
+
+
+def write_toc(sections: list[Section]) -> None:
+    by_source: dict[str, list[Section]] = {}
+    for s in sections:
+        by_source.setdefault(s.source, []).append(s)
+
+    lines: list[str] = [
+        "# Rust Canonical Guidelines & Docs — Topic Index",
+        "",
+        "Generated by `rust-docs build`. Use `rust-docs get <id>` to read a full entry or `rust-docs search \"<query>\"` for BM25 search.",
+        "",
+    ]
+
+    def write_grouped(heading: str, source_key: str, use_gid: bool) -> None:
+        items = by_source.get(source_key, [])
+        if not items:
+            return
+        lines.append(f"## {heading} (`{source_key}`)")
+        lines.append("")
+        grouped: dict[str, list[Section]] = {}
+        for item in items:
+            grouped.setdefault(item.category, []).append(item)
+        for cat in sorted(grouped):
+            lines.append(f"### {cat}")
+            for item in grouped[cat]:
+                label_id = item.guideline_id if (use_gid and item.guideline_id) else item.ref_id
+                display_title = item.title
+                if item.guideline_id:
+                    display_title = re.sub(
+                        rf"\s*\({re.escape(item.guideline_id)}\)\s*$", "", display_title
+                    ).strip()
+                lines.append(f"- `{label_id}`: {display_title}")
+            lines.append("")
+
+    write_grouped("Rust API Guidelines", "api-guidelines", use_gid=True)
+    write_grouped("Microsoft Pragmatic Rust Guidelines", "ms-guidelines", use_gid=True)
+    write_grouped("Rust Design Patterns", "patterns", use_gid=False)
+
+    ed_items = by_source.get("edition-2024", [])
+    if ed_items:
+        lines.append("## Rust 2024 Edition Guide (`edition-2024`)")
+        lines.append("")
+        for item in ed_items:
+            lines.append(f"- `{item.ref_id}`: {item.title}")
+        lines.append("")
+
+    lines.append("## Additional Searchable Books")
+    lines.append("")
+    nomicon_count = len(by_source.get("nomicon", []))
+    book_count = len(by_source.get("book", []))
+    lines.append(
+        f"- **The Rustonomicon (`nomicon`)**: {nomicon_count} sections on `unsafe` Rust, aliasing, variance, drop check, atomics, and FFI (`rust-docs search \"<query>\" --source nomicon`)."
+    )
+    lines.append(
+        f"- **The Rust Programming Language (`book`)**: {book_count} sections (down-weighted for fundamentals; query with `rust-docs search \"<query>\" --source book`)."
+    )
+    lines.append("")
+
+    tmp_toc = TOC_PATH.with_suffix(".md.tmp")
+    tmp_toc.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp_toc, TOC_PATH)
+
+
+def cmd_build(_args: argparse.Namespace) -> int:
+    if not SOURCES_DIR.is_dir():
+        print(f"Error: sources directory not found: {SOURCES_DIR}", file=sys.stderr)
+        return 1
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    sections: list[Section] = []
+    sections.extend(collect_api_guidelines(seen))
+    sections.extend(collect_ms_guidelines(seen))
+    sections.extend(collect_patterns(seen))
+    sections.extend(collect_edition_2024(seen))
+    sections.extend(collect_nomicon(seen))
+    sections.extend(collect_book(seen))
+
+    tmp_db = DB_PATH.with_suffix(".db.tmp")
+    if tmp_db.exists():
+        tmp_db.unlink()
+
+    conn = sqlite3.connect(tmp_db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE sections (
+                id INTEGER PRIMARY KEY,
+                ref_id TEXT UNIQUE NOT NULL,
+                guideline_id TEXT,
+                source TEXT NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                weight REAL NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX idx_sections_guideline_id ON sections(guideline_id COLLATE NOCASE);
+            CREATE INDEX idx_sections_source ON sections(source);
+
+            CREATE VIRTUAL TABLE sections_fts USING fts5(
+                guideline_id,
+                title,
+                category,
+                body,
+                content='sections',
+                content_rowid='id',
+                tokenize='porter unicode61'
+            );
+            """
+        )
+        conn.executemany(
+            """
+            INSERT INTO sections (
+                ref_id, guideline_id, source, category, title,
+                file_path, start_line, end_line, weight, body
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            sections,
+        )
+        conn.execute(
+            """
+            INSERT INTO sections_fts(rowid, guideline_id, title, category, body)
+            SELECT id, COALESCE(guideline_id, ''), title, category, body FROM sections
+            """
+        )
+        conn.execute("INSERT INTO sections_fts(sections_fts) VALUES('optimize')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    os.replace(tmp_db, DB_PATH)
+    write_toc(sections)
+
+    counts: dict[str, int] = {}
+    for s in sections:
+        counts[s.source] = counts.get(s.source, 0) + 1
+    db_kb = DB_PATH.stat().st_size / 1024
+    toc_lines = len(TOC_PATH.read_text(encoding="utf-8").splitlines())
+    print(f"Built {DB_PATH} ({db_kb:.1f} KiB) with {len(sections)} sections:")
+    for src in ("api-guidelines", "ms-guidelines", "patterns", "edition-2024", "nomicon", "book"):
+        print(f"  {src:<16} {counts.get(src, 0):>4} sections")
+    print(f"Wrote {TOC_PATH} ({toc_lines} lines)")
+    return 0
+
+
+def open_db() -> sqlite3.Connection:
+    if not DB_PATH.is_file():
+        print(f"Error: index not found at {DB_PATH}. Run 'rust-docs build' first.", file=sys.stderr)
+        sys.exit(1)
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def compact_snippet(text: str, max_len: int = 240) -> str:
+    flat = re.sub(r"\s+", " ", text).strip()
+    if len(flat) <= max_len:
+        return flat
+    return flat[: max_len - 3].rstrip() + "..."
+
+
+def print_result(rank: int, row: sqlite3.Row, snippet_text: str, full: bool) -> None:
+    print(f"[{rank}] {row['ref_id']}  ({row['source']})")
+    print(f"    Title: {row['title']}")
+    print(f"    File:  {display_file_path(row['file_path'])}:{row['start_line']}-{row['end_line']}")
+    if full:
+        print()
+        print(row["body"])
+        print("\n" + "-" * 72 + "\n")
+    else:
+        print(f"    Match: {snippet_text}")
+        print()
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    conn = open_db()
+    try:
+        results: list[tuple[sqlite3.Row, str]] = []
+        seen_ids: set[int] = set()
+        src_clause = " AND s.source = ?" if args.source else ""
+        src_params: tuple[object, ...] = (args.source,) if args.source else ()
+
+        if args.raw_fts:
+            sql = f"""
+                SELECT s.*,
+                       snippet(sections_fts, 3, '>>', '<<', '...', 28) AS snip,
+                       bm25(sections_fts, 10.0, 5.0, 2.0, 1.0) * s.weight AS score
+                FROM sections_fts
+                JOIN sections s ON s.id = sections_fts.rowid
+                WHERE sections_fts MATCH ?{src_clause}
+                ORDER BY score ASC
+                LIMIT ?
+            """
+            for row in conn.execute(sql, (args.query, *src_params, args.limit)):
+                results.append((row, re.sub(r"\s+", " ", row["snip"]).strip()))
+        else:
+            q_stripped = args.query.strip()
+            exact_sql = f"""
+                SELECT s.*
+                FROM sections s
+                WHERE (s.guideline_id = ? COLLATE NOCASE OR s.ref_id = ? COLLATE NOCASE){src_clause}
+                LIMIT ?
+            """
+            for row in conn.execute(exact_sql, (q_stripped, q_stripped, *src_params, args.limit)):
+                seen_ids.add(row["id"])
+                results.append((row, compact_snippet(row["body"])))
+
+            tokens = re.findall(r"[A-Za-z0-9_]+", q_stripped)
+            if tokens and len(results) < args.limit:
+                def run_fts(expr: str) -> None:
+                    nonlocal results
+                    if len(results) >= args.limit:
+                        return
+                    sql = f"""
+                        SELECT s.*,
+                               snippet(sections_fts, 3, '>>', '<<', '...', 28) AS snip,
+                               bm25(sections_fts, 10.0, 5.0, 2.0, 1.0) * s.weight AS score
+                        FROM sections_fts
+                        JOIN sections s ON s.id = sections_fts.rowid
+                        WHERE sections_fts MATCH ?{src_clause}
+                        ORDER BY score ASC
+                        LIMIT ?
+                    """
+                    fetch_limit = args.limit + len(seen_ids)
+                    for row in conn.execute(sql, (expr, *src_params, fetch_limit)):
+                        if row["id"] in seen_ids:
+                            continue
+                        seen_ids.add(row["id"])
+                        results.append((row, re.sub(r"\s+", " ", row["snip"]).strip()))
+                        if len(results) >= args.limit:
+                            break
+
+                and_expr = " AND ".join(f'"{tok}"' for tok in tokens)
+                run_fts(and_expr)
+
+                if len(results) < args.limit and len(tokens) > 1:
+                    filtered = [t for t in tokens if t.lower() not in STOPWORDS] or tokens
+                    or_expr = " OR ".join(f'"{tok}"' for tok in filtered)
+                    run_fts(or_expr)
+
+        if not results:
+            print(f"No matches for: {args.query}")
+            return 0
+
+        for idx, (row, snip) in enumerate(results, start=1):
+            print_result(idx, row, snip, args.full)
+        return 0
+    except sqlite3.OperationalError as exc:
+        print(f"Search error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
+def cmd_get(args: argparse.Namespace) -> int:
+    conn = open_db()
+    target = args.ref_or_id.strip()
+    try:
+        row = conn.execute(
+            """
+            SELECT * FROM sections
+            WHERE guideline_id = ? COLLATE NOCASE OR ref_id = ? COLLATE NOCASE
+            LIMIT 1
+            """,
+            (target, target),
+        ).fetchone()
+
+        if row is None:
+            like_pat = f"%{target}%"
+            matches = conn.execute(
+                """
+                SELECT * FROM sections
+                WHERE ref_id LIKE ? COLLATE NOCASE OR guideline_id LIKE ? COLLATE NOCASE
+                ORDER BY
+                    CASE WHEN ref_id LIKE ? COLLATE NOCASE THEN 0 ELSE 1 END,
+                    length(ref_id) ASC
+                LIMIT 15
+                """,
+                (like_pat, like_pat, f"%/{target}"),
+            ).fetchall()
+            if len(matches) == 1:
+                row = matches[0]
+            elif len(matches) > 1:
+                print(f"Multiple entries match '{target}':", file=sys.stderr)
+                for m in matches:
+                    print(f"  {m['ref_id']} ({m['source']}): {m['title']}", file=sys.stderr)
+                return 2
+            else:
+                print(f"No entry found for '{target}'.", file=sys.stderr)
+                return 1
+
+        print(f"# {row['ref_id']} ({row['source']} / {row['category']})")
+        print(f"Title: {row['title']}")
+        print(f"File:  {display_file_path(row['file_path'])}:{row['start_line']}-{row['end_line']}")
+        print()
+        print(row["body"])
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_toc(args: argparse.Namespace) -> int:
+    if not TOC_PATH.is_file():
+        print(f"Error: TOC not found at {TOC_PATH}. Run 'rust-docs build' first.", file=sys.stderr)
+        return 1
+    text = TOC_PATH.read_text(encoding="utf-8")
+    if not args.source:
+        print(text, end="")
+        return 0
+
+    src = args.source.strip()
+    lines = text.splitlines()
+    marker = f"(`{src}`)"
+    capture = False
+    found: list[str] = []
+    for line in lines:
+        if line.startswith("## "):
+            if capture:
+                break
+            if marker in line:
+                capture = True
+                found.append(line)
+        elif capture:
+            found.append(line)
+    if not found:
+        print(f"No TOC section for source '{src}'. Available: api-guidelines, ms-guidelines, patterns, edition-2024.", file=sys.stderr)
+        return 1
+    print("\n".join(found).rstrip())
+    return 0
+
+
+def cmd_stats(_args: argparse.Namespace) -> int:
+    conn = open_db()
+    try:
+        db_kb = DB_PATH.stat().st_size / 1024
+        total = conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
+        print(f"Database: {DB_PATH} ({db_kb:.1f} KiB)")
+        print(f"Total:    {total} sections")
+        rows = conn.execute(
+            "SELECT source, COUNT(*) AS n, AVG(weight) AS w FROM sections GROUP BY source ORDER BY w DESC, source ASC"
+        ).fetchall()
+        for r in rows:
+            print(f"  {r['source']:<16} {r['n']:>4} sections  (weight {r['w']:.2f})")
+        return 0
+    finally:
+        conn.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rust-docs",
+        description="Search canonical open-source Rust guidelines and books (SQLite FTS5).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("build", help="Rebuild index.db and TOC.md from cloned Markdown sources.")
+
+    p_search = sub.add_parser("search", help="Run BM25 search across indexed sections.")
+    p_search.add_argument("query", help="Search query or guideline ID.")
+    p_search.add_argument(
+        "--source",
+        choices=["api-guidelines", "ms-guidelines", "patterns", "edition-2024", "nomicon", "book"],
+        help="Restrict results to a single source.",
+    )
+    p_search.add_argument("--limit", type=int, default=8, help="Maximum number of results (default: 8).")
+    p_search.add_argument("--full", action="store_true", help="Print the full section body for each hit.")
+    p_search.add_argument("--raw-fts", action="store_true", help="Pass query directly to SQLite FTS5 MATCH.")
+
+    p_get = sub.add_parser("get", help="Print the full text of a guideline or section by ID/ref_id.")
+    p_get.add_argument("ref_or_id", help="Exact guideline ID (e.g. C-COMMON-TRAITS, M-APP-ERROR) or ref_id.")
+
+    p_toc = sub.add_parser("toc", help="Print the compact Topic Index (TOC.md).")
+    p_toc.add_argument("source", nargs="?", help="Optional source section to display.")
+
+    sub.add_parser("stats", help="Print per-source section counts and DB size.")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    handlers = {
+        "build": cmd_build,
+        "search": cmd_search,
+        "get": cmd_get,
+        "toc": cmd_toc,
+        "stats": cmd_stats,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
