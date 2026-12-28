@@ -5,53 +5,58 @@ use std::net::SocketAddr;
 use askama::Template;
 use axum::Router;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, State};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use futures_util::future::join_all;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tracing::{error, warn};
 
 use crate::format::{
-    format_duration, is_safe_dep_id, is_safe_host, log_duration_seconds, non_empty, safe_http_url,
-    short_store_hash, strip_ansi,
+    format_duration, is_safe_host, non_empty, safe_http_url, short_store_hash, strip_ansi,
 };
-use crate::models::{DeployLog, DeployMeta};
-use crate::nats::{NatsStore, get_json};
+use crate::models::{Bucket, DeployLog, DeployMeta, parse_digits};
+use crate::nats::{NatsError, NatsStore, get_json};
 
 const CSP_VALUE: &str = "default-src 'none'; style-src 'unsafe-inline'";
 
-/// Invalid `host:port` listen address error.
+/// Errors returned when binding the embedded deploy log HTTP server.
 #[derive(Debug, Error)]
-#[error("Invalid listen address {spec:?}; expected host:port")]
-pub struct ListenAddrError {
-    spec: String,
+pub enum LogServerError {
+    #[error("failed to bind deploy log server on {listen}: {source}")]
+    Bind {
+        listen: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to read local address for {listen}: {source}")]
+    LocalAddr {
+        listen: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Errors returned when rendering the deploy log index page.
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error(transparent)]
+    Nats(#[from] NatsError),
+    #[error("failed to render HTML template: {0}")]
+    Template(#[from] askama::Error),
 }
 
 /// Handle to a running embedded deploy log HTTP server.
+#[derive(Debug)]
 pub struct LogServerHandle {
     pub addr: SocketAddr,
     pub task: JoinHandle<()>,
-}
-
-/// Parse a `host:port` listen specification (supports hostnames, bracketed IPv6, and port `0`).
-///
-/// # Errors
-/// Returns [`ListenAddrError`] if `spec` lacks `:`, or has an invalid/out-of-range port.
-pub fn parse_listen_addr(spec: &str) -> Result<(String, u16), ListenAddrError> {
-    let invalid = || ListenAddrError {
-        spec: spec.to_owned(),
-    };
-    let (raw_host, port_raw) = spec.rsplit_once(':').ok_or_else(invalid)?;
-    let trimmed = raw_host.trim();
-    let host = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    let port = port_raw.parse::<u16>().map_err(|_| invalid())?;
-    Ok((host.to_owned(), port))
 }
 
 fn clean_section(raw: Option<&str>, empty_fallback: &str) -> String {
@@ -76,7 +81,6 @@ struct DeployLogTemplate<'a> {
     log_text: String,
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn build_log_template<'a>(
     host: &'a str,
     deployment_id: u64,
@@ -86,8 +90,13 @@ fn build_log_template<'a>(
     DeployLogTemplate {
         host,
         deployment_id,
-        phase: non_empty(log_data.phase.as_deref()).unwrap_or("unknown"),
-        duration: format_duration(log_duration_seconds(Some(log_data)).map(|s| s as f64)),
+        phase: log_data
+            .phase
+            .as_ref()
+            .map_or("unknown", |phase| phase.as_str()),
+        duration: log_data
+            .duration_seconds()
+            .map_or_else(String::new, format_duration),
         rev: meta.and_then(|m| m.rev.as_deref()).unwrap_or(""),
         store_path: non_empty(log_data.store_path.as_deref())
             .or_else(|| meta.and_then(|m| m.store_path.as_deref()))
@@ -133,18 +142,18 @@ pub fn render_deploy_log_text(
 }
 
 /// Render a deploy log entry as a minimal, auto-escaped HTML5 document.
-#[must_use]
+///
+/// # Errors
+/// Returns [`askama::Error`] if template rendering fails.
 pub fn render_deploy_log_html(
     host: &str,
     deployment_id: u64,
     log_data: &DeployLog,
     meta: Option<&DeployMeta>,
-) -> String {
-    let mut html = build_log_template(host, deployment_id, log_data, meta)
-        .render()
-        .unwrap_or_default();
+) -> Result<String, askama::Error> {
+    let mut html = build_log_template(host, deployment_id, log_data, meta).render()?;
     html.push('\n');
-    html
+    Ok(html)
 }
 
 struct IndexRow {
@@ -162,22 +171,24 @@ struct IndexTemplate {
 }
 
 /// Render an HTML index listing the latest deployment per host.
-pub async fn render_index_html<S: NatsStore>(nats: &S) -> String {
-    let mut entries = Vec::new();
-    for key in nats.list_host_meta_keys().await {
-        let Some(meta) = get_json::<S, DeployMeta>(nats, "deploy_meta", &key).await else {
-            continue;
-        };
-        if let Some(host) = meta.host.as_deref()
-            && is_safe_host(host)
-        {
-            entries.push((host.to_owned(), meta));
-        }
-    }
+///
+/// # Errors
+/// Returns [`RenderError::Nats`] if listing host metadata keys fails, or
+/// [`RenderError::Template`] if template rendering fails.
+pub async fn render_index_html<S: NatsStore>(nats: &S) -> Result<String, RenderError> {
+    let keys = nats.list_host_meta_keys().await?;
+    let mut entries: Vec<(String, DeployMeta)> = join_all(keys.iter().map(|key| async move {
+        let meta = get_json::<S, DeployMeta>(nats, Bucket::DeployMeta, key).await?;
+        let host = meta.host.as_deref().filter(|h| is_safe_host(h))?;
+        Some((host.to_owned(), meta))
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut rows = Vec::with_capacity(entries.len());
-    for (host, meta) in entries {
+    let rows = join_all(entries.into_iter().map(|(host, meta)| async move {
         let short_hash = meta
             .store_path
             .as_deref()
@@ -185,60 +196,70 @@ pub async fn render_index_html<S: NatsStore>(nats: &S) -> String {
             .map_or_else(String::new, short_store_hash);
         let (has_log, state) = match meta.deployment_id {
             Some(dep_id) => {
+                let log_key = format!("{host}_{dep_id}");
                 let log_data: Option<DeployLog> =
-                    get_json(nats, "deploy_logs", &format!("{host}_{dep_id}")).await;
+                    get_json(nats, Bucket::DeployLogs, &log_key).await;
                 let state = log_data
                     .as_ref()
-                    .and_then(|d| d.phase.as_deref())
-                    .unwrap_or_else(|| {
-                        if meta.timed_out {
-                            "timed_out"
-                        } else {
-                            non_empty(meta.last_check_key.as_deref()).unwrap_or("queued")
-                        }
-                    })
+                    .and_then(|d| d.phase.as_ref())
+                    .map_or_else(
+                        || {
+                            if meta.timed_out {
+                                "timed_out"
+                            } else {
+                                non_empty(meta.last_check_key.as_deref()).unwrap_or("queued")
+                            }
+                        },
+                        |phase| phase.as_str(),
+                    )
                     .to_owned();
                 (log_data.is_some(), state)
             }
             None => (false, "unknown".to_owned()),
         };
-        rows.push(IndexRow {
+        IndexRow {
             host,
             deployment_id: meta.deployment_id,
             has_log,
             short_hash,
             state,
-        });
-    }
+        }
+    }))
+    .await;
 
-    let mut html = IndexTemplate { rows }.render().unwrap_or_default();
+    let mut html = IndexTemplate { rows }.render()?;
     html.push('\n');
-    html
+    Ok(html)
 }
 
-fn build_response(status: StatusCode, body: String, is_html: bool) -> Response {
-    let mut resp = (status, body).into_response();
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(if is_html {
-            "text/html; charset=utf-8"
-        } else {
-            "text/plain; charset=utf-8"
-        }),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    if is_html {
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(CSP_VALUE),
-        );
+fn html_response(html: String) -> Response {
+    ([(header::CONTENT_SECURITY_POLICY, CSP_VALUE)], Html(html)).into_response()
+}
+
+async fn healthz() -> &'static str {
+    "ok\n"
+}
+
+async fn not_found() -> (StatusCode, &'static str) {
+    (StatusCode::NOT_FOUND, "Not found.\n")
+}
+
+async fn index<S: NatsStore>(State(nats): State<S>) -> Response {
+    match render_index_html(&nats).await {
+        Ok(html) => html_response(html),
+        Err(RenderError::Nats(err)) => {
+            warn!(error = %err, "failed to list deployments for index page");
+            (StatusCode::SERVICE_UNAVAILABLE, "Storage unavailable.\n").into_response()
+        }
+        Err(RenderError::Template(err)) => {
+            error!(error = %err, "failed to render index HTML template");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Template rendering error.\n",
+            )
+                .into_response()
+        }
     }
-    resp
 }
 
 #[derive(Deserialize)]
@@ -246,100 +267,105 @@ struct RawQuery {
     raw: Option<String>,
 }
 
-async fn handle_request<S: NatsStore>(
+async fn deploy_log<S: NatsStore>(
     State(nats): State<S>,
-    method: Method,
     uri: Uri,
+    Path((host, raw_dep)): Path<(String, String)>,
     query: Result<Query<RawQuery>, QueryRejection>,
 ) -> Response {
-    if method != Method::GET {
-        return build_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "Method not allowed.\n".to_owned(),
-            false,
-        );
+    if uri.authority().is_some() {
+        return not_found().await.into_response();
     }
-
-    let path = uri.path();
-    if path.starts_with("//") || uri.authority().is_some() {
-        return build_response(StatusCode::NOT_FOUND, "Not found.\n".to_owned(), false);
-    }
-    if path == "/healthz" {
-        return build_response(StatusCode::OK, "ok\n".to_owned(), false);
-    }
-    if path == "/" {
-        return build_response(StatusCode::OK, render_index_html(&nats).await, true);
-    }
-
-    let mut segs = path.trim_start_matches('/').split('/');
-    let (Some(host), Some(raw_dep), None) = (segs.next(), segs.next(), segs.next()) else {
-        return build_response(StatusCode::NOT_FOUND, "Not found.\n".to_owned(), false);
-    };
     let (dep_str, has_txt_ext) = raw_dep
         .strip_suffix(".txt")
-        .map_or((raw_dep, false), |stem| (stem, true));
+        .map_or((raw_dep.as_str(), false), |stem| (stem, true));
     let raw = has_txt_ext || matches!(query, Ok(Query(q)) if q.raw.as_deref() == Some("1"));
-    if !is_safe_host(host) || !is_safe_dep_id(dep_str) {
-        return build_response(StatusCode::NOT_FOUND, "Not found.\n".to_owned(), false);
+    if !is_safe_host(&host) {
+        return not_found().await.into_response();
     }
-    let Ok(deployment_id) = dep_str.parse::<u64>() else {
-        return build_response(StatusCode::NOT_FOUND, "Not found.\n".to_owned(), false);
+    let Some(deployment_id) = parse_digits(dep_str) else {
+        return not_found().await.into_response();
     };
 
-    let Some(log_data) =
-        get_json::<S, DeployLog>(&nats, "deploy_logs", &format!("{host}_{deployment_id}")).await
+    let Some(log_data) = get_json::<S, DeployLog>(
+        &nats,
+        Bucket::DeployLogs,
+        &format!("{host}_{deployment_id}"),
+    )
+    .await
     else {
-        return build_response(
-            StatusCode::NOT_FOUND,
-            "Deploy log not found.\n".to_owned(),
-            false,
-        );
+        return (StatusCode::NOT_FOUND, "Deploy log not found.\n").into_response();
     };
     let meta: Option<DeployMeta> =
-        get_json(&nats, "deploy_meta", &format!("dep_{deployment_id}")).await;
+        get_json(&nats, Bucket::DeployMeta, &format!("dep_{deployment_id}")).await;
     if raw {
-        build_response(
+        (
             StatusCode::OK,
-            render_deploy_log_text(host, deployment_id, &log_data, meta.as_ref()),
-            false,
+            render_deploy_log_text(&host, deployment_id, &log_data, meta.as_ref()),
         )
+            .into_response()
     } else {
-        build_response(
-            StatusCode::OK,
-            render_deploy_log_html(host, deployment_id, &log_data, meta.as_ref()),
-            true,
-        )
+        match render_deploy_log_html(&host, deployment_id, &log_data, meta.as_ref()) {
+            Ok(html) => html_response(html),
+            Err(err) => {
+                error!(host, deployment_id, error = %err, "failed to render deploy log template");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Template rendering error.\n",
+                )
+                    .into_response()
+            }
+        }
     }
 }
 
 /// Build the Axum router backed by `nats`.
-pub fn build_router<S: NatsStore>(nats: S) -> Router {
-    Router::new().fallback(handle_request::<S>).with_state(nats)
+pub fn build_router<S: NatsStore + Clone + 'static>(nats: S) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/", get(index::<S>))
+        .route("/{host}/{dep}", get(deploy_log::<S>))
+        .fallback(not_found)
+        .with_state(nats)
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
 }
 
 /// Bind and spawn the embedded read-only deploy log HTTP server.
 ///
 /// # Errors
-/// Returns an error string if `listen` is invalid or binding the TCP socket fails.
-pub async fn start_log_server<S: NatsStore>(
+/// Returns [`LogServerError`] if binding the TCP socket or reading its local address fails.
+pub async fn start_log_server<S: NatsStore + Clone + 'static>(
     listen: &str,
     nats: S,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<LogServerHandle, String> {
-    let (host, port) = parse_listen_addr(listen).map_err(|err| err.to_string())?;
-    let listener = TcpListener::bind((host.as_str(), port))
+    shutdown: CancellationToken,
+) -> Result<LogServerHandle, LogServerError> {
+    let listener = TcpListener::bind(listen)
         .await
-        .map_err(|err| format!("bind {listen}: {err}"))?;
+        .map_err(|source| LogServerError::Bind {
+            listen: listen.to_owned(),
+            source,
+        })?;
     let addr = listener
         .local_addr()
-        .map_err(|err| format!("read local address for {listen}: {err}"))?;
+        .map_err(|source| LogServerError::LocalAddr {
+            listen: listen.to_owned(),
+            source,
+        })?;
     let app = build_router(nats);
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown.wait_for(|&stopped| stopped).await;
-            })
-            .await;
+        if let Err(err) = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+        {
+            error!(error = %err, "deploy log HTTP server exited with error");
+        }
     });
     Ok(LogServerHandle { addr, task })
 }

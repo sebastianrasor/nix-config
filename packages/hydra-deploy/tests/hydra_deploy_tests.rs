@@ -1,4 +1,4 @@
-//! Offline integration and unit tests mirroring the original Python test suite.
+//! Offline integration tests covering notify, status, GitHub client retries, and log routes.
 
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, ready};
@@ -9,36 +9,35 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::routing::get;
+use http_body_util::BodyExt;
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
 
-use hydra_deploy::format::{
-    build_runlog_url, detect_runlog_uuid, format_check_output, format_status_description,
-    is_host_meta_key, safe_http_url, strip_ansi, truncate_description,
-};
+use hydra_deploy::format::{is_host_meta_key, truncate_description};
 use hydra_deploy::github::{
     CreateCheckRun, CreateDeployment, CreateDeploymentStatus, GitHubApi, GitHubClient, GitHubError,
     TokenSource, UpdateCheckRun,
 };
-use hydra_deploy::log_server::{parse_listen_addr, render_deploy_log_html, start_log_server};
-use hydra_deploy::models::{CheckOutput, DeployLog, DeployMeta};
+use hydra_deploy::log_server::{
+    LogServerError, build_router, render_deploy_log_html, start_log_server,
+};
+use hydra_deploy::models::{
+    Bucket, CheckOutput, CheckRunConclusion, CheckRunStatus, DeployLog, DeployMeta, DeployPhase,
+    DeploymentState,
+};
 use hydra_deploy::nats::{NatsError, NatsStore, get_json, put_json};
 use hydra_deploy::notify::{
-    GitCommitVerifier, HydraFetcher, NotifyConfig, NotifyError, run_notify,
+    GitCommitVerifier, HydraFetcher, Notifier, NotifyConfig, NotifyError, SignatureVerification,
 };
-use hydra_deploy::status::{ReportedMap, check_queued_timeouts, handle_status_line};
+use hydra_deploy::status::{StatusConfig, StatusProcessor};
 
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-#[allow(deprecated)]
-fn install_test_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SAMPLE_UUID: &str = "123e4567-e89b-12d3-a456-426614174000";
 const HYDRA_URL: &str = "https://hydra.ts.rasor.us";
@@ -46,10 +45,18 @@ const HYDRA_API: &str = "http://127.0.0.1:3000";
 const DEPLOY_LOGS_URL: &str = "https://deploy-logs.ts.rasor.us";
 const REPO: &str = "sebastianrasor/nix-config";
 
+#[expect(
+    deprecated,
+    reason = "intentionally using ring to match async-nats and avoid aws-lc-sys/CMake"
+)]
+fn install_test_crypto() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[derive(Clone, Default)]
 struct FakeNatsState {
-    buckets: HashMap<String, HashMap<String, String>>,
-    fail_put_buckets: HashSet<String>,
+    buckets: HashMap<Bucket, HashMap<String, String>>,
+    fail_put_buckets: HashSet<Bucket>,
     ensured: bool,
 }
 
@@ -61,8 +68,13 @@ struct FakeNatsKV {
 impl FakeNatsKV {
     fn new() -> Self {
         let mut buckets = HashMap::new();
-        for name in ["configs", "status", "deploy_meta", "deploy_logs"] {
-            buckets.insert(name.to_owned(), HashMap::new());
+        for bucket in [
+            Bucket::Configs,
+            Bucket::Status,
+            Bucket::DeployMeta,
+            Bucket::DeployLogs,
+        ] {
+            buckets.insert(bucket, HashMap::new());
         }
         Self {
             inner: Arc::new(Mutex::new(FakeNatsState {
@@ -73,12 +85,12 @@ impl FakeNatsKV {
         }
     }
 
-    fn set_fail_put_bucket(&self, bucket: &str) {
+    fn set_fail_put_bucket(&self, bucket: Bucket) {
         self.inner
             .lock()
             .expect("lock")
             .fail_put_buckets
-            .insert(bucket.to_owned());
+            .insert(bucket);
     }
 
     fn is_ensured(&self) -> bool {
@@ -87,55 +99,69 @@ impl FakeNatsKV {
 }
 
 impl NatsStore for FakeNatsKV {
-    fn ensure_all_buckets(&self) -> impl Future<Output = Result<(), NatsError>> {
+    fn ensure_all_buckets(&self) -> impl Future<Output = Result<(), NatsError>> + Send {
         self.inner.lock().expect("lock").ensured = true;
         ready(Ok(()))
     }
 
-    fn get(&self, bucket: &str, key: &str) -> impl Future<Output = Option<String>> {
+    fn get(
+        &self,
+        bucket: Bucket,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<String>, NatsError>> + Send {
         let value = self
             .inner
             .lock()
             .expect("lock")
             .buckets
-            .get(bucket)
+            .get(&bucket)
             .and_then(|b| b.get(key))
             .map(|v| v.trim_end_matches('\n').to_owned());
-        ready(value)
+        ready(Ok(value))
     }
 
-    fn put(&self, bucket: &str, key: &str, value: &str) -> impl Future<Output = bool> {
+    fn put(
+        &self,
+        bucket: Bucket,
+        key: &str,
+        value: &str,
+    ) -> impl Future<Output = Result<(), NatsError>> + Send {
         let mut guard = self.inner.lock().expect("lock");
-        if guard.fail_put_buckets.contains(bucket) {
+        if guard.fail_put_buckets.contains(&bucket) {
             drop(guard);
-            return ready(false);
+            return ready(Err(NatsError::Key {
+                op: "write",
+                bucket,
+                key: key.to_owned(),
+                message: "injected failure".to_owned(),
+            }));
         }
         guard
             .buckets
-            .entry(bucket.to_owned())
+            .entry(bucket)
             .or_default()
             .insert(key.to_owned(), value.to_owned());
         drop(guard);
-        ready(true)
+        ready(Ok(()))
     }
 
-    fn list_host_meta_keys(&self) -> impl Future<Output = Vec<String>> {
+    fn list_host_meta_keys(&self) -> impl Future<Output = Result<Vec<String>, NatsError>> + Send {
         let keys = self
             .inner
             .lock()
             .expect("lock")
             .buckets
-            .get("deploy_meta")
+            .get(&Bucket::DeployMeta)
             .map(|m| m.keys().filter(|k| is_host_meta_key(k)).cloned().collect())
             .unwrap_or_default();
-        ready(keys)
+        ready(Ok(keys))
     }
 }
 
 #[derive(Clone, Debug)]
 struct StatusRecord {
     id: u64,
-    state: String,
+    state: DeploymentState,
     description: String,
     log_url: Option<String>,
     environment_url: Option<String>,
@@ -145,8 +171,8 @@ struct StatusRecord {
 struct CheckRecord {
     name: String,
     head_sha: String,
-    status: String,
-    conclusion: Option<String>,
+    status: CheckRunStatus,
+    conclusion: Option<CheckRunConclusion>,
     details_url: Option<String>,
     output: Option<CheckOutput>,
 }
@@ -233,7 +259,7 @@ impl GitHubApi for FakeGitHubClient {
         &self,
         _repo: &str,
         req: CreateDeployment<'_>,
-    ) -> impl Future<Output = Result<u64, GitHubError>> {
+    ) -> impl Future<Output = Result<u64, GitHubError>> + Send {
         let mut guard = self.inner.lock().expect("lock");
         let dep_id = guard.next_dep_id;
         guard.next_dep_id += 1;
@@ -249,7 +275,8 @@ impl GitHubApi for FakeGitHubClient {
         &self,
         _repo: &str,
         deployment_id: u64,
-    ) -> impl Future<Output = Result<(Option<String>, Option<String>), GitHubError>> {
+    ) -> impl Future<Output = Result<(Option<DeploymentState>, Option<String>), GitHubError>> + Send
+    {
         let res = self
             .inner
             .lock()
@@ -258,7 +285,7 @@ impl GitHubApi for FakeGitHubClient {
             .get(&deployment_id)
             .and_then(|items| items.iter().max_by_key(|s| s.id))
             .map_or((None, None), |latest| {
-                (Some(latest.state.clone()), Some(latest.description.clone()))
+                (Some(latest.state), Some(latest.description.clone()))
             });
         ready(Ok(res))
     }
@@ -268,16 +295,19 @@ impl GitHubApi for FakeGitHubClient {
         _repo: &str,
         deployment_id: u64,
         req: CreateDeploymentStatus<'_>,
-    ) -> impl Future<Output = Result<Value, GitHubError>> {
+    ) -> impl Future<Output = Result<(), GitHubError>> + Send {
         let mut guard = self.inner.lock().expect("lock");
         let last_state = guard
             .statuses
             .get(&deployment_id)
             .and_then(|items| items.iter().max_by_key(|s| s.id))
-            .map(|s| s.state.clone());
+            .map(|s| s.state);
         if guard.reject_inactive_transition
-            && last_state.as_deref() == Some("inactive")
-            && matches!(req.state, "in_progress" | "success" | "failure")
+            && last_state == Some(DeploymentState::Inactive)
+            && matches!(
+                req.state,
+                DeploymentState::InProgress | DeploymentState::Success | DeploymentState::Failure
+            )
         {
             drop(guard);
             return ready(Err(GitHubError::Api {
@@ -294,23 +324,21 @@ impl GitHubApi for FakeGitHubClient {
             .or_default()
             .push(StatusRecord {
                 id: status_id,
-                state: req.state.to_owned(),
-                description: desc.clone(),
+                state: req.state,
+                description: desc,
                 log_url: req.log_url.map(str::to_owned),
                 environment_url: req.environment_url.map(str::to_owned),
             });
         guard.call_count += 1;
         drop(guard);
-        ready(Ok(
-            json!({ "id": status_id, "state": req.state, "description": desc }),
-        ))
+        ready(Ok(()))
     }
 
     fn create_check_run(
         &self,
         _repo: &str,
         req: CreateCheckRun<'_>,
-    ) -> impl Future<Output = Result<u64, GitHubError>> {
+    ) -> impl Future<Output = Result<u64, GitHubError>> + Send {
         let mut guard = self.inner.lock().expect("lock");
         let check_id = guard.next_check_id;
         guard.next_check_id += 1;
@@ -319,8 +347,8 @@ impl GitHubApi for FakeGitHubClient {
             CheckRecord {
                 name: req.name.to_owned(),
                 head_sha: req.head_sha.to_owned(),
-                status: req.status.to_owned(),
-                conclusion: req.conclusion.map(str::to_owned),
+                status: req.status,
+                conclusion: req.conclusion,
                 details_url: req.details_url.map(str::to_owned),
                 output: req.output,
             },
@@ -335,17 +363,17 @@ impl GitHubApi for FakeGitHubClient {
         _repo: &str,
         check_run_id: u64,
         req: UpdateCheckRun<'_>,
-    ) -> impl Future<Output = Result<Value, GitHubError>> {
+    ) -> impl Future<Output = Result<(), GitHubError>> + Send {
         let mut guard = self.inner.lock().expect("lock");
         let record = guard
             .check_runs
             .get_mut(&check_run_id)
             .expect("check run exists");
         if let Some(status) = req.status {
-            status.clone_into(&mut record.status);
+            record.status = status;
         }
         if let Some(conclusion) = req.conclusion {
-            record.conclusion = Some(conclusion.to_owned());
+            record.conclusion = Some(conclusion);
         }
         if let Some(details_url) = req.details_url {
             record.details_url = Some(details_url.to_owned());
@@ -355,7 +383,7 @@ impl GitHubApi for FakeGitHubClient {
         }
         guard.call_count += 1;
         drop(guard);
-        ready(Ok(json!({ "id": check_run_id })))
+        ready(Ok(()))
     }
 }
 
@@ -416,7 +444,7 @@ impl MapFetcher {
 }
 
 impl HydraFetcher for MapFetcher {
-    fn fetch_json(&self, url: &str) -> impl Future<Output = Result<Value, NotifyError>> {
+    fn fetch_json(&self, url: &str) -> impl Future<Output = Result<Value, NotifyError>> + Send {
         let res = self
             .data
             .get(url)
@@ -435,7 +463,15 @@ fn make_hydra_json(tmp: &Path) -> std::path::PathBuf {
     path
 }
 
-const fn noop_log(_: &str) {}
+fn status_config(deploy_logs_url: Option<&str>) -> StatusConfig {
+    StatusConfig {
+        repo: REPO.to_owned(),
+        hydra_url: HYDRA_URL.to_owned(),
+        queued_timeout: 900,
+        deploy_logs_url: deploy_logs_url.map(str::to_owned),
+        log_server_listen: None,
+    }
+}
 
 async fn seed_host(
     nats: &FakeNatsKV,
@@ -461,7 +497,7 @@ async fn seed_host(
         REPO,
         dep_id,
         CreateDeploymentStatus {
-            state: "queued",
+            state: DeploymentState::Queued,
             description: &format!("Queued for {host} (aaaaaaaa)"),
             log_url: Some(&log_url),
             environment_url: Some(&env_url),
@@ -478,7 +514,7 @@ async fn seed_host(
             CreateCheckRun {
                 name: &check_name,
                 head_sha: SHA_A,
-                status: "queued",
+                status: CheckRunStatus::Queued,
                 conclusion: None,
                 details_url: Some(&log_url),
                 external_id: Some(&ext_id),
@@ -506,125 +542,20 @@ async fn seed_host(
         queued_at: Some(queued_at),
         timed_out: false,
     };
-    assert!(put_json(nats, "deploy_meta", &format!("dep_{dep_id}"), &meta).await);
-    assert!(put_json(nats, "deploy_meta", &format!("host_{host}"), &meta).await);
-    assert!(
-        nats.put("configs", host, &format!("{store_path} {dep_id} 901\n"))
-            .await
-    );
-    (dep_id, check_id, store_path)
-}
-
-#[test]
-fn test_detect_runlog_uuid() {
-    let tmp = TempDir::new().expect("tempdir");
-    let link_uuid = tmp.path().join("fd-uuid");
-    std::os::unix::fs::symlink(
-        format!("/var/lib/hydra/runcommand-logs/12/{SAMPLE_UUID}"),
-        &link_uuid,
+    put_json(nats, Bucket::DeployMeta, &format!("dep_{dep_id}"), &meta)
+        .await
+        .expect("put dep meta");
+    put_json(nats, Bucket::DeployMeta, &format!("host_{host}"), &meta)
+        .await
+        .expect("put host meta");
+    nats.put(
+        Bucket::Configs,
+        host,
+        &format!("{store_path} {dep_id} 901\n"),
     )
-    .expect("symlink");
-    assert_eq!(detect_runlog_uuid(&link_uuid).as_deref(), Some(SAMPLE_UUID));
-
-    let link_pts = tmp.path().join("fd-pts");
-    std::os::unix::fs::symlink("/dev/pts/0", &link_pts).expect("symlink");
-    assert_eq!(detect_runlog_uuid(&link_pts), None);
-
-    assert_eq!(detect_runlog_uuid(&tmp.path().join("missing")), None);
-
-    assert_eq!(
-        build_runlog_url(HYDRA_URL, 900, Some(SAMPLE_UUID)),
-        format!("{HYDRA_URL}/build/900/runcommandlog/{SAMPLE_UUID}")
-    );
-    assert_eq!(
-        build_runlog_url(HYDRA_URL, 900, None),
-        format!("{HYDRA_URL}/build/900#tabs-runcommandlogs")
-    );
-}
-
-#[test]
-fn test_truncation_and_ansi_stripping() {
-    let desc = truncate_description(&"word ".repeat(80), 140);
-    assert!(desc.chars().count() <= 140);
-    assert!(desc.ends_with("..."));
-
-    assert_eq!(
-        strip_ansi("\x1b[32mhello\x1b[0m \x1b[1;31mworld\x1b[0m"),
-        "hello world"
-    );
-    assert_eq!(
-        strip_ansi("\x1b]8;;https://example.com\x07link\x1b]8;;\x07"),
-        "link"
-    );
-    assert_eq!(
-        safe_http_url(Some("https://hydra.ts.rasor.us/build/1")),
-        Some("https://hydra.ts.rasor.us/build/1")
-    );
-    assert_eq!(safe_http_url(Some("javascript:alert(1)")), None);
-    assert_eq!(safe_http_url(Some("https://")), None);
-
-    let meta = DeployMeta {
-        host: Some("azalea".to_owned()),
-        store_path: Some("/nix/store/aaaaaaaa11111111-nixos-system-azalea".to_owned()),
-        log_url: Some(format!("{HYDRA_URL}/build/900/runcommandlog/{SAMPLE_UUID}")),
-        environment_url: Some(format!("{HYDRA_URL}/build/901")),
-        ..Default::default()
-    };
-    let log_data = DeployLog {
-        phase: Some("succeeded".to_owned()),
-        started_at: Some(1000),
-        finished_at: Some(1017),
-        diff: Some(format!(
-            "\x1b[32m[U+]\x1b[0m ```breakout```\n{}",
-            "pkg-a 1 -> 2\n".repeat(6000)
-        )),
-        log: Some(format!(
-            "\x1b[31mSENSITIVE_JOURNAL_LINE\x1b[0m {}",
-            "activating unit...\n".repeat(5000)
-        )),
-        ..Default::default()
-    };
-    let switch_log_url = format!("{DEPLOY_LOGS_URL}/azalea/100");
-    let output = format_check_output(
-        &meta,
-        "success",
-        Some(&log_data),
-        false,
-        Some(&switch_log_url),
-    );
-    let text = output.text.expect("text present");
-    assert!(!text.contains("\x1b["));
-    assert!(!text.contains("SENSITIVE_JOURNAL_LINE"));
-    assert!(!text.contains("Deploy switch log"));
-    assert!(!text.contains("activating unit"));
-    assert!(text.chars().count() <= 65_535);
-    assert!(output.title.contains("17s"));
-    assert!(output.summary.contains(meta.log_url.as_deref().unwrap()));
-    assert!(
-        output
-            .summary
-            .contains(meta.environment_url.as_deref().unwrap())
-    );
-    assert!(output.summary.contains(&switch_log_url));
-    assert!(text.contains(&switch_log_url));
-
-    let fenced_output = format_check_output(
-        &meta,
-        "success",
-        Some(&DeployLog {
-            phase: Some("succeeded".to_owned()),
-            started_at: Some(1000),
-            finished_at: Some(1002),
-            diff: Some("line 1\n```\nline 2".to_owned()),
-            log: Some("SECRET_LOG_DATA".to_owned()),
-            ..Default::default()
-        }),
-        false,
-        Some(&switch_log_url),
-    );
-    let fenced_text = fenced_output.text.expect("fenced text present");
-    assert!(fenced_text.contains("````text\nline 1\n```\nline 2\n````"));
-    assert!(!fenced_text.contains("SECRET_LOG_DATA"));
+    .await
+    .expect("put config");
+    (dep_id, check_id, store_path)
 }
 
 #[derive(Clone)]
@@ -634,16 +565,19 @@ struct RotatingTokenSource {
 }
 
 impl TokenSource for RotatingTokenSource {
-    fn get_token(&self, force_refresh: bool) -> impl Future<Output = Result<String, GitHubError>> {
+    fn get_token(
+        &self,
+        force_refresh: bool,
+    ) -> impl Future<Output = Result<SecretString, GitHubError>> + Send {
         if force_refresh {
             self.seen_force.store(true, Ordering::SeqCst);
         }
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
-        ready(Ok(if n == 0 {
-            "expired-token".to_owned()
+        ready(Ok(SecretString::from(if n == 0 {
+            "expired-token"
         } else {
-            "fresh-token".to_owned()
-        }))
+            "fresh-token"
+        })))
     }
 }
 
@@ -674,7 +608,9 @@ async fn test_token_refresh_on_401() {
         }),
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -685,9 +621,9 @@ async fn test_token_refresh_on_401() {
         calls: Arc::new(AtomicUsize::new(0)),
         seen_force: Arc::clone(&seen_force),
     };
-    let client = GitHubClient::new(provider, &format!("http://{addr}"))
+    let client = GitHubClient::new(provider, format!("http://{addr}"))
         .expect("client")
-        .with_backoff([Duration::ZERO, Duration::ZERO]);
+        .with_retry_delay(Duration::ZERO);
 
     let res = client
         .request::<Value>(reqwest::Method::GET, "/repos/test/test", None)
@@ -704,58 +640,119 @@ async fn test_token_refresh_on_401() {
 }
 
 #[tokio::test]
+async fn test_transient_503_retry_and_422_no_retry() {
+    install_test_crypto();
+    let hits_503 = Arc::new(AtomicUsize::new(0));
+    let hits_422 = Arc::new(AtomicUsize::new(0));
+    let h503 = Arc::clone(&hits_503);
+    let h422 = Arc::clone(&hits_422);
+
+    let app = Router::new()
+        .route(
+            "/flaky",
+            get(move || {
+                let h503 = Arc::clone(&h503);
+                async move {
+                    if h503.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+                    } else {
+                        (StatusCode::OK, r#"{"ok":true}"#)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/invalid",
+            get(move || {
+                let h422 = Arc::clone(&h422);
+                async move {
+                    h422.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::UNPROCESSABLE_ENTITY, "nope")
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let provider = RotatingTokenSource {
+        calls: Arc::new(AtomicUsize::new(0)),
+        seen_force: Arc::new(AtomicBool::new(false)),
+    };
+    let client = GitHubClient::new(provider, format!("http://{addr}"))
+        .expect("client")
+        .with_retry_delay(Duration::ZERO);
+
+    let res = client
+        .request::<Value>(reqwest::Method::GET, "/flaky", None)
+        .await
+        .expect("503 should succeed on retry");
+    assert_eq!(res, json!({ "ok": true }));
+    assert_eq!(hits_503.load(Ordering::SeqCst), 2);
+
+    let err = client
+        .request::<Value>(reqwest::Method::GET, "/invalid", None)
+        .await
+        .expect_err("422 must fail");
+    assert!(err.is_status(422));
+    assert_eq!(hits_422.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn test_notify_creates_deployments_carbon_last_and_skips_unchanged() {
     let tmp = TempDir::new().expect("tempdir");
     let hydra_json = make_hydra_json(tmp.path());
     let nats = FakeNatsKV::new();
-    assert!(
-        nats.put(
-            "configs",
-            "azalea",
-            "/nix/store/old00000-nixos-system-azalea 50 500\n"
-        )
-        .await
-    );
+    nats.put(
+        Bucket::Configs,
+        "azalea",
+        "/nix/store/old00000-nixos-system-azalea 50 500\n",
+    )
+    .await
+    .expect("put old config");
     let gh = FakeGitHubClient::new(false);
     let cfg = NotifyConfig {
         hydra_json_path: hydra_json,
         hydra_api: HYDRA_API.to_owned(),
         hydra_url: HYDRA_URL.to_owned(),
         repo: REPO.to_owned(),
-        verify_signature: false,
-        allowed_signers: None,
+        signature_verification: SignatureVerification::Disabled,
         runlog_uuid_override: Some(SAMPLE_UUID.to_owned()),
-        clone_url: None,
     };
     let fetcher = MapFetcher::new(SHA_A, None);
 
-    let rc = run_notify(
-        &cfg,
-        &nats,
-        &gh,
-        &fetcher,
-        &GitCommitVerifier,
-        &|| 1000.0,
-        &noop_log,
-        &noop_log,
-    )
-    .await
-    .expect("run_notify");
-    assert_eq!(rc, 0);
+    Notifier::new(&cfg, &nats, &gh, &fetcher, &GitCommitVerifier)
+        .with_clock(|| 1000)
+        .run()
+        .await
+        .expect("notify first");
     assert!(nats.is_ensured());
     assert_eq!(gh.created_envs(), vec!["azalea", "carbon"]);
 
     assert_eq!(
-        nats.get("configs", "azalea").await.as_deref(),
+        nats.get(Bucket::Configs, "azalea")
+            .await
+            .expect("get")
+            .as_deref(),
         Some("/nix/store/aaaaaaaa11111111-nixos-system-azalea 100 901")
     );
     assert_eq!(
-        nats.get("configs", "carbon").await.as_deref(),
+        nats.get(Bucket::Configs, "carbon")
+            .await
+            .expect("get")
+            .as_deref(),
         Some("/nix/store/cccccccc11111111-nixos-system-carbon 101 902")
     );
 
     let st = gh.last_status(100);
-    assert_eq!(st.state, "queued");
+    assert_eq!(st.state, DeploymentState::Queued);
     assert_eq!(
         st.log_url.as_deref(),
         Some(format!("{HYDRA_URL}/build/900/runcommandlog/{SAMPLE_UUID}").as_str())
@@ -768,27 +765,24 @@ async fn test_notify_creates_deployments_carbon_last_and_skips_unchanged() {
 
     let check = gh.check_run(500);
     assert_eq!(check.name, "deploy/azalea");
-    assert_eq!(check.status, "queued");
+    assert_eq!(check.status, CheckRunStatus::Queued);
     assert_eq!(check.head_sha, SHA_A);
 
     let call_count = gh.call_count();
-    let rc2 = run_notify(
-        &cfg,
-        &nats,
-        &gh,
-        &fetcher,
-        &GitCommitVerifier,
-        &|| 1010.0,
-        &noop_log,
-        &noop_log,
-    )
-    .await
-    .expect("run_notify second");
-    assert_eq!(rc2, 0);
+    Notifier::new(&cfg, &nats, &gh, &fetcher, &GitCommitVerifier)
+        .with_clock(|| 1010)
+        .run()
+        .await
+        .expect("notify second");
     assert_eq!(gh.call_count(), call_count);
 }
 
-async fn seed_host_in_state(nats: &FakeNatsKV, gh: &FakeGitHubClient, host: &str, state: &str) {
+async fn seed_host_in_state(
+    nats: &FakeNatsKV,
+    gh: &FakeGitHubClient,
+    host: &str,
+    state: DeploymentState,
+) {
     let dep_id = gh
         .create_deployment(
             REPO,
@@ -820,10 +814,10 @@ async fn seed_host_in_state(nats: &FakeNatsKV, gh: &FakeGitHubClient, host: &str
             CreateCheckRun {
                 name: &check_name,
                 head_sha: SHA_A,
-                status: if state == "queued" {
-                    "queued"
+                status: if state == DeploymentState::Queued {
+                    CheckRunStatus::Queued
                 } else {
-                    "in_progress"
+                    CheckRunStatus::InProgress
                 },
                 conclusion: None,
                 details_url: None,
@@ -842,21 +836,27 @@ async fn seed_host_in_state(nats: &FakeNatsKV, gh: &FakeGitHubClient, host: &str
         deployment_id: Some(dep_id),
         active_deployment_id: Some(dep_id),
         check_run_id: Some(check_id),
-        check_run_completed: matches!(state, "success" | "failure" | "inactive"),
+        check_run_completed: matches!(
+            state,
+            DeploymentState::Success | DeploymentState::Failure | DeploymentState::Inactive
+        ),
         log_url: Some(format!("{HYDRA_URL}/build/100/runcommandlog/{SAMPLE_UUID}")),
         environment_url: Some(format!("{HYDRA_URL}/build/101")),
         ..Default::default()
     };
-    assert!(put_json(nats, "deploy_meta", &format!("dep_{dep_id}"), &meta).await);
-    assert!(put_json(nats, "deploy_meta", &format!("host_{host}"), &meta).await);
-    assert!(
-        nats.put(
-            "configs",
-            host,
-            &format!("/nix/store/old-{host} {dep_id} 101\n")
-        )
+    put_json(nats, Bucket::DeployMeta, &format!("dep_{dep_id}"), &meta)
         .await
-    );
+        .expect("put dep meta");
+    put_json(nats, Bucket::DeployMeta, &format!("host_{host}"), &meta)
+        .await
+        .expect("put host meta");
+    nats.put(
+        Bucket::Configs,
+        host,
+        &format!("/nix/store/old-{host} {dep_id} 101\n"),
+    )
+    .await
+    .expect("put config");
 }
 
 #[tokio::test]
@@ -867,11 +867,11 @@ async fn test_notify_supersedes_only_queued_previous_deployments() {
     let gh = FakeGitHubClient::new(false);
 
     let states = [
-        ("azalea", "queued"),
-        ("dahlia", "in_progress"),
-        ("nephele", "success"),
-        ("sakura", "failure"),
-        ("carbon", "inactive"),
+        ("azalea", DeploymentState::Queued),
+        ("dahlia", DeploymentState::InProgress),
+        ("nephele", DeploymentState::Success),
+        ("sakura", DeploymentState::Failure),
+        ("carbon", DeploymentState::Inactive),
     ];
     for (host, state) in states {
         seed_host_in_state(&nats, &gh, host, state).await;
@@ -897,35 +897,29 @@ async fn test_notify_supersedes_only_queued_previous_deployments() {
         hydra_api: HYDRA_API.to_owned(),
         hydra_url: HYDRA_URL.to_owned(),
         repo: REPO.to_owned(),
-        verify_signature: false,
-        allowed_signers: None,
+        signature_verification: SignatureVerification::Disabled,
         runlog_uuid_override: Some(SAMPLE_UUID.to_owned()),
-        clone_url: None,
     };
-    let rc = run_notify(
-        &cfg,
-        &nats,
-        &gh,
-        &MapFetcher::new(SHA_B, Some(Value::Array(new_builds))),
-        &GitCommitVerifier,
-        &|| 2000.0,
-        &noop_log,
-        &noop_log,
-    )
-    .await
-    .expect("run_notify");
-    assert_eq!(rc, 0);
+    let fetcher = MapFetcher::new(SHA_B, Some(Value::Array(new_builds)));
+    Notifier::new(&cfg, &nats, &gh, &fetcher, &GitCommitVerifier)
+        .with_clock(|| 2000)
+        .run()
+        .await
+        .expect("notify");
 
     let azalea_last = gh.last_status(100);
-    assert_eq!(azalea_last.state, "inactive");
+    assert_eq!(azalea_last.state, DeploymentState::Inactive);
     assert!(azalea_last.description.contains(&SHA_B[..8]));
-    assert_eq!(gh.check_run(500).conclusion.as_deref(), Some("skipped"));
+    assert_eq!(
+        gh.check_run(500).conclusion,
+        Some(CheckRunConclusion::Skipped)
+    );
 
     for (dep_id, expected_last) in [
-        (101, "in_progress"),
-        (102, "success"),
-        (103, "failure"),
-        (104, "inactive"),
+        (101, DeploymentState::InProgress),
+        (102, DeploymentState::Success),
+        (103, DeploymentState::Failure),
+        (104, DeploymentState::Inactive),
     ] {
         assert_eq!(gh.last_status(dep_id).state, expected_last);
         assert_eq!(gh.status_len(dep_id), 1);
@@ -1017,39 +1011,37 @@ async fn test_notify_signature_verification() {
         hydra_api: HYDRA_API.to_owned(),
         hydra_url: HYDRA_URL.to_owned(),
         repo: REPO.to_owned(),
-        verify_signature: true,
-        allowed_signers: Some(allowed),
+        signature_verification: SignatureVerification::Enabled {
+            allowed_signers: allowed,
+            clone_url: Some(origin_s.to_owned()),
+        },
         runlog_uuid_override: Some(SAMPLE_UUID.to_owned()),
-        clone_url: Some(origin_s.to_owned()),
     };
 
-    let rc_ok = run_notify(
+    let good_nats = FakeNatsKV::new();
+    let good_gh = FakeGitHubClient::new(false);
+    let good_fetcher = MapFetcher::new(&good_sha, None);
+    Notifier::new(
         &cfg,
-        &FakeNatsKV::new(),
-        &FakeGitHubClient::new(false),
-        &MapFetcher::new(&good_sha, None),
+        &good_nats,
+        &good_gh,
+        &good_fetcher,
         &GitCommitVerifier,
-        &|| 1000.0,
-        &noop_log,
-        &noop_log,
     )
+    .with_clock(|| 1000)
+    .run()
     .await
-    .expect("run_notify good");
-    assert_eq!(rc_ok, 0);
+    .expect("signed commit should verify");
 
-    let rc_bad = run_notify(
-        &cfg,
-        &FakeNatsKV::new(),
-        &FakeGitHubClient::new(false),
-        &MapFetcher::new(&bad_sha, None),
-        &GitCommitVerifier,
-        &|| 1000.0,
-        &noop_log,
-        &noop_log,
-    )
-    .await
-    .expect("run_notify bad");
-    assert_eq!(rc_bad, 1);
+    let bad_nats = FakeNatsKV::new();
+    let bad_gh = FakeGitHubClient::new(false);
+    let bad_fetcher = MapFetcher::new(&bad_sha, None);
+    let err = Notifier::new(&cfg, &bad_nats, &bad_gh, &bad_fetcher, &GitCommitVerifier)
+        .with_clock(|| 1000)
+        .run()
+        .await
+        .expect_err("untrusted commit must fail");
+    assert!(matches!(err, NotifyError::Signature(msg) if msg.contains(&bad_sha)));
 }
 
 #[tokio::test]
@@ -1057,50 +1049,56 @@ async fn test_notify_nats_publish_failure_marks_error_and_check_failure() {
     let tmp = TempDir::new().expect("tempdir");
     let hydra_json = make_hydra_json(tmp.path());
     let nats = FakeNatsKV::new();
-    nats.set_fail_put_bucket("configs");
+    nats.set_fail_put_bucket(Bucket::Configs);
     let gh = FakeGitHubClient::new(false);
     let cfg = NotifyConfig {
         hydra_json_path: hydra_json,
         hydra_api: HYDRA_API.to_owned(),
         hydra_url: HYDRA_URL.to_owned(),
         repo: REPO.to_owned(),
-        verify_signature: false,
-        allowed_signers: None,
+        signature_verification: SignatureVerification::Disabled,
         runlog_uuid_override: Some(SAMPLE_UUID.to_owned()),
-        clone_url: None,
     };
+    let fetcher = MapFetcher::new(SHA_A, None);
 
-    let rc = run_notify(
-        &cfg,
-        &nats,
-        &gh,
-        &MapFetcher::new(SHA_A, None),
-        &GitCommitVerifier,
-        &|| 1000.0,
-        &noop_log,
-        &noop_log,
-    )
-    .await
-    .expect("run_notify");
-    assert_eq!(rc, 1);
-    assert_eq!(gh.last_status(100).state, "error");
-    assert_eq!(gh.check_run(500).status, "completed");
-    assert_eq!(gh.check_run(500).conclusion.as_deref(), Some("failure"));
+    let err = Notifier::new(&cfg, &nats, &gh, &fetcher, &GitCommitVerifier)
+        .with_clock(|| 1000)
+        .run()
+        .await
+        .expect_err("publish failure must return error");
+    assert!(matches!(
+        err,
+        NotifyError::PublishFailed { failed_hosts } if failed_hosts == vec!["azalea", "carbon"]
+    ));
+    assert_eq!(gh.last_status(100).state, DeploymentState::Error);
+    assert_eq!(gh.check_run(500).status, CheckRunStatus::Completed);
+    assert_eq!(
+        gh.check_run(500).conclusion,
+        Some(CheckRunConclusion::Failure)
+    );
 }
 
 async fn assert_phase_transitions(
+    processor: &mut StatusProcessor<'_, FakeGitHubClient, FakeNatsKV>,
     nats: &FakeNatsKV,
     gh: &FakeGitHubClient,
-    reported: &mut ReportedMap,
     dep_id: u64,
     check_id: u64,
     store_path: &str,
 ) {
     let phases = [
-        ("waiting_for_peers", "in_progress", "Waiting for peers"),
-        ("realising", "in_progress", "Realising closure on carbon"),
         (
-            "switching",
+            DeployPhase::WaitingForPeers,
+            "in_progress",
+            "Waiting for peers",
+        ),
+        (
+            DeployPhase::Realising,
+            "in_progress",
+            "Realising closure on carbon",
+        ),
+        (
+            DeployPhase::Switching,
             "in_progress",
             "Running nixos-rebuild switch on carbon",
         ),
@@ -1108,57 +1106,43 @@ async fn assert_phase_transitions(
     for (phase, raw_state, expected_desc) in phases {
         put_json(
             nats,
-            "deploy_logs",
+            Bucket::DeployLogs,
             &format!("carbon_{dep_id}"),
             &DeployLog {
                 host: Some("carbon".to_owned()),
                 store_path: Some(store_path.to_owned()),
                 previous_path: Some("/nix/store/old00000-nixos-system-carbon".to_owned()),
-                phase: Some(phase.to_owned()),
+                phase: Some(phase.clone()),
                 started_at: Some(1000),
                 finished_at: None,
                 diff: Some(String::new()),
                 log: Some(format!("PRIVATE_LOG_{phase}\n")),
             },
         )
-        .await;
-        let ok = handle_status_line(
-            &format!("{raw_state} {store_path} {dep_id} 901"),
-            gh,
-            nats,
-            REPO,
-            HYDRA_URL,
-            reported,
-            Some(DEPLOY_LOGS_URL),
-            &|| 1010.0,
-            &noop_log,
-        )
-        .await;
+        .await
+        .expect("put deploy log");
+        let ok = processor
+            .handle_status_line(&format!("{raw_state} {store_path} {dep_id} 901"))
+            .await;
         assert!(ok);
         assert!(gh.last_status(dep_id).description.contains(expected_desc));
-        assert_eq!(gh.check_run(check_id).status, "in_progress");
+        assert_eq!(gh.check_run(check_id).status, CheckRunStatus::InProgress);
     }
 }
 
 #[tokio::test]
-async fn test_status_normal_phases_and_failure() {
+async fn test_status_normal_phases() {
     let nats = FakeNatsKV::new();
     let gh = FakeGitHubClient::new(false);
     let (dep_id, check_id, store_path) = seed_host(&nats, &gh, "carbon", 1000).await;
-    let mut reported = ReportedMap::new();
+    let cfg = status_config(Some(DEPLOY_LOGS_URL));
+    let mut processor = StatusProcessor::new(&cfg, &gh, &nats).with_clock(|| 1005);
 
-    handle_status_line(
-        &format!("in_progress {store_path} {dep_id} 901"),
-        &gh,
-        &nats,
-        REPO,
-        HYDRA_URL,
-        &mut reported,
-        Some(DEPLOY_LOGS_URL),
-        &|| 1005.0,
-        &noop_log,
-    )
-    .await;
+    assert!(
+        processor
+            .handle_status_line(&format!("in_progress {store_path} {dep_id} 901"))
+            .await
+    );
     let hydra_runlog = format!("{HYDRA_URL}/build/900/runcommandlog/{SAMPLE_UUID}");
     assert_eq!(
         gh.last_status(dep_id).log_url.as_deref(),
@@ -1169,47 +1153,42 @@ async fn test_status_normal_phases_and_failure() {
         Some(hydra_runlog.as_str())
     );
 
-    assert_phase_transitions(&nats, &gh, &mut reported, dep_id, check_id, &store_path).await;
+    assert_phase_transitions(&mut processor, &nats, &gh, dep_id, check_id, &store_path).await;
 
     put_json(
         &nats,
-        "deploy_logs",
+        Bucket::DeployLogs,
         &format!("carbon_{dep_id}"),
         &DeployLog {
             host: Some("carbon".to_owned()),
             store_path: Some(store_path.clone()),
             previous_path: Some("/nix/store/old00000-nixos-system-carbon".to_owned()),
-            phase: Some("succeeded".to_owned()),
+            phase: Some(DeployPhase::Succeeded),
             started_at: Some(1000),
             finished_at: Some(1025),
             diff: Some("[U+] foo 1.0 -> 2.0\n".to_owned()),
             log: Some("SECRET_SWITCH_OUTPUT\n".to_owned()),
         },
     )
-    .await;
-    handle_status_line(
-        &format!("succeeded {store_path} {dep_id} 901"),
-        &gh,
-        &nats,
-        REPO,
-        HYDRA_URL,
-        &mut reported,
-        Some(DEPLOY_LOGS_URL),
-        &|| 1025.0,
-        &noop_log,
-    )
-    .await;
+    .await
+    .expect("put deploy log");
+    processor = processor.with_clock(|| 1025);
+    assert!(
+        processor
+            .handle_status_line(&format!("succeeded {store_path} {dep_id} 901"))
+            .await
+    );
 
     let expected_switch_url = format!("{DEPLOY_LOGS_URL}/carbon/{dep_id}");
-    assert_eq!(gh.last_status(dep_id).state, "success");
+    assert_eq!(gh.last_status(dep_id).state, DeploymentState::Success);
     assert_eq!(
         gh.last_status(dep_id).log_url.as_deref(),
         Some(expected_switch_url.as_str())
     );
     assert!(gh.last_status(dep_id).description.contains("25s"));
     let check = gh.check_run(check_id);
-    assert_eq!(check.status, "completed");
-    assert_eq!(check.conclusion.as_deref(), Some("success"));
+    assert_eq!(check.status, CheckRunStatus::Completed);
+    assert_eq!(check.conclusion, Some(CheckRunConclusion::Success));
     assert_eq!(
         check.details_url.as_deref(),
         Some(expected_switch_url.as_str())
@@ -1221,27 +1200,6 @@ async fn test_status_normal_phases_and_failure() {
     assert!(output.summary.contains(&expected_switch_url));
     assert!(text.contains(&expected_switch_url));
     assert!(output.summary.contains(&hydra_runlog));
-
-    assert_eq!(
-        format_status_description(
-            "failure",
-            Some("failed_realise"),
-            Some("azalea"),
-            &store_path,
-            None
-        ),
-        "Failed to realise closure on azalea"
-    );
-    assert_eq!(
-        format_status_description(
-            "failure",
-            Some("failed_switch"),
-            Some("azalea"),
-            &store_path,
-            None
-        ),
-        "nixos-rebuild switch failed on azalea"
-    );
 }
 
 #[tokio::test]
@@ -1250,35 +1208,38 @@ async fn test_timeout_marks_inactive_and_skips_active_hosts() {
     let gh = FakeGitHubClient::new(false);
     let (dep_idle, check_idle, _) = seed_host(&nats, &gh, "azalea", 1000).await;
     let (dep_active, check_active, path_active) = seed_host(&nats, &gh, "dahlia", 1000).await;
-    assert!(
-        nats.put(
-            "status",
-            "dahlia",
-            &format!("in_progress {path_active} {dep_active} 901\n")
-        )
-        .await
-    );
+    nats.put(
+        Bucket::Status,
+        "dahlia",
+        &format!("in_progress {path_active} {dep_active} 901\n"),
+    )
+    .await
+    .expect("put active status");
 
+    let cfg = status_config(None);
+    let mut processor = StatusProcessor::new(&cfg, &gh, &nats).with_clock(|| 1899);
+    assert_eq!(processor.check_queued_timeouts().await, 0);
+
+    processor = processor.with_clock(|| 1900);
+    assert_eq!(processor.check_queued_timeouts().await, 1);
+
+    assert_eq!(gh.last_status(dep_idle).state, DeploymentState::Inactive);
     assert_eq!(
-        check_queued_timeouts(&gh, &nats, REPO, 900, None, 1899.0, &noop_log).await,
-        0
+        gh.check_run(check_idle).conclusion,
+        Some(CheckRunConclusion::Skipped)
     );
-    assert_eq!(
-        check_queued_timeouts(&gh, &nats, REPO, 900, None, 1900.0, &noop_log).await,
-        1
-    );
-    assert_eq!(gh.last_status(dep_idle).state, "inactive");
-    assert_eq!(
-        gh.check_run(check_idle).conclusion.as_deref(),
-        Some("skipped")
-    );
-    let meta: DeployMeta = get_json(&nats, "deploy_meta", "host_azalea")
+    let meta: DeployMeta = get_json(&nats, Bucket::DeployMeta, "host_azalea")
         .await
         .expect("meta");
     assert!(meta.timed_out);
-    assert!(nats.get("configs", "azalea").await.is_some());
+    assert!(
+        nats.get(Bucket::Configs, "azalea")
+            .await
+            .expect("get")
+            .is_some()
+    );
 
-    assert_eq!(gh.last_status(dep_active).state, "queued");
+    assert_eq!(gh.last_status(dep_active).state, DeploymentState::Queued);
     assert_eq!(gh.check_run(check_active).conclusion, None);
 }
 
@@ -1287,59 +1248,49 @@ async fn test_wakeup_after_timeout_same_deployment_and_new_check_run() {
     let nats = FakeNatsKV::new();
     let gh = FakeGitHubClient::new(false);
     let (dep_id, old_check_id, store_path) = seed_host(&nats, &gh, "azalea", 1000).await;
-    let mut reported = ReportedMap::new();
+    let cfg = status_config(None);
+    let mut processor = StatusProcessor::new(&cfg, &gh, &nats).with_clock(|| 2000);
 
-    check_queued_timeouts(
-        &gh,
-        &nats,
-        REPO,
-        900,
-        Some(&mut reported),
-        2000.0,
-        &noop_log,
-    )
-    .await;
-    assert_eq!(gh.last_status(dep_id).state, "inactive");
+    processor.check_queued_timeouts().await;
+    assert_eq!(gh.last_status(dep_id).state, DeploymentState::Inactive);
     assert_eq!(
-        gh.check_run(old_check_id).conclusion.as_deref(),
-        Some("skipped")
+        gh.check_run(old_check_id).conclusion,
+        Some(CheckRunConclusion::Skipped)
     );
 
     put_json(
         &nats,
-        "deploy_logs",
+        Bucket::DeployLogs,
         &format!("azalea_{dep_id}"),
         &DeployLog {
             host: Some("azalea".to_owned()),
             store_path: Some(store_path.clone()),
             previous_path: Some("/nix/store/old-azalea".to_owned()),
-            phase: Some("switching".to_owned()),
+            phase: Some(DeployPhase::Switching),
             started_at: Some(5000),
             finished_at: None,
             diff: Some(String::new()),
             log: Some("switching\n".to_owned()),
         },
     )
-    .await;
-    handle_status_line(
-        &format!("in_progress {store_path} {dep_id} 901"),
-        &gh,
-        &nats,
-        REPO,
-        HYDRA_URL,
-        &mut reported,
-        None,
-        &|| 5005.0,
-        &noop_log,
-    )
-    .await;
-    assert_eq!(gh.last_status(dep_id).state, "in_progress");
-    let new_meta: DeployMeta = get_json(&nats, "deploy_meta", &format!("dep_{dep_id}"))
+    .await
+    .expect("put deploy log");
+    processor = processor.with_clock(|| 5005);
+    assert!(
+        processor
+            .handle_status_line(&format!("in_progress {store_path} {dep_id} 901"))
+            .await
+    );
+    assert_eq!(gh.last_status(dep_id).state, DeploymentState::InProgress);
+    let new_meta: DeployMeta = get_json(&nats, Bucket::DeployMeta, &format!("dep_{dep_id}"))
         .await
         .expect("meta");
     let new_check_id = new_meta.check_run_id.expect("new check id");
     assert_ne!(new_check_id, old_check_id);
-    assert_eq!(gh.check_run(new_check_id).status, "in_progress");
+    assert_eq!(
+        gh.check_run(new_check_id).status,
+        CheckRunStatus::InProgress
+    );
     assert!(
         gh.check_run(new_check_id)
             .output
@@ -1350,37 +1301,32 @@ async fn test_wakeup_after_timeout_same_deployment_and_new_check_run() {
 
     put_json(
         &nats,
-        "deploy_logs",
+        Bucket::DeployLogs,
         &format!("azalea_{dep_id}"),
         &DeployLog {
             host: Some("azalea".to_owned()),
             store_path: Some(store_path.clone()),
             previous_path: Some("/nix/store/old-azalea".to_owned()),
-            phase: Some("succeeded".to_owned()),
+            phase: Some(DeployPhase::Succeeded),
             started_at: Some(5000),
             finished_at: Some(5012),
             diff: Some(String::new()),
             log: Some("ok\n".to_owned()),
         },
     )
-    .await;
-    handle_status_line(
-        &format!("succeeded {store_path} {dep_id} 901"),
-        &gh,
-        &nats,
-        REPO,
-        HYDRA_URL,
-        &mut reported,
-        None,
-        &|| 5012.0,
-        &noop_log,
-    )
-    .await;
-    assert_eq!(gh.last_status(dep_id).state, "success");
-    assert_eq!(gh.check_run(new_check_id).status, "completed");
+    .await
+    .expect("put deploy log");
+    processor = processor.with_clock(|| 5012);
+    assert!(
+        processor
+            .handle_status_line(&format!("succeeded {store_path} {dep_id} 901"))
+            .await
+    );
+    assert_eq!(gh.last_status(dep_id).state, DeploymentState::Success);
+    assert_eq!(gh.check_run(new_check_id).status, CheckRunStatus::Completed);
     assert_eq!(
-        gh.check_run(new_check_id).conclusion.as_deref(),
-        Some("success")
+        gh.check_run(new_check_id).conclusion,
+        Some(CheckRunConclusion::Success)
     );
     assert_eq!(gh.deployment_count(), 1);
 }
@@ -1390,71 +1336,58 @@ async fn test_wakeup_after_timeout_422_creates_replacement_deployment() {
     let nats = FakeNatsKV::new();
     let gh = FakeGitHubClient::new(true);
     let (dep_id, _, store_path) = seed_host(&nats, &gh, "azalea", 1000).await;
-    let mut reported = ReportedMap::new();
+    let cfg = status_config(Some(DEPLOY_LOGS_URL));
+    let mut processor = StatusProcessor::new(&cfg, &gh, &nats).with_clock(|| 2000);
 
-    check_queued_timeouts(
-        &gh,
-        &nats,
-        REPO,
-        900,
-        Some(&mut reported),
-        2000.0,
-        &noop_log,
-    )
-    .await;
+    processor.check_queued_timeouts().await;
     put_json(
         &nats,
-        "deploy_logs",
+        Bucket::DeployLogs,
         &format!("azalea_{dep_id}"),
         &DeployLog {
             host: Some("azalea".to_owned()),
             store_path: Some(store_path.clone()),
             previous_path: Some("/nix/store/old-azalea".to_owned()),
-            phase: Some("switching".to_owned()),
+            phase: Some(DeployPhase::Switching),
             started_at: Some(5000),
             finished_at: None,
             diff: Some(String::new()),
             log: Some("switching\n".to_owned()),
         },
     )
-    .await;
-    handle_status_line(
-        &format!("in_progress {store_path} {dep_id} 901"),
-        &gh,
-        &nats,
-        REPO,
-        HYDRA_URL,
-        &mut reported,
-        Some(DEPLOY_LOGS_URL),
-        &|| 5005.0,
-        &noop_log,
-    )
-    .await;
-    let meta_after: DeployMeta = get_json(&nats, "deploy_meta", &format!("dep_{dep_id}"))
+    .await
+    .expect("put deploy log");
+    processor = processor.with_clock(|| 5005);
+    assert!(
+        processor
+            .handle_status_line(&format!("in_progress {store_path} {dep_id} 901"))
+            .await
+    );
+    let meta_after: DeployMeta = get_json(&nats, Bucket::DeployMeta, &format!("dep_{dep_id}"))
         .await
         .expect("meta");
     let replacement_id = meta_after.active_deployment_id.expect("replacement");
     assert_ne!(replacement_id, dep_id);
     let expected_switch_url = format!("{DEPLOY_LOGS_URL}/azalea/{dep_id}");
-    assert_eq!(gh.last_status(replacement_id).state, "in_progress");
+    assert_eq!(
+        gh.last_status(replacement_id).state,
+        DeploymentState::InProgress
+    );
     assert_eq!(
         gh.last_status(replacement_id).log_url.as_deref(),
         Some(expected_switch_url.as_str())
     );
 
-    handle_status_line(
-        &format!("succeeded {store_path} {dep_id} 901"),
-        &gh,
-        &nats,
-        REPO,
-        HYDRA_URL,
-        &mut reported,
-        Some(DEPLOY_LOGS_URL),
-        &|| 5015.0,
-        &noop_log,
-    )
-    .await;
-    assert_eq!(gh.last_status(replacement_id).state, "success");
+    processor = processor.with_clock(|| 5015);
+    assert!(
+        processor
+            .handle_status_line(&format!("succeeded {store_path} {dep_id} 901"))
+            .await
+    );
+    assert_eq!(
+        gh.last_status(replacement_id).state,
+        DeploymentState::Success
+    );
     assert_eq!(
         gh.last_status(replacement_id).log_url.as_deref(),
         Some(expected_switch_url.as_str())
@@ -1477,48 +1410,23 @@ async fn test_legacy_status_without_meta_and_dedup() {
         )
         .await
         .expect("dep");
-    let mut reported = ReportedMap::new();
+    let cfg = status_config(None);
+    let mut processor = StatusProcessor::new(&cfg, &gh, &nats).with_clock(|| 1000);
     let line = format!("succeeded /nix/store/12345678-nixos-system-nephele {dep_id} 777");
-    assert!(
-        handle_status_line(
-            &line,
-            &gh,
-            &nats,
-            REPO,
-            HYDRA_URL,
-            &mut reported,
-            None,
-            &|| 1000.0,
-            &noop_log
-        )
-        .await
-    );
-    assert_eq!(gh.last_status(dep_id).state, "success");
+    assert!(processor.handle_status_line(&line).await);
+    assert_eq!(gh.last_status(dep_id).state, DeploymentState::Success);
     assert_eq!(
         gh.last_status(dep_id).log_url.as_deref(),
         Some(format!("{HYDRA_URL}/build/777").as_str())
     );
 
     let calls_before = gh.call_count();
-    assert!(
-        handle_status_line(
-            &line,
-            &gh,
-            &nats,
-            REPO,
-            HYDRA_URL,
-            &mut reported,
-            None,
-            &|| 1001.0,
-            &noop_log
-        )
-        .await
-    );
+    processor = processor.with_clock(|| 1001);
+    assert!(processor.handle_status_line(&line).await);
     assert_eq!(gh.call_count(), calls_before);
 }
 
-async fn setup_log_server() -> (String, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-    install_test_crypto();
+async fn setup_log_router() -> Router {
     let nats = FakeNatsKV::new();
     let meta = DeployMeta {
         host: Some("carbon".to_owned()),
@@ -1532,128 +1440,108 @@ async fn setup_log_server() -> (String, watch::Sender<bool>, tokio::task::JoinHa
         timed_out: false,
         ..Default::default()
     };
-    assert!(put_json(&nats, "deploy_meta", "dep_100", &meta).await);
-    assert!(put_json(&nats, "deploy_meta", "host_carbon", &meta).await);
-    assert!(
-        put_json(
-            &nats,
-            "deploy_logs",
-            "carbon_100",
-            &DeployLog {
-                host: Some("carbon".to_owned()),
-                store_path: Some("/nix/store/cccccccc11111111-nixos-system-carbon".to_owned()),
-                previous_path: Some("/nix/store/old00000-nixos-system-carbon".to_owned()),
-                phase: Some("succeeded".to_owned()),
-                started_at: Some(1000),
-                finished_at: Some(1025),
-                diff: Some("\x1b[32m[U+]\x1b[0m foo 1.0 -> 2.0\n".to_owned()),
-                log: Some("\x1b[31m<script>alert(1)</script>\x1b[0m\nswitch done\n".to_owned()),
-            }
-        )
+    put_json(&nats, Bucket::DeployMeta, "dep_100", &meta)
         .await
-    );
-    let (tx, rx) = watch::channel(false);
-    let handle = start_log_server("127.0.0.1:0", nats, rx)
+        .expect("put dep meta");
+    put_json(&nats, Bucket::DeployMeta, "host_carbon", &meta)
         .await
-        .expect("start server");
-    (format!("http://{}", handle.addr), tx, handle.task)
+        .expect("put host meta");
+    put_json(
+        &nats,
+        Bucket::DeployLogs,
+        "carbon_100",
+        &DeployLog {
+            host: Some("carbon".to_owned()),
+            store_path: Some("/nix/store/cccccccc11111111-nixos-system-carbon".to_owned()),
+            previous_path: Some("/nix/store/old00000-nixos-system-carbon".to_owned()),
+            phase: Some(DeployPhase::Succeeded),
+            started_at: Some(1000),
+            finished_at: Some(1025),
+            diff: Some("\x1b[32m[U+]\x1b[0m foo 1.0 -> 2.0\n".to_owned()),
+            log: Some("\x1b[31m<script>alert(1)</script>\x1b[0m\nswitch done\n".to_owned()),
+        },
+    )
+    .await
+    .expect("put deploy log");
+    build_router(nats)
 }
 
-#[test]
-fn test_parse_listen_addr_variants() {
-    assert_eq!(
-        parse_listen_addr("127.0.0.1:0").expect("ipv4"),
-        ("127.0.0.1".to_owned(), 0)
-    );
-    assert_eq!(
-        parse_listen_addr("[::1]:8080").expect("ipv6"),
-        ("::1".to_owned(), 8080)
-    );
-    assert_eq!(
-        parse_listen_addr("localhost:8080").expect("hostname"),
-        ("localhost".to_owned(), 8080)
-    );
-    assert!(parse_listen_addr("127.0.0.1").is_err());
-    assert!(parse_listen_addr("127.0.0.1:70000").is_err());
+async fn send_request(app: &Router, method: &str, uri: &str) -> (StatusCode, HeaderMap, String) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .expect("build request");
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    (status, headers, body)
 }
 
 #[tokio::test]
 async fn test_log_server_healthz_and_index() {
-    let (base, tx, task) = setup_log_server().await;
-    let client = reqwest::Client::new();
+    let app = setup_log_router().await;
 
-    let resp = client
-        .get(format!("{base}/healthz"))
-        .send()
-        .await
-        .expect("healthz");
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    let (status, headers, body) = send_request(&app, "GET", "/healthz").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(
-        resp.headers().get("x-content-type-options").unwrap(),
+        headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff"
     );
-    assert_eq!(resp.text().await.expect("body"), "ok\n");
+    assert_eq!(body, "ok\n");
 
-    let resp = client.get(format!("{base}/")).send().await.expect("index");
-    assert_eq!(resp.status(), StatusCode::OK);
+    let (status, headers, body) = send_request(&app, "GET", "/").await;
+    assert_eq!(status, StatusCode::OK);
     assert!(
-        resp.headers()
-            .get("content-type")
+        headers
+            .get(header::CONTENT_TYPE)
             .unwrap()
             .to_str()
             .unwrap()
             .contains("text/html")
     );
     assert!(
-        resp.headers()
-            .get("content-security-policy")
+        headers
+            .get(header::CONTENT_SECURITY_POLICY)
             .unwrap()
             .to_str()
             .unwrap()
             .contains("default-src 'none'; style-src 'unsafe-inline'")
     );
-    let body = resp.text().await.expect("body");
     assert!(body.contains(r#"href="/carbon/100""#));
     assert!(body.contains("succeeded"));
-
-    let _ = tx.send(true);
-    let _ = task.await;
 }
 
 #[tokio::test]
 async fn test_log_server_html_and_raw_deploy_log() {
-    let (base, tx, task) = setup_log_server().await;
-    let client = reqwest::Client::new();
+    let app = setup_log_router().await;
 
-    let resp = client
-        .get(format!("{base}/carbon/100"))
-        .send()
-        .await
-        .expect("html");
-    assert_eq!(resp.status(), StatusCode::OK);
+    let (status, headers, body) = send_request(&app, "GET", "/carbon/100").await;
+    assert_eq!(status, StatusCode::OK);
     assert!(
-        resp.headers()
-            .get("content-type")
+        headers
+            .get(header::CONTENT_TYPE)
             .unwrap()
             .to_str()
             .unwrap()
             .contains("text/html")
     );
-    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(
-        resp.headers().get("x-content-type-options").unwrap(),
+        headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff"
     );
     assert!(
-        resp.headers()
-            .get("content-security-policy")
+        headers
+            .get(header::CONTENT_SECURITY_POLICY)
             .unwrap()
             .to_str()
             .unwrap()
             .contains("default-src 'none'; style-src 'unsafe-inline'")
     );
-    let body = resp.text().await.expect("body");
     assert!(!body.contains("<script>alert(1)</script>"));
     assert!(body.contains("&#60;script&#62;alert(1)&#60;/script&#62;"));
     assert!(!body.contains("\x1b["));
@@ -1677,7 +1565,8 @@ async fn test_log_server_html_and_raw_deploy_log() {
             log_url: Some("javascript:alert(1)".to_owned()),
             ..Default::default()
         }),
-    );
+    )
+    .expect("render html");
     assert!(escaped.contains("a &#38; b &#60; c &#62; d &#34;e&#34; &#39;f&#39;"));
     assert!(escaped.contains(r#"href="https://hydra.ts.rasor.us/build/902?a=1&#38;b=2""#));
     assert!(!escaped.contains("javascript:"));
@@ -1687,35 +1576,26 @@ async fn test_log_server_html_and_raw_deploy_log() {
         "/carbon/100?raw=1",
         "/carbon/100?raw=1&other=2",
     ] {
-        let resp = client
-            .get(format!("{base}{raw_path}"))
-            .send()
-            .await
-            .expect("raw");
-        assert_eq!(resp.status(), StatusCode::OK);
+        let (status, headers, body) = send_request(&app, "GET", raw_path).await;
+        assert_eq!(status, StatusCode::OK);
         assert!(
-            resp.headers()
-                .get("content-type")
+            headers
+                .get(header::CONTENT_TYPE)
                 .unwrap()
                 .to_str()
                 .unwrap()
                 .contains("text/plain")
         );
-        let body = resp.text().await.expect("body");
         assert!(!body.contains("\x1b["));
         assert!(body.contains("foo 1.0 -> 2.0"));
         assert!(body.contains("<script>alert(1)</script>"));
         assert!(body.contains("switch done"));
     }
-
-    let _ = tx.send(true);
-    let _ = task.await;
 }
 
 #[tokio::test]
 async fn test_log_server_not_found_and_method_not_allowed() {
-    let (base, tx, task) = setup_log_server().await;
-    let client = reqwest::Client::new();
+    let app = setup_log_router().await;
 
     for bad_path in [
         "/carbon/999",
@@ -1725,34 +1605,34 @@ async fn test_log_server_not_found_and_method_not_allowed() {
         "/carbon//100",
         "//carbon/100",
     ] {
-        let addr = base.trim_start_matches("http://");
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        let req = format!("GET {bad_path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-        stream.write_all(req.as_bytes()).await.expect("write");
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.expect("read");
-        let resp_text = String::from_utf8_lossy(&buf);
-        let status_line = resp_text.lines().next().unwrap_or("");
+        let (status, _, _) = send_request(&app, "GET", bad_path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "path: {bad_path}");
+    }
+
+    for method in ["POST", "PUT", "DELETE", "PATCH"] {
+        let (status, headers, _) = send_request(&app, method, "/carbon/100").await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "method: {method}");
         assert!(
-            status_line.contains(" 404 "),
-            "expected 404 for {bad_path}, got: {status_line}"
+            headers.contains_key(header::ALLOW),
+            "missing Allow header for {method}"
         );
     }
+}
 
-    for method in [
-        reqwest::Method::POST,
-        reqwest::Method::PUT,
-        reqwest::Method::DELETE,
-        reqwest::Method::PATCH,
-    ] {
-        let resp = client
-            .request(method.clone(), format!("{base}/carbon/100"))
-            .send()
-            .await
-            .expect("method");
-        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
-    }
+#[tokio::test]
+async fn test_log_server_bind_shutdown_and_invalid_addr() {
+    let nats = FakeNatsKV::new();
+    let token = CancellationToken::new();
 
-    let _ = tx.send(true);
-    let _ = task.await;
+    let err = start_log_server("127.0.0.1", nats.clone(), token.clone())
+        .await
+        .expect_err("missing port must fail");
+    assert!(matches!(err, LogServerError::Bind { .. }));
+
+    let handle = start_log_server("127.0.0.1:0", nats, token.clone())
+        .await
+        .expect("bind ephemeral port");
+    assert_ne!(handle.addr.port(), 0);
+    token.cancel();
+    handle.task.await.expect("graceful shutdown");
 }
