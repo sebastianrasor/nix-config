@@ -737,11 +737,22 @@ in
 
         sockets."microvm-nix-daemon-proxy-${cfg.vmName}" = lib.mkIf cfg.nix.enable {
           description = "Host nix-daemon AF_VSOCK proxy socket for MicroVM '${cfg.vmName}'";
-          wantedBy = [ "sockets.target" ];
-          after = [ "microvm-prepare-${cfg.vmName}.service" ];
+          # Avoid sockets.target (part of basic.target) since microvm-prepare runs after basic.target.
+          wantedBy = [ "microvms.target" ];
+          conflicts = [ "shutdown.target" ];
+          after = [
+            "microvm-prepare-${cfg.vmName}.service"
+            "sysinit.target"
+          ];
           requires = [ "microvm-prepare-${cfg.vmName}.service" ];
-          before = [ "microvm@${cfg.vmName}.service" ];
-          unitConfig.RequiresMountsFor = [ "/var/lib/microvms" ];
+          before = [
+            "microvm@${cfg.vmName}.service"
+            "shutdown.target"
+          ];
+          unitConfig = {
+            DefaultDependencies = false;
+            RequiresMountsFor = [ "/var/lib/microvms" ];
+          };
           listenStreams = [
             "/var/lib/microvms/${cfg.vmName}/notify.vsock_${toString cfg.nix.vsockPort}"
           ];
@@ -813,7 +824,7 @@ in
           # microvm.nix only adds guest system.build.toplevel to restartTriggers, so host-side
           # runner changes (volume sizes, preStart, vcpu, mem) would not restart the VM on rebuild.
           "microvm@${cfg.vmName}" = {
-            wants = lib.optional cfg.nix.enable "microvm-nix-daemon-proxy-${cfg.vmName}.socket";
+            requires = lib.optional cfg.nix.enable "microvm-nix-daemon-proxy-${cfg.vmName}.socket";
             after = lib.optional cfg.nix.enable "microvm-nix-daemon-proxy-${cfg.vmName}.socket";
             restartTriggers = [
               config.microvm.vms.${cfg.vmName}.config.config.microvm.declaredRunner
