@@ -2,8 +2,6 @@
   lib,
   cargo,
   craneLib,
-  makeWrapper,
-  onnxruntime,
   rustc,
   writeShellApplication,
 }:
@@ -47,13 +45,6 @@ in
 craneLib.buildPackage (
   packageArgs
   // {
-    nativeBuildInputs = [ makeWrapper ];
-
-    postInstall = ''
-      wrapProgram "$out/bin/cheaters-swear-jar" \
-        --set-default ORT_DYLIB_PATH "${onnxruntime}/lib/libonnxruntime.so"
-    '';
-
     passthru = {
       inherit updateScript;
       checks = {
@@ -68,7 +59,7 @@ craneLib.buildPackage (
     };
 
     meta = {
-      description = "Discord swear jar bot with local Laya System-1 profanity detection";
+      description = "Discord swear jar bot with local llama.cpp profanity detection";
       mainProgram = "cheaters-swear-jar";
       platforms = [ "x86_64-linux" ];
     };

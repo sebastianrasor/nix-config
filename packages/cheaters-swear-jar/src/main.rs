@@ -1,9 +1,9 @@
-mod laya;
+mod filter;
+mod gemma;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, ensure};
@@ -19,7 +19,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::{debug, error, info, instrument};
 use tracing_subscriber::EnvFilter;
 
-use crate::laya::LayaClassifier;
+use crate::filter::PreCheck;
+use crate::gemma::GemmaClassifier;
 
 const GIFS_RAW: &str = include_str!("gifs");
 const USERS_RAW: &str = include_str!("users");
@@ -29,10 +30,6 @@ const SGA_GUILD_ID: GuildId = GuildId::new(316_738_004_335_067_139);
 /// Custom emoji used to react to tracked anti-SGA propaganda GIFs.
 const ANTI_SGA_EMOJI_ID: EmojiId = EmojiId::new(1_171_493_411_270_967_447);
 
-/// Default Laya `noul` probability threshold required to count a message as profanity.
-const DEFAULT_PROFANITY_THRESHOLD: f32 = 0.7;
-/// Default ONNX Runtime intra-op CPU threads for Laya inference.
-const DEFAULT_LAYA_INTRA_THREADS: usize = 4;
 /// Number of profane messages from a user in a guild before issuing a timeout.
 const SWEAR_LIMIT: u8 = 3;
 /// Timeout duration applied when a user reaches `SWEAR_LIMIT` (5 minutes).
@@ -72,36 +69,6 @@ fn read_trimmed_secret_env(var_name: &str) -> Result<String> {
         "secret file at {path} ({var_name}) is empty"
     );
     Ok(trimmed)
-}
-
-fn parse_profanity_threshold() -> Result<f32> {
-    let Ok(raw) = env::var("PROFANITY_THRESHOLD") else {
-        return Ok(DEFAULT_PROFANITY_THRESHOLD);
-    };
-    let value = raw
-        .trim()
-        .parse::<f32>()
-        .with_context(|| format!("invalid PROFANITY_THRESHOLD {raw:?}"))?;
-    ensure!(
-        value.is_finite() && value > 0.0 && value <= 1.0,
-        "PROFANITY_THRESHOLD must be in (0.0, 1.0], got {value}"
-    );
-    Ok(value)
-}
-
-fn parse_intra_threads() -> Result<usize> {
-    let Ok(raw) = env::var("LAYA_INTRA_THREADS") else {
-        return Ok(DEFAULT_LAYA_INTRA_THREADS);
-    };
-    let value = raw
-        .trim()
-        .parse::<usize>()
-        .with_context(|| format!("invalid LAYA_INTRA_THREADS {raw:?}"))?;
-    ensure!(
-        value > 0,
-        "LAYA_INTRA_THREADS must be positive, got {value}"
-    );
-    Ok(value)
 }
 
 #[derive(Debug, Default)]
@@ -198,11 +165,10 @@ struct IncomingMessage<'a> {
 }
 
 struct Bot {
-    classifier: LayaClassifier,
+    classifier: GemmaClassifier,
     gifs: HashSet<&'static str>,
     tracked_users: HashSet<UserId>,
     swear_tracker: SwearTracker,
-    profanity_threshold: f32,
 }
 
 impl Bot {
@@ -222,21 +188,27 @@ impl Bot {
             return;
         }
 
-        let score = match self
-            .classifier
-            .score_profanity(msg.content.to_owned())
-            .await
-        {
-            Ok(score) => score,
-            Err(error) => {
-                error!(?error, "Laya profanity analysis failed.");
+        match filter::pre_check(msg.content) {
+            PreCheck::Skip => {
+                debug!("Skipping non-text message for profanity check.");
                 return;
             }
-        };
-
-        if score < self.profanity_threshold {
-            debug!(profanity_score = score, "Profanity score below threshold.");
-            return;
+            PreCheck::ExplicitSwear(matched) => {
+                info!(source = "fast_path", matched = %matched, "Detected profanity.");
+            }
+            PreCheck::NeedsLlm => match self.classifier.classify(msg.content.to_owned()).await {
+                Ok(verdict) if !verdict.is_swear => {
+                    debug!("Message classified as clean.");
+                    return;
+                }
+                Ok(verdict) => {
+                    info!(source = "gemma", matched = %verdict.matched, "Detected profanity.");
+                }
+                Err(error) => {
+                    error!(error = %format!("{error:#}"), "Gemma profanity classification failed.");
+                    return;
+                }
+            },
         }
 
         match msg
@@ -244,10 +216,7 @@ impl Bot {
             .create_reaction(ctx, msg.message_id, ReactionType::from('‼'))
             .await
         {
-            Ok(()) => debug!(
-                profanity_score = score,
-                "Reacted to message with profanity."
-            ),
+            Ok(()) => debug!("Reacted to message with profanity."),
             Err(error) => error!(?error, "Failed to react to profane message."),
         }
 
@@ -409,27 +378,19 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let discord_token = read_trimmed_secret_env("DISCORD_TOKEN_PATH")?;
-    let model_dir = PathBuf::from(
-        env::var("LAYA_MODEL_DIR").context("missing environment variable LAYA_MODEL_DIR")?,
-    );
-    let profanity_threshold = parse_profanity_threshold()?;
-    let intra_threads = parse_intra_threads()?;
+    let llama_url_raw = env::var("LLAMA_URL").context("missing environment variable LLAMA_URL")?;
+    let llama_endpoint = gemma::parse_llama_endpoint(&llama_url_raw)?;
+    let classifier = GemmaClassifier::new(llama_endpoint.clone())?;
+    info!(endpoint = %llama_endpoint, "Configured Gemma classifier.");
 
     let gifs = parse_gifs(GIFS_RAW);
     let tracked_users = parse_users(USERS_RAW)?;
-
-    let model_rev_dir = laya::ensure_model_artifacts(&model_dir).await?;
-    let classifier =
-        tokio::task::spawn_blocking(move || LayaClassifier::load(&model_rev_dir, intra_threads))
-            .await
-            .context("Laya model loader task panicked")??;
 
     let bot = Bot {
         classifier,
         gifs,
         tracked_users,
         swear_tracker: SwearTracker::new(),
-        profanity_threshold,
     };
 
     let intents = serenity::model::gateway::GatewayIntents::non_privileged()
@@ -452,7 +413,7 @@ async fn main() -> Result<()> {
         .context("Discord client exited with error");
     shutdown_task.abort();
     if let Err(error) = start_result {
-        error!(?error, "Discord client failed.");
+        error!(error = %format!("{error:#}"), "Discord client failed.");
         return Err(error);
     }
     Ok(())
