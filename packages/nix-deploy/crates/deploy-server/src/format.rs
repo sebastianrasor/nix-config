@@ -2,11 +2,13 @@
 
 use std::path::Path;
 
+pub use deploy_protocol::is_safe_store_path;
 use deploy_protocol::{DeployPhase, is_safe_host};
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
@@ -89,39 +91,91 @@ pub fn is_sha40(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Extract the first standalone 40-character hexadecimal Git revision (lowercased) from a flake URI.
-#[must_use]
-pub fn extract_flake_rev(flake: &str) -> Option<String> {
-    let bytes = flake.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_hexdigit() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-            i += 1;
-        }
-        if i - start == 40 {
-            return Some(flake[start..i].to_ascii_lowercase());
-        }
-    }
-    None
+/// Errors returned when reading a byte-capped HTTP response body.
+#[derive(Debug, Error)]
+pub enum ReadBodyError {
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error("HTTP response body exceeded {max_bytes} byte limit")]
+    TooLarge { max_bytes: usize },
 }
 
-/// Validate a Nix store path for safe inclusion in URLs, Markdown, and SQLite.
+/// Read an HTTP response body into memory while enforcing a hard byte cap.
+///
+/// # Errors
+/// Returns [`ReadBodyError::TooLarge`] if `Content-Length` or streamed bytes exceed `max_bytes`,
+/// or [`ReadBodyError::Http`] if streaming fails.
+pub async fn read_bounded_http_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadBodyError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(ReadBodyError::TooLarge { max_bytes });
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ReadBodyError::TooLarge { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn is_repo_match(candidate: &str, expected_repo: &str) -> bool {
+    let trimmed = candidate.trim_matches('/').trim_end_matches(".git");
+    trimmed.eq_ignore_ascii_case(expected_repo)
+}
+
+/// Extract a lowercased 40-character hexadecimal Git revision from a flake URI.
+///
+/// Checks `github:<owner>/<repo>/<sha40>` and `git+...` URLs with a `rev=<sha40>` query parameter.
 #[must_use]
-pub fn is_safe_store_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/nix/store/") else {
-        return false;
-    };
-    !rest.is_empty()
-        && !rest.starts_with('.')
-        && !rest.contains("..")
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'='))
+pub fn extract_flake_rev(flake: &str) -> Option<String> {
+    extract_flake_rev_inner(flake, None)
+}
+
+/// Extract a lowercased 40-character hexadecimal Git revision from a flake URI only when it
+/// belongs to `expected_repo` (`owner/repo`).
+#[must_use]
+pub fn extract_flake_rev_for_repo(flake: &str, expected_repo: &str) -> Option<String> {
+    extract_flake_rev_inner(flake, Some(expected_repo))
+}
+
+fn extract_flake_rev_inner(flake: &str, expected_repo: Option<&str>) -> Option<String> {
+    let without_fragment = flake.split('#').next().unwrap_or(flake);
+    if let Some(rest) = without_fragment.strip_prefix("github:") {
+        let path = rest.split('?').next().unwrap_or(rest);
+        let mut parts = path.split('/');
+        let (Some(owner), Some(repo), Some(rev), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        if let Some(expected) = expected_repo
+            && !is_repo_match(&format!("{owner}/{repo}"), expected)
+        {
+            return None;
+        }
+        return is_sha40(rev).then(|| rev.to_ascii_lowercase());
+    }
+    if let Some(url_part) = without_fragment.strip_prefix("git+")
+        && let Ok(parsed) = Url::parse(url_part)
+    {
+        if let Some(expected) = expected_repo
+            && !is_repo_match(parsed.path(), expected)
+        {
+            return None;
+        }
+        return parsed
+            .query_pairs()
+            .find(|(k, _)| k == "rev")
+            .and_then(|(_, v)| is_sha40(&v).then(|| v.to_ascii_lowercase()));
+    }
+    None
 }
 
 /// Remove ANSI escape sequences from command output.
@@ -317,7 +371,7 @@ pub fn extract_host_builds(builds_json: &Value, self_host: Option<&str>) -> Vec<
     let mut result: Vec<HostBuild> = items
         .iter()
         .filter_map(|raw| {
-            let item: HydraBuildItem = serde_json::from_value(raw.clone()).ok()?;
+            let item = HydraBuildItem::deserialize(raw).ok()?;
             if item.buildstatus != Some(0) {
                 return None;
             }
@@ -497,9 +551,19 @@ pub fn format_check_output(
 }
 
 /// Compute a short SHA-256 hex digest of an optional closure diff.
+///
+/// Prefixes a tag byte so `None` (unavailable) and `Some("")` (no changes) never collide.
 #[must_use]
 pub fn diff_hash(diff: Option<&str>) -> String {
-    let digest = Sha256::digest(diff.unwrap_or("").as_bytes());
+    let mut hasher = Sha256::new();
+    match diff {
+        None => hasher.update(*b"N"),
+        Some(text) => {
+            hasher.update(*b"S");
+            hasher.update(text.as_bytes());
+        }
+    }
+    let digest = hasher.finalize();
     hex::encode(&digest[..8])
 }
 

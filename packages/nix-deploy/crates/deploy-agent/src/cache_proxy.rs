@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_REQUESTS: usize = 32;
 
 /// Classify an active Iroh connection's currently selected path.
@@ -88,6 +89,47 @@ impl<S: Stream> Stream for PermitStream<S> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         self.inner.as_mut().poll_next(cx)
+    }
+}
+
+struct IdleTimeoutStream<S> {
+    inner: S,
+    timeout: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<S> IdleTimeoutStream<S> {
+    fn new(inner: S, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+}
+
+impl<S, T> Stream for IdleTimeoutStream<S>
+where
+    S: Stream<Item = std::io::Result<T>> + Unpin,
+{
+    type Item = std::io::Result<T>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let deadline = tokio::time::Instant::now() + self.timeout;
+                self.sleep.as_mut().reset(deadline);
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(other) => Poll::Ready(other),
+            Poll::Pending => match self.sleep.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "cache stream body chunk idle timeout",
+                )))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
     }
 }
 
@@ -223,7 +265,10 @@ async fn handle_cache_request(
         Body::empty()
     } else {
         Body::from_stream(PermitStream {
-            inner: Box::pin(ReaderStream::new(recv)),
+            inner: Box::pin(IdleTimeoutStream::new(
+                ReaderStream::new(recv),
+                BODY_CHUNK_TIMEOUT,
+            )),
             _permit: permit,
         })
     };
@@ -366,5 +411,27 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), proxy.task)
             .await
             .expect("proxy shuts down");
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_stream_errors_on_stall_and_passes_active_chunks() {
+        use futures_util::StreamExt;
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut stream =
+            IdleTimeoutStream::new(ReaderStream::new(reader), Duration::from_millis(80));
+
+        writer.write_all(b"chunk-1").await.expect("write chunk");
+        let first = stream.next().await.expect("first item").expect("first ok");
+        assert_eq!(&first[..], b"chunk-1");
+
+        // Keep writer open without sending anything; stream must time out instead of hanging.
+        let err = stream
+            .next()
+            .await
+            .expect("timeout item")
+            .expect_err("must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        drop(writer);
     }
 }

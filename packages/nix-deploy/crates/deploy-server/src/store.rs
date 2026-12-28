@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS deployments (
     force INTEGER NOT NULL DEFAULT 0,
     is_rollback INTEGER NOT NULL DEFAULT 0,
     resumed_from_timeout INTEGER NOT NULL DEFAULT 0,
-    superseded INTEGER NOT NULL DEFAULT 0
+    superseded INTEGER NOT NULL DEFAULT 0,
+    log_bytes INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_deployments_host_id ON deployments (host, id DESC);
@@ -309,6 +310,7 @@ fn migrate_deployments_columns(conn: &Connection) -> anyhow::Result<()> {
         ("is_rollback", "INTEGER NOT NULL DEFAULT 0"),
         ("resumed_from_timeout", "INTEGER NOT NULL DEFAULT 0"),
         ("superseded", "INTEGER NOT NULL DEFAULT 0"),
+        ("log_bytes", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !existing.contains(col) {
             conn.execute(
@@ -316,6 +318,18 @@ fn migrate_deployments_columns(conn: &Connection) -> anyhow::Result<()> {
                 [],
             )
             .with_context(|| format!("add deployments.{col} column"))?;
+            if col == "log_bytes" {
+                conn.execute(
+                    "UPDATE deployments SET log_bytes = COALESCE(
+                        (SELECT SUM(LENGTH(CAST(text AS BLOB)))
+                         FROM deploy_log_chunks
+                         WHERE deployment_id = deployments.id),
+                        0
+                    )",
+                    [],
+                )
+                .context("backfill deployments.log_bytes")?;
+            }
         }
     }
     Ok(())
@@ -382,6 +396,21 @@ impl Store {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("store mutex poisoned")
+    }
+
+    /// Execute a synchronous SQLite operation on Tokio's blocking thread pool.
+    ///
+    /// # Errors
+    /// Returns an error if the blocking task panics or the closure returns an error.
+    pub async fn run<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self) -> anyhow::Result<T> + Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || f(&store))
+            .await
+            .context("SQLite blocking task failed")?
     }
 
     /// Update host state on agent `Hello`.
@@ -632,7 +661,7 @@ impl Store {
         let sql = format!(
             "SELECT {SELECT_DEPLOY_COLS} FROM deployments
              WHERE id IN (SELECT latest_deployment_id FROM hosts WHERE latest_deployment_id IS NOT NULL)
-               AND phase = 'queued'
+               AND phase IN ('queued', 'waiting_for_peers')
                AND timed_out = 0
                AND superseded = 0
                AND queued_at <= ?1"
@@ -739,6 +768,14 @@ impl Store {
             )
             .context("backfill terminal deployment metadata")?;
         } else {
+            // Reject non-terminal phase regressions (e.g. delayed `Realising` after `Committing`).
+            if let (Some(cur_rank), Some(new_rank)) = (
+                existing.phase.non_terminal_rank(),
+                update.phase.non_terminal_rank(),
+            ) && new_rank < cur_rank
+            {
+                return Ok(PhaseUpdateOutcome::Updated(Box::new(existing)));
+            }
             tx.execute(
                 "UPDATE deployments SET
                    phase = ?2,
@@ -767,8 +804,10 @@ impl Store {
             .context("update deployment phase")?;
             if update.phase == DeployPhase::Succeeded {
                 tx.execute(
-                    "UPDATE hosts SET current_system = ?2 WHERE host = ?1",
-                    params![existing.host, existing.store_path],
+                    "UPDATE hosts SET current_system = ?2
+                     WHERE host = ?1
+                       AND (latest_deployment_id IS NULL OR latest_deployment_id <= ?3)",
+                    params![existing.host, existing.store_path, id],
                 )
                 .context("update host current_system on success")?;
             }
@@ -805,7 +844,7 @@ impl Store {
                    last_check_key = ?3,
                    timed_out = ?4,
                    updated_at = ?5
-                 WHERE id = ?1 AND phase = 'queued'",
+                 WHERE id = ?1 AND phase IN ('queued', 'waiting_for_peers')",
                 params![
                     id,
                     i64::from(check_run_completed),
@@ -819,7 +858,7 @@ impl Store {
         Ok(rows > 0)
     }
 
-    /// Mark a still-queued deployment as timed out (offline/asleep).
+    /// Mark a still-queued (or waiting-for-peers) deployment as timed out (offline/asleep).
     ///
     /// # Errors
     /// Returns an error if `id` overflows `i64` or the update fails.
@@ -828,7 +867,8 @@ impl Store {
         let conn = self.lock();
         let rows = conn
             .execute(
-                "UPDATE deployments SET timed_out = 1, updated_at = ?2 WHERE id = ?1 AND phase = 'queued'",
+                "UPDATE deployments SET timed_out = 1, updated_at = ?2
+                 WHERE id = ?1 AND phase IN ('queued', 'waiting_for_peers')",
                 params![id, now],
             )
             .context("mark deployment timed out")?;
@@ -852,7 +892,7 @@ impl Store {
         Ok(())
     }
 
-    /// Mark a still-queued deployment as superseded so orphan GitHub objects are not created.
+    /// Mark a still-queued (or waiting-for-peers) deployment as superseded so orphan GitHub objects are not created.
     ///
     /// # Errors
     /// Returns an error if `id` overflows `i64` or the update fails.
@@ -861,7 +901,8 @@ impl Store {
         let conn = self.lock();
         let rows = conn
             .execute(
-                "UPDATE deployments SET superseded = 1, updated_at = ?2 WHERE id = ?1 AND phase = 'queued'",
+                "UPDATE deployments SET superseded = 1, updated_at = ?2
+                 WHERE id = ?1 AND phase IN ('queued', 'waiting_for_peers')",
                 params![id, now],
             )
             .context("mark deployment superseded")?;
@@ -904,11 +945,11 @@ impl Store {
         let tx = conn
             .transaction()
             .context("begin append_log_chunk transaction")?;
-        let Some(owner): Option<String> = tx
+        let Some((owner, existing_bytes_i64)): Option<(String, i64)> = tx
             .query_row(
-                "SELECT host FROM deployments WHERE id = ?1",
+                "SELECT host, log_bytes FROM deployments WHERE id = ?1",
                 params![dep_id_i64],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .context("verify deployment ownership for log chunk")?
@@ -929,13 +970,6 @@ impl Store {
         if exists.is_some() {
             return Ok(LogAppendOutcome::Ignored);
         }
-        let existing_bytes_i64: i64 = tx
-            .query_row(
-                "SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) FROM deploy_log_chunks WHERE deployment_id = ?1",
-                params![dep_id_i64],
-                |row| row.get(0),
-            )
-            .context("measure stored log size")?;
         let existing_bytes = usize::try_from(existing_bytes_i64).unwrap_or(usize::MAX);
         if existing_bytes > MAX_LOG_BYTES_PER_DEPLOYMENT {
             return Ok(LogAppendOutcome::Ignored);
@@ -943,10 +977,7 @@ impl Store {
         let stored_text =
             if existing_bytes.saturating_add(text.len()) > MAX_LOG_BYTES_PER_DEPLOYMENT {
                 let keep = MAX_LOG_BYTES_PER_DEPLOYMENT.saturating_sub(existing_bytes);
-                let mut end = keep.min(text.len());
-                while end > 0 && !text.is_char_boundary(end) {
-                    end -= 1;
-                }
+                let end = text.floor_char_boundary(keep.min(text.len()));
                 let mut truncated = text[..end].to_owned();
                 truncated.push_str(LOG_TRUNCATION_MARKER);
                 truncated
@@ -960,6 +991,14 @@ impl Store {
                 params![dep_id_i64, seq_i64, stored_text, host],
             )
             .context("insert deploy log chunk")?;
+        if inserted > 0 {
+            let added_bytes = i64::try_from(stored_text.len()).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE deployments SET log_bytes = log_bytes + ?2 WHERE id = ?1",
+                params![dep_id_i64, added_bytes],
+            )
+            .context("increment deployment log_bytes")?;
+        }
         tx.commit().context("commit append_log_chunk")?;
         drop(conn);
         if inserted > 0 {
@@ -1000,39 +1039,20 @@ impl Store {
         let dep_id = u64_to_i64(deployment_id)?;
         let after = opt_u64_to_i64(after_seq)?;
         let conn = self.lock();
-        let chunks = if let Some(seq) = after {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT seq, text FROM deploy_log_chunks
-                     WHERE deployment_id = ?1 AND seq > ?2 ORDER BY seq ASC",
-                )
-                .context("prepare get_log_chunks_after")?;
-            let rows = stmt
-                .query_map(params![dep_id, seq], |row| {
-                    Ok((i64_to_u64(0, row.get(0)?)?, row.get::<_, String>(1)?))
-                })
-                .context("query get_log_chunks_after")?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .context("collect get_log_chunks_after")?;
-            drop(stmt);
-            rows
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT seq, text FROM deploy_log_chunks
-                     WHERE deployment_id = ?1 ORDER BY seq ASC",
-                )
-                .context("prepare get_log_chunks_after all")?;
-            let rows = stmt
-                .query_map(params![dep_id], |row| {
-                    Ok((i64_to_u64(0, row.get(0)?)?, row.get::<_, String>(1)?))
-                })
-                .context("query get_log_chunks_after all")?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .context("collect get_log_chunks_after all")?;
-            drop(stmt);
-            rows
-        };
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, text FROM deploy_log_chunks
+                 WHERE deployment_id = ?1 AND (?2 IS NULL OR seq > ?2) ORDER BY seq ASC",
+            )
+            .context("prepare get_log_chunks_after")?;
+        let chunks = stmt
+            .query_map(params![dep_id, after], |row| {
+                Ok((i64_to_u64(0, row.get(0)?)?, row.get::<_, String>(1)?))
+            })
+            .context("query get_log_chunks_after")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collect get_log_chunks_after")?;
+        drop(stmt);
         drop(conn);
         Ok(chunks)
     }

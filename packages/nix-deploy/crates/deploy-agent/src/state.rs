@@ -101,6 +101,13 @@ pub fn list_pending_reports(state_dir: &Path) -> Vec<PhaseReport> {
     reports
 }
 
+/// Read `<state_dir>/pending-reports/<id>.json` if present and valid.
+#[must_use]
+pub fn read_pending_report(state_dir: &Path, deployment_id: u64) -> Option<PhaseReport> {
+    let raw = std::fs::read(pending_report_path(state_dir, deployment_id)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
 /// Remove `<state_dir>/pending-reports/<id>.json` if present.
 pub fn remove_pending_report(state_dir: &Path, deployment_id: u64) {
     let _ = std::fs::remove_file(pending_report_path(state_dir, deployment_id));

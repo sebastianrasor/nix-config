@@ -6,9 +6,11 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use deploy_protocol::frames::{read_frame, write_frame};
-use deploy_protocol::{DeployPhase, LogChunk, PhaseReport, WorkerMessage, WorkerReply};
+use deploy_protocol::{
+    DeployPhase, LogChunk, PhaseReport, WorkerMessage, WorkerReply, is_safe_store_path,
+};
 use jiff::Timestamp;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -18,6 +20,12 @@ use crate::state::{find_previous_generation, read_system_link, write_pending_rep
 const REALISE_RETRIES: usize = 6;
 const REALISE_RETRY_DELAY: Duration = Duration::from_secs(5);
 const SWITCH_RETRY_DELAY: Duration = Duration::from_secs(15);
+const REALISE_TIMEOUT: Duration = Duration::from_mins(30);
+const SWITCH_ACTION_TIMEOUT: Duration = Duration::from_mins(10);
+const SET_PROFILE_TIMEOUT: Duration = Duration::from_secs(60);
+const DIFF_CLOSURES_TIMEOUT: Duration = Duration::from_secs(60);
+const UNIT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_DRAIN_AFTER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const VERIFY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const REPORT_RETRY_TIMEOUT: Duration = Duration::from_secs(45);
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,6 +35,8 @@ const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const LOG_BATCH_BYTES: usize = 4096;
 const MAX_LOG_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RETAINED_LOG_BYTES: usize = 64 * 1024;
+const LOG_RETAINED_TRUNCATION_MARKER: &str =
+    "\n... (log output truncated while daemon unreachable)\n";
 const LOG_CHANNEL_CAPACITY: usize = 256;
 const SYSTEM_PROFILE: &str = "/nix/var/nix/profiles/system";
 
@@ -95,7 +105,11 @@ pub trait SwitchOps: Send + Sync {
         inhibit_sleep: SleepInhibit,
     ) -> impl Future<Output = bool> + Send;
     fn set_profile(&self, store_path: &str) -> impl Future<Output = bool> + Send;
-    fn units_active(&self, units: &[String]) -> impl Future<Output = bool> + Send;
+    fn units_active(
+        &self,
+        units: &[String],
+        timeout: Duration,
+    ) -> impl Future<Output = bool> + Send;
     fn verify_connectivity(&self, timeout: Duration) -> impl Future<Output = bool> + Send;
     fn emit_phase(&self, report: &PhaseReport) -> impl Future<Output = ()> + Send;
     fn submit_final_report(&self, report: &PhaseReport) -> impl Future<Output = ()> + Send;
@@ -167,10 +181,17 @@ async fn verify_generation<O: SwitchOps>(cfg: &SwitchConfig, ops: &O) -> bool {
             return false;
         }
         let remaining = deadline.saturating_duration_since(now);
-        let units_ok = ops.units_active(&cfg.policy.critical_units).await;
+        let units_ok = ops
+            .units_active(
+                &cfg.policy.critical_units,
+                remaining.min(UNIT_CHECK_TIMEOUT),
+            )
+            .await;
+        let conn_remaining = deadline.saturating_duration_since(Instant::now());
         if units_ok
+            && !conn_remaining.is_zero()
             && ops
-                .verify_connectivity(remaining.min(Duration::from_secs(10)))
+                .verify_connectivity(conn_remaining.min(Duration::from_secs(10)))
                 .await
         {
             return true;
@@ -236,6 +257,10 @@ async fn execute_deploy<O: SwitchOps>(
     prev_system: Option<&str>,
     started_at: i64,
 ) -> (Option<String>, DeployPhase) {
+    if !is_safe_store_path(&cfg.store_path) {
+        tracing::error!(store_path = %cfg.store_path, "refusing unsafe store path");
+        return (None, DeployPhase::FailedSwitch);
+    }
     ops.emit_phase(&PhaseReport {
         deployment_id: cfg.deployment_id,
         store_path: cfg.store_path.clone(),
@@ -373,10 +398,13 @@ async fn run_rollback_capable_switch<O: SwitchOps>(
         DeployPhase::Succeeded
     } else {
         let phase = run_rollback(cfg, ops, prev_system, &cfg.store_path, started_at, diff).await;
-        if profile_updated && phase == DeployPhase::RolledBack {
-            if let Some(prev) = prev_system
-                && revert_profile_and_boot(ops, prev).await
-            {
+        if profile_updated {
+            // Always restore the system profile link if we mutated it, even when rollback `test` failed.
+            let reverted = match prev_system {
+                Some(prev) => revert_profile_and_boot(ops, prev).await,
+                None => false,
+            };
+            if phase == DeployPhase::RolledBack && reverted {
                 DeployPhase::RolledBack
             } else {
                 DeployPhase::FailedRollback
@@ -424,8 +452,9 @@ impl SystemSwitchOps {
         }
     }
 
-    async fn run_streamed(&self, mut cmd: Command, label: &str) -> bool {
-        cmd.stdin(Stdio::null())
+    async fn run_streamed(&self, mut cmd: Command, label: &str, timeout: Duration) -> bool {
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
@@ -443,12 +472,26 @@ impl SystemSwitchOps {
             .stderr
             .take()
             .map(|err| tokio::spawn(drain_stream(err, self.log_tx.clone())));
-        let status = child.wait().await;
-        if let Some(t) = out_task {
-            let _ = t.await;
-        }
-        if let Some(t) = err_task {
-            let _ = t.await;
+        let Ok(status) = tokio::time::timeout(timeout, child.wait()).await else {
+            self.emit_line(&format!("{label} timed out after {timeout:?}; killing"));
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            if let Some(t) = out_task {
+                t.abort();
+            }
+            if let Some(t) = err_task {
+                t.abort();
+            }
+            return false;
+        };
+        for task in [out_task, err_task].into_iter().flatten() {
+            let abort_handle = task.abort_handle();
+            if tokio::time::timeout(STREAM_DRAIN_AFTER_EXIT_TIMEOUT, task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
         }
         match status {
             Ok(s) => s.success(),
@@ -464,10 +507,7 @@ fn split_utf8_at(text: &str, max_bytes: usize) -> (&str, &str) {
     if text.len() <= max_bytes {
         return (text, "");
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let mut end = text.floor_char_boundary(max_bytes);
     if end == 0 {
         end = text.chars().next().map_or(0, char::len_utf8);
     }
@@ -477,21 +517,48 @@ fn split_utf8_at(text: &str, max_bytes: usize) -> (&str, &str) {
 async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<String>) {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
+    let mut pending = Vec::new();
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
+        match (&mut reader)
+            .take(MAX_LOG_CHUNK_BYTES as u64)
+            .read_until(b'\n', &mut buf)
+            .await
+        {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                let text = String::from_utf8_lossy(&buf);
-                let mut rest = text.as_ref();
-                while !rest.is_empty() {
-                    let (chunk, tail) = split_utf8_at(rest, MAX_LOG_CHUNK_BYTES);
-                    if tx.try_send(chunk.to_owned()).is_err() {
-                        tracing::debug!("dropping log chunk (channel full or closed)");
+                pending.extend_from_slice(&buf);
+                let ends_newline = buf.last() == Some(&b'\n');
+                let emit_len = if ends_newline {
+                    pending.len()
+                } else {
+                    match std::str::from_utf8(&pending) {
+                        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+                        Ok(_) | Err(_) => pending.len(),
                     }
-                    rest = tail;
+                };
+                if emit_len > 0 {
+                    let text = String::from_utf8_lossy(&pending[..emit_len]);
+                    let mut rest = text.as_ref();
+                    while !rest.is_empty() {
+                        let (chunk, tail) = split_utf8_at(rest, MAX_LOG_CHUNK_BYTES);
+                        if tx.try_send(chunk.to_owned()).is_err() {
+                            tracing::debug!("dropping log chunk (channel full or closed)");
+                        }
+                        rest = tail;
+                    }
+                    pending.drain(..emit_len);
                 }
             }
+        }
+    }
+    if !pending.is_empty() {
+        let text = String::from_utf8_lossy(&pending);
+        let mut rest = text.as_ref();
+        while !rest.is_empty() {
+            let (chunk, tail) = split_utf8_at(rest, MAX_LOG_CHUNK_BYTES);
+            let _ = tx.try_send(chunk.to_owned());
+            rest = tail;
         }
     }
 }
@@ -517,6 +584,7 @@ async fn send_worker_msg(
 async fn run_log_sender(socket: PathBuf, deployment_id: u64, mut rx: mpsc::Receiver<String>) {
     let mut seq = 0u64;
     let mut buf = String::new();
+    let mut truncated = false;
     let mut tick = tokio::time::interval(LOG_FLUSH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -524,14 +592,21 @@ async fn run_log_sender(socket: PathBuf, deployment_id: u64, mut rx: mpsc::Recei
         tokio::select! {
             maybe_line = rx.recv() => {
                 if let Some(line) = maybe_line {
-                    if !buf.is_empty() && buf.len() + line.len() > MAX_LOG_CHUNK_BYTES {
-                        let _ = flush_log_buf(&socket, deployment_id, &mut seq, &mut buf).await;
+                    if !buf.is_empty() && buf.len() + line.len() > MAX_LOG_CHUNK_BYTES
+                        && flush_log_buf(&socket, deployment_id, &mut seq, &mut buf).await
+                    {
+                        truncated = false;
                     }
                     if buf.len() + line.len() <= MAX_RETAINED_LOG_BYTES {
                         buf.push_str(&line);
+                    } else if !truncated {
+                        truncated = true;
+                        buf.push_str(LOG_RETAINED_TRUNCATION_MARKER);
                     }
-                    if buf.len() >= LOG_BATCH_BYTES {
-                        let _ = flush_log_buf(&socket, deployment_id, &mut seq, &mut buf).await;
+                    if buf.len() >= LOG_BATCH_BYTES
+                        && flush_log_buf(&socket, deployment_id, &mut seq, &mut buf).await
+                    {
+                        truncated = false;
                     }
                 } else {
                     for attempt in 0..PHASE_RETRY_ATTEMPTS {
@@ -546,8 +621,10 @@ async fn run_log_sender(socket: PathBuf, deployment_id: u64, mut rx: mpsc::Recei
                 }
             }
             _ = tick.tick() => {
-                if !buf.is_empty() {
-                    let _ = flush_log_buf(&socket, deployment_id, &mut seq, &mut buf).await;
+                if !buf.is_empty()
+                    && flush_log_buf(&socket, deployment_id, &mut seq, &mut buf).await
+                {
+                    truncated = false;
                 }
             }
         }
@@ -563,10 +640,10 @@ async fn flush_log_buf(socket: &Path, deployment_id: u64, seq: &mut u64, buf: &m
             text: head.to_owned(),
         });
         let rest = tail.to_owned();
-        if send_worker_msg(socket, &msg, WORKER_RPC_TIMEOUT)
-            .await
-            .is_some()
-        {
+        if matches!(
+            send_worker_msg(socket, &msg, WORKER_RPC_TIMEOUT).await,
+            Some(WorkerReply::Ok | WorkerReply::Acked)
+        ) {
             *seq += 1;
             *buf = rest;
         } else {
@@ -610,7 +687,11 @@ impl SwitchOps for SystemSwitchOps {
     }
 
     async fn realise(&self, cfg: &SwitchConfig) -> bool {
-        let mut args = vec!["--realise", cfg.store_path.as_str()];
+        if !is_safe_store_path(&cfg.store_path) {
+            self.emit_line(&format!("refusing unsafe store path {:?}", cfg.store_path));
+            return false;
+        }
+        let mut args = vec!["--realise"];
         let substituters;
         if cfg.policy.role == HostRole::Agent
             && let Some(proxy_url) = cfg.cache_proxy_url.as_deref()
@@ -621,8 +702,11 @@ impl SwitchOps for SystemSwitchOps {
             );
             args.extend(["--option", "substituters", substituters.as_str()]);
         }
+        args.extend(["--", cfg.store_path.as_str()]);
         let cmd = maybe_inhibit("nix-store", &args, cfg.policy.inhibit_sleep);
-        let ok = self.run_streamed(cmd, "nix-store --realise").await;
+        let ok = self
+            .run_streamed(cmd, "nix-store --realise", REALISE_TIMEOUT)
+            .await;
         if !ok {
             self.emit_line("nix-store --realise failed; retrying if attempts remain...");
         }
@@ -630,19 +714,25 @@ impl SwitchOps for SystemSwitchOps {
     }
 
     async fn diff_closures(&self, prev: &str, next: &str) -> Option<String> {
-        let out = Command::new("nix")
-            .args([
-                "--extra-experimental-features",
-                "nix-command",
-                "store",
-                "diff-closures",
-                prev,
-                next,
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+        if !is_safe_store_path(prev) || !is_safe_store_path(next) {
+            return None;
+        }
+        let mut cmd = Command::new("nix");
+        cmd.args([
+            "--extra-experimental-features",
+            "nix-command",
+            "store",
+            "diff-closures",
+            "--",
+            prev,
+            next,
+        ])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+        let out = tokio::time::timeout(DIFF_CLOSURES_TIMEOUT, cmd.output())
             .await
+            .ok()?
             .ok()?;
         out.status
             .success()
@@ -655,27 +745,48 @@ impl SwitchOps for SystemSwitchOps {
         action: SwitchAction,
         inhibit_sleep: SleepInhibit,
     ) -> bool {
+        if !is_safe_store_path(store_path) {
+            self.emit_line(&format!("refusing unsafe store path {store_path:?}"));
+            return false;
+        }
         let bin = format!("{store_path}/bin/switch-to-configuration");
         let cmd = maybe_inhibit(&bin, &[action.as_str()], inhibit_sleep);
-        self.run_streamed(cmd, &format!("switch-to-configuration {}", action.as_str()))
-            .await
+        self.run_streamed(
+            cmd,
+            &format!("switch-to-configuration {}", action.as_str()),
+            SWITCH_ACTION_TIMEOUT,
+        )
+        .await
     }
 
     async fn set_profile(&self, store_path: &str) -> bool {
+        if !is_safe_store_path(store_path) {
+            self.emit_line(&format!("refusing unsafe store path {store_path:?}"));
+            return false;
+        }
         let mut cmd = Command::new("nix-env");
-        cmd.args(["-p", SYSTEM_PROFILE, "--set", store_path]);
-        self.run_streamed(cmd, "nix-env --set").await
+        cmd.args(["-p", SYSTEM_PROFILE, "--set", "--", store_path]);
+        self.run_streamed(cmd, "nix-env --set", SET_PROFILE_TIMEOUT)
+            .await
     }
 
-    async fn units_active(&self, units: &[String]) -> bool {
+    async fn units_active(&self, units: &[String], timeout: Duration) -> bool {
+        if timeout.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
         for unit in units {
-            let Ok(out) = Command::new("systemctl")
-                .args(["is-active", unit])
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let mut cmd = Command::new("systemctl");
+            cmd.args(["is-active", "--", unit])
+                .kill_on_drop(true)
                 .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .await
-            else {
+                .stderr(Stdio::null());
+            let Ok(Ok(out)) = tokio::time::timeout(remaining, cmd.output()).await else {
+                self.emit_line(&format!("timed out or failed checking unit {unit}"));
                 return false;
             };
             if String::from_utf8_lossy(&out.stdout).trim() != "active" {
@@ -742,5 +853,86 @@ impl SwitchOps for SystemSwitchOps {
 
     async fn sleep(&self, dur: Duration) {
         tokio::time::sleep(dur).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn split_utf8_at_handles_multibyte_boundaries() {
+        let (head, tail) = split_utf8_at("éé", 3);
+        assert_eq!(head, "é");
+        assert_eq!(tail, "é");
+
+        let (head, tail) = split_utf8_at("é", 1);
+        assert_eq!(head, "é");
+        assert_eq!(tail, "");
+    }
+
+    #[tokio::test]
+    async fn drain_stream_caps_long_lines_and_preserves_utf8() {
+        let long = format!("{}{}\n", "a".repeat(MAX_LOG_CHUNK_BYTES - 1), "éé");
+        let (tx, mut rx) = mpsc::channel(16);
+        drain_stream(std::io::Cursor::new(long.into_bytes()), tx).await;
+
+        let mut combined = String::new();
+        let mut count = 0usize;
+        while let Ok(chunk) = rx.try_recv() {
+            assert!(chunk.len() <= MAX_LOG_CHUNK_BYTES);
+            combined.push_str(&chunk);
+            count += 1;
+        }
+        assert!(count >= 2);
+        assert!(combined.ends_with("éé\n"));
+        assert_eq!(combined.len(), MAX_LOG_CHUNK_BYTES - 1 + "éé\n".len());
+    }
+
+    #[tokio::test]
+    async fn run_log_sender_retains_on_dropped_and_marks_truncation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock = tmp.path().join("worker.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec_c = std::sync::Arc::clone(&received);
+        let server = tokio::spawn(async move {
+            let mut dropped_once = false;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Ok(Some(msg)) = read_frame::<_, WorkerMessage>(&mut stream).await else {
+                    continue;
+                };
+                if let WorkerMessage::LogChunk(chunk) = msg {
+                    if dropped_once {
+                        rec_c.lock().expect("lock").push(chunk.text);
+                        let _ = write_frame(&mut stream, &WorkerReply::Ok).await;
+                    } else {
+                        dropped_once = true;
+                        let _ = write_frame(&mut stream, &WorkerReply::Dropped).await;
+                    }
+                }
+            }
+        });
+
+        let (tx, rx) = mpsc::channel(16);
+        let sender = tokio::spawn(run_log_sender(sock, 1, rx));
+        tx.send("hello ".to_owned()).await.expect("send1");
+        tx.send("world\n".to_owned()).await.expect("send2");
+        // Overflow retained buffer while daemon is rejecting/dropping chunks.
+        tx.send("x".repeat(MAX_RETAINED_LOG_BYTES + 10))
+            .await
+            .expect("send overflow");
+        drop(tx);
+        sender.await.expect("sender finished");
+        server.abort();
+
+        let joined = received.lock().expect("lock").join("");
+        assert!(joined.contains("hello world\n"), "got {joined:?}");
+        assert!(
+            joined.contains("truncated while daemon unreachable"),
+            "got {joined:?}"
+        );
     }
 }

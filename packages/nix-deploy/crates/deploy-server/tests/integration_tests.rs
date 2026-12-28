@@ -18,8 +18,9 @@ use deploy_protocol::{
 };
 use deploy_server::control_socket::start_control_socket;
 use deploy_server::format::{
-    HostBuild, MAX_CHECK_OUTPUT_TEXT_CHARS, build_runlog_url, extract_flake_rev,
-    extract_host_builds, format_check_output, format_queued_check_output, safe_http_url,
+    HostBuild, MAX_CHECK_OUTPUT_TEXT_CHARS, ReadBodyError, build_runlog_url, diff_hash,
+    extract_flake_rev, extract_flake_rev_for_repo, extract_host_builds, format_check_output,
+    format_queued_check_output, read_bounded_http_body, safe_http_url,
 };
 use deploy_server::github::{
     CreateCheckRun, CreateDeployment, CreateDeploymentStatus, GitHubApi, GitHubClient, GitHubError,
@@ -30,10 +31,10 @@ use deploy_server::github_sync::{
     timeout_deployment,
 };
 use deploy_server::iroh_hub::run_iroh_hub;
-use deploy_server::log_server::{render_deploy_log_html, render_index_html, start_log_server};
+use deploy_server::log_server::{render_deploy_log_html, start_log_server, try_render_index_html};
 use deploy_server::notify::{
     CommitVerifier, HydraFetcher, MAX_HYDRA_JSON_BYTES, NotifyConfig, NotifyError, NotifyInput,
-    read_bounded_hydra_json_file, run_notify, verify_commit_signature,
+    is_valid_repo, read_bounded_hydra_json_file, run_notify, verify_commit_signature,
 };
 use deploy_server::orchestrator::{BatchContext, Orchestrator};
 use deploy_server::store::{
@@ -922,11 +923,16 @@ async fn log_server_html_escaping_refresh_and_control_socket() {
         )
         .expect("phase");
     let cur = store.get_deployment(dep.id).expect("get").expect("some");
-    let html = render_deploy_log_html(&cur, "<img src=x onerror=alert(1)>");
+    let html = render_deploy_log_html(&cur, "<img src=x onerror=alert(1)>").expect("render html");
     assert!(html.contains("http-equiv=\"refresh\""));
     assert!(!html.contains("<script>"));
     assert!(!html.contains("<img src=x"));
-    assert!(render_index_html(&orch).await.contains("sakura"));
+    assert!(
+        try_render_index_html(&orch)
+            .await
+            .expect("render index")
+            .contains("sakura")
+    );
 
     let shutdown = CancellationToken::new();
     let server = start_log_server("127.0.0.1:0", orch.clone(), shutdown.clone())
@@ -1079,15 +1085,19 @@ async fn log_server_status_json_and_method_restriction() {
         header_value(&head_resp, "content-type"),
         Some("application/json; charset=utf-8")
     );
+    let head_len = header_value(&head_resp, "content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .expect("HEAD must include Content-Length");
+    assert!(head_len > 0);
     assert!(head_resp.bytes().await.expect("head body").is_empty());
 
-    let post_status = client
+    let post_resp = client
         .post(format!("{base}/status.json"))
         .send()
         .await
-        .expect("post status.json")
-        .status();
-    assert_eq!(post_status, StatusCode::METHOD_NOT_ALLOWED);
+        .expect("post status.json");
+    assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(header_value(&post_resp, "allow"), Some("GET, HEAD"));
 
     shutdown.cancel();
     let _ = server.task.await;
@@ -2162,4 +2172,528 @@ fn bounded_hydra_json_reader_enforces_limit() {
         read_bounded_hydra_json_file(&big_path),
         Err(NotifyError::ReadHydraJson { .. })
     ));
+}
+
+#[tokio::test]
+async fn terminal_phase_update_redispatches_newer_queued_deploy() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["nephele"]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let _ = orch
+        .sessions
+        .register("nephele", tx, PathKind::Direct)
+        .await;
+
+    let first = store
+        .create_deployment(&NewDeployment {
+            host: "nephele".to_owned(),
+            rev: None,
+            store_path: "/nix/store/11111111111111111111111111111111-first".to_owned(),
+            build_id: Some(1),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 10,
+            force: false,
+            initial_phase: DeployPhase::Switching,
+            is_rollback: false,
+        })
+        .expect("first");
+    let second = store
+        .create_deployment(&NewDeployment {
+            host: "nephele".to_owned(),
+            rev: None,
+            store_path: "/nix/store/22222222222222222222222222222222-second".to_owned(),
+            build_id: Some(2),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 11,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("second");
+
+    orch.handle_phase_update(
+        "nephele",
+        &PhaseReport {
+            deployment_id: first.id,
+            store_path: first.store_path.clone(),
+            previous_path: None,
+            phase: DeployPhase::Succeeded,
+            started_at: 10,
+            finished_at: Some(15),
+            diff: None,
+        },
+    )
+    .await
+    .expect("complete first");
+
+    let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("redispatch")
+        .expect("some");
+    assert!(matches!(
+        msg,
+        deploy_protocol::ServerMessage::Deploy(cmd) if cmd.deployment_id == second.id
+    ));
+}
+
+#[tokio::test]
+async fn pending_report_before_hello_prevents_double_rollback() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["azalea"]);
+    let rb = orch.rollback_host("azalea").await.expect("rollback");
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let (conn_id, _cancel) = orch.sessions.register("azalea", tx, PathKind::Direct).await;
+
+    orch.handle_phase_update(
+        "azalea",
+        &PhaseReport {
+            deployment_id: rb.id,
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-prev".to_owned(),
+            previous_path: Some("/nix/store/99999999999999999999999999999999-cur".to_owned()),
+            phase: DeployPhase::RolledBack,
+            started_at: 10,
+            finished_at: Some(20),
+            diff: None,
+        },
+    )
+    .await
+    .expect("pending report");
+
+    let reply = orch
+        .handle_hello("azalea", conn_id, None, None, None, PathKind::Direct)
+        .await
+        .expect("hello");
+    assert_eq!(reply, None);
+}
+
+#[tokio::test]
+async fn supersede_and_timeout_cover_waiting_for_peers() {
+    let store = Store::open_in_memory().expect("store");
+    let gh = FakeGitHub::default();
+    let cfg = GitHubSyncConfig {
+        repo: "owner/repo".to_owned(),
+        deploy_logs_url: Some("https://deploy-logs.example.test".to_owned()),
+        queued_timeout_secs: 60,
+    };
+    let waiting = store
+        .create_deployment(&NewDeployment {
+            host: "carbon".to_owned(),
+            rev: Some("a".repeat(40)),
+            store_path: "/nix/store/11111111111111111111111111111111-carbon".to_owned(),
+            build_id: Some(1),
+            req_build_id: Some(1),
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 100,
+            force: false,
+            initial_phase: DeployPhase::WaitingForPeers,
+            is_rollback: false,
+        })
+        .expect("waiting");
+    create_queued_on_github(&gh, &store, &cfg.repo, waiting.id).await;
+    let candidates = store.list_timeout_candidates(200, 60).expect("candidates");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, waiting.id);
+
+    supersede_queued(&gh, &store, &cfg.repo, waiting.id, "bbbbbbbb", 110).await;
+    assert!(
+        store
+            .get_deployment(waiting.id)
+            .expect("get")
+            .expect("some")
+            .superseded
+    );
+    assert_eq!(
+        store.list_timeout_candidates(200, 60).expect("candidates"),
+        Vec::<DeploymentRecord>::new()
+    );
+
+    let waiting2 = store
+        .create_deployment(&NewDeployment {
+            host: "nephele".to_owned(),
+            rev: Some("b".repeat(40)),
+            store_path: "/nix/store/22222222222222222222222222222222-nephele".to_owned(),
+            build_id: Some(2),
+            req_build_id: Some(2),
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 100,
+            force: false,
+            initial_phase: DeployPhase::WaitingForPeers,
+            is_rollback: false,
+        })
+        .expect("waiting2");
+    create_queued_on_github(&gh, &store, &cfg.repo, waiting2.id).await;
+    timeout_deployment(&gh, &store, &cfg, waiting2.id, 200).await;
+    assert!(
+        store
+            .get_deployment(waiting2.id)
+            .expect("get")
+            .expect("some")
+            .is_timed_out()
+    );
+}
+
+#[test]
+fn store_guards_stale_succeeded_and_phase_regression() {
+    let store = Store::open_in_memory().expect("store");
+    let d1 = store
+        .create_deployment(&NewDeployment {
+            host: "dahlia".to_owned(),
+            rev: None,
+            store_path: "/nix/store/11111111111111111111111111111111-d1".to_owned(),
+            build_id: Some(1),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 10,
+            force: false,
+            initial_phase: DeployPhase::Committing,
+            is_rollback: false,
+        })
+        .expect("d1");
+    let d2 = store
+        .create_deployment(&NewDeployment {
+            host: "dahlia".to_owned(),
+            rev: None,
+            store_path: "/nix/store/22222222222222222222222222222222-d2".to_owned(),
+            build_id: Some(2),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 11,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("d2");
+
+    // Delayed non-terminal regression (Realising after Committing) is ignored.
+    let regressed = store
+        .update_phase(
+            d1.id,
+            "dahlia",
+            &PhaseUpdate {
+                phase: DeployPhase::Realising,
+                previous_path: None,
+                started_at: Some(9),
+                finished_at: None,
+                diff: None,
+                now: 12,
+            },
+        )
+        .expect("regress");
+    assert!(matches!(
+        regressed,
+        PhaseUpdateOutcome::Updated(rec) if rec.phase == DeployPhase::Committing
+    ));
+
+    // Stale Succeeded on d1 must not overwrite hosts.current_system once d2 is latest.
+    store
+        .update_phase(
+            d2.id,
+            "dahlia",
+            &PhaseUpdate {
+                phase: DeployPhase::Succeeded,
+                previous_path: None,
+                started_at: Some(11),
+                finished_at: Some(12),
+                diff: None,
+                now: 12,
+            },
+        )
+        .expect("d2 succeeded");
+    store
+        .update_phase(
+            d1.id,
+            "dahlia",
+            &PhaseUpdate {
+                phase: DeployPhase::Succeeded,
+                previous_path: None,
+                started_at: Some(10),
+                finished_at: Some(13),
+                diff: None,
+                now: 13,
+            },
+        )
+        .expect("d1 late succeeded");
+    let hosts = store.list_hosts(&[]).expect("hosts");
+    assert_eq!(
+        hosts[0].current_system.as_deref(),
+        Some(d2.store_path.as_str())
+    );
+}
+
+#[tokio::test]
+async fn dispatch_batch_skips_unallowlisted_hosts() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["nephele"]);
+    let builds = [
+        HostBuild {
+            host: "rogue".to_owned(),
+            build_id: 1,
+            store_path: "/nix/store/11111111111111111111111111111111-rogue".to_owned(),
+        },
+        HostBuild {
+            host: "nephele".to_owned(),
+            build_id: 2,
+            store_path: "/nix/store/22222222222222222222222222222222-nephele".to_owned(),
+        },
+    ];
+    let ctx = BatchContext {
+        rev: "a".repeat(40),
+        req_build_id: 1,
+        runlog_uuid: None,
+        log_url: "https://hydra.example.test/build/1".to_owned(),
+        hydra_web_base: "https://hydra.example.test".to_owned(),
+    };
+    orch.dispatch_batch(&builds, &ctx, &|_| {})
+        .await
+        .expect("dispatch");
+    let recent = store.recent_deployments(10).expect("recent");
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].host, "nephele");
+}
+
+#[tokio::test]
+async fn github_sync_resets_waiting_for_peers_back_to_queued() {
+    let store = Store::open_in_memory().expect("store");
+    let gh = FakeGitHub::default();
+    let cfg = GitHubSyncConfig {
+        repo: "owner/repo".to_owned(),
+        deploy_logs_url: Some("https://deploy-logs.example.test".to_owned()),
+        queued_timeout_secs: 900,
+    };
+    let dep = store
+        .create_deployment(&NewDeployment {
+            host: "carbon".to_owned(),
+            rev: Some("a".repeat(40)),
+            store_path: "/nix/store/11111111111111111111111111111111-carbon".to_owned(),
+            build_id: Some(1),
+            req_build_id: Some(1),
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 100,
+            force: false,
+            initial_phase: DeployPhase::WaitingForPeers,
+            is_rollback: false,
+        })
+        .expect("dep");
+    let fps = AsyncMutex::new(BTreeMap::new());
+    create_queued_on_github(&gh, &store, &cfg.repo, dep.id).await;
+    sync_deployment_phase(&gh, &store, &cfg, &fps, dep.id, 101).await;
+    assert!(store.reset_waiting_to_queued(dep.id, 102).expect("reset"));
+    sync_deployment_phase(&gh, &store, &cfg, &fps, dep.id, 102).await;
+
+    let updated = store.get_deployment(dep.id).expect("get").expect("some");
+    let gh_id = updated.effective_gh_deployment_id().expect("gh id");
+    let st = gh.state.lock().expect("lock");
+    assert_eq!(st.latest_status[&gh_id].0, "queued");
+    assert_eq!(
+        st.check_runs.last().map(|(_, s, _)| s.as_str()),
+        Some("updated")
+    );
+}
+
+#[test]
+fn diff_hash_repo_validation_and_flake_rev_matching() {
+    assert_ne!(diff_hash(None), diff_hash(Some("")));
+    assert!(is_valid_repo("sebastianrasor/nix-config"));
+    assert!(!is_valid_repo("owner/repo/extra"));
+    assert!(!is_valid_repo("../evil"));
+    assert!(!is_valid_repo("-owner/repo"));
+
+    let sha = "abcdef01".repeat(5);
+    assert_eq!(
+        extract_flake_rev_for_repo(&format!("github:owner/repo/{sha}"), "owner/repo"),
+        Some(sha.clone())
+    );
+    assert_eq!(
+        extract_flake_rev_for_repo(&format!("github:other/repo/{sha}"), "owner/repo"),
+        None
+    );
+    assert_eq!(
+        extract_flake_rev_for_repo(
+            &format!("git+https://github.com/owner/repo.git?ref=main&rev={sha}"),
+            "owner/repo"
+        ),
+        Some(sha)
+    );
+}
+
+#[tokio::test]
+async fn read_bounded_http_body_enforces_limit() {
+    let app = Router::new().route("/big", get(|| async { "0123456789abcdef" }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop = CancellationToken::new();
+    let stop_c = stop.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(stop_c.cancelled_owned())
+            .await;
+    });
+    let resp = reqwest::get(format!("http://{addr}/big"))
+        .await
+        .expect("get");
+    assert!(matches!(
+        read_bounded_http_body(resp, 8).await,
+        Err(ReadBodyError::TooLarge { max_bytes: 8 })
+    ));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn github_client_retries_http_date_and_403_secondary_rate_limit() {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+
+    install_ring();
+    let stop = CancellationToken::new();
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits_c = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/repos/o/r/deployments/7/statuses",
+        get(move || {
+            let n = {
+                let mut c = hits_c.lock().expect("lock");
+                *c += 1;
+                *c
+            };
+            async move {
+                match n {
+                    1 => {
+                        let mut resp =
+                            (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+                        // Past HTTP-date parses via RFC 2822 and clamps to 0s wait.
+                        resp.headers_mut().insert(
+                            header::RETRY_AFTER,
+                            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+                        );
+                        resp
+                    }
+                    2 => (
+                        StatusCode::FORBIDDEN,
+                        "You have exceeded a secondary rate limit",
+                    )
+                        .into_response(),
+                    _ => (
+                        StatusCode::OK,
+                        r#"[{"id":1,"state":"queued","description":"ok"}]"#,
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop_c = stop.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(stop_c.cancelled_owned())
+            .await;
+    });
+    let client = GitHubClient::new(
+        CountingTokenSource {
+            calls: Arc::new(Mutex::new(0)),
+        },
+        &format!("http://{addr}"),
+    )
+    .expect("client")
+    .with_backoff([Duration::from_millis(1), Duration::from_millis(1)]);
+    let (state, _) = client
+        .get_latest_deployment_status("o/r", 7)
+        .await
+        .expect("retries should succeed");
+    assert_eq!(state.as_deref(), Some("queued"));
+    assert_eq!(*hits.lock().expect("lock"), 3);
+    stop.cancel();
+}
+
+#[test]
+fn store_migrates_legacy_schema_and_backfills_log_bytes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("legacy.db");
+    // Seed a legacy schema lacking `deployments.log_bytes`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open legacy db");
+        conn.execute_batch(
+            "CREATE TABLE hosts (
+                host TEXT PRIMARY KEY,
+                current_system TEXT,
+                booted_system TEXT,
+                desired_store_path TEXT,
+                latest_deployment_id INTEGER,
+                path_kind TEXT NOT NULL DEFAULT 'unknown',
+                last_seen_at INTEGER
+            );
+            CREATE TABLE deployments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                host TEXT NOT NULL,
+                rev TEXT,
+                store_path TEXT NOT NULL,
+                previous_path TEXT,
+                build_id INTEGER,
+                req_build_id INTEGER,
+                runlog_uuid TEXT,
+                log_url TEXT,
+                environment_url TEXT,
+                gh_deployment_id INTEGER,
+                gh_active_deployment_id INTEGER,
+                check_run_id INTEGER,
+                check_run_completed INTEGER NOT NULL DEFAULT 0,
+                last_check_key TEXT,
+                phase TEXT NOT NULL,
+                queued_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                timed_out INTEGER NOT NULL DEFAULT 0,
+                diff TEXT,
+                force INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE deploy_log_chunks (
+                deployment_id INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                PRIMARY KEY (deployment_id, seq)
+            );
+            INSERT INTO deployments (host, store_path, phase, queued_at, updated_at)
+            VALUES ('azalea', '/nix/store/11111111111111111111111111111111-sys', 'queued', 1, 1);",
+        )
+        .expect("seed legacy schema");
+        let existing = "a".repeat(MAX_LOG_BYTES_PER_DEPLOYMENT);
+        conn.execute(
+            "INSERT INTO deploy_log_chunks (deployment_id, seq, text) VALUES (1, 0, ?1)",
+            rusqlite::params![existing],
+        )
+        .expect("seed legacy chunk");
+    }
+
+    let store = Store::open(&db_path).expect("migrate legacy db");
+    let res = store
+        .append_log_chunk(1, "azalea", 1, "overflow\n")
+        .expect("append overflow");
+    assert!(matches!(
+        res,
+        LogAppendOutcome::Inserted { text, .. } if text.contains("truncated at 4 MiB limit")
+    ));
+    assert_eq!(
+        store
+            .append_log_chunk(1, "azalea", 2, "dropped\n")
+            .expect("append dropped"),
+        LogAppendOutcome::Ignored
+    );
 }

@@ -12,11 +12,13 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::format::{
-    CheckOutput, deserialize_opt_u64, non_empty, safe_http_url, truncate_description,
+    CheckOutput, deserialize_opt_u64, non_empty, read_bounded_http_body, safe_http_url,
+    truncate_description,
 };
 
 const TRANSIENT_HTTP_STATUSES: [u16; 4] = [500, 502, 503, 504];
 const TOKEN_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4_096;
 const MAX_STDERR_BYTES: usize = 512;
 const MAX_RETRY_AFTER_SECS: u64 = 10;
@@ -252,14 +254,52 @@ impl<T: TokenSource> GitHubClient<T> {
         String::from_utf8_lossy(&buf).trim().to_owned()
     }
 
-    fn retry_after_delay(headers: &reqwest::header::HeaderMap, fallback: Duration) -> Duration {
-        headers
+    fn retry_after_delay(
+        headers: &reqwest::header::HeaderMap,
+        fallback: Duration,
+    ) -> Option<Duration> {
+        if let Some(raw) = headers
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map_or(fallback, |secs| {
-                Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS))
-            })
+            .map(str::trim)
+        {
+            if let Ok(secs) = raw.parse::<u64>() {
+                return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+            }
+            if let Ok(ts) = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(raw) {
+                let delta = ts.duration_since(jiff::Timestamp::now());
+                let secs = delta.as_secs().max(0).cast_unsigned();
+                return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+            }
+            return Some(fallback);
+        }
+        if let Some(reset_secs) = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            let now = jiff::Timestamp::now().as_second();
+            let secs = reset_secs.saturating_sub(now).max(0).cast_unsigned();
+            return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+        }
+        None
+    }
+
+    fn is_secondary_rate_limit(headers: &reqwest::header::HeaderMap, detail: &str) -> bool {
+        if headers.contains_key(reqwest::header::RETRY_AFTER) {
+            return true;
+        }
+        if headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "0")
+        {
+            return true;
+        }
+        let lower = detail.to_ascii_lowercase();
+        lower.contains("secondary rate limit")
+            || lower.contains("rate limit exceeded")
+            || lower.contains("abuse detection")
     }
 
     async fn request_bytes<B: Serialize + Sync>(
@@ -298,20 +338,46 @@ impl<T: TokenSource> GitHubClient<T> {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
-                        return Ok(resp.bytes().await?.to_vec());
+                        return read_bounded_http_body(resp, MAX_RESPONSE_BODY_BYTES)
+                            .await
+                            .map_err(|err| match err {
+                                crate::format::ReadBodyError::Http(http_err) => {
+                                    GitHubError::Http(http_err)
+                                }
+                                crate::format::ReadBodyError::TooLarge { max_bytes } => {
+                                    GitHubError::InvalidResponse(format!(
+                                        "GitHub API response exceeded {max_bytes} byte limit"
+                                    ))
+                                }
+                            });
                     }
                     if status == StatusCode::UNAUTHORIZED && !refreshed {
                         refreshed = true;
                         token = self.refresh_if_stale(&token).await?;
                         continue;
                     }
-                    let retry_after = (status == StatusCode::TOO_MANY_REQUESTS
-                        && attempt < self.backoff.len())
-                    .then(|| Self::retry_after_delay(resp.headers(), self.backoff[attempt]));
+                    let fallback_delay = self
+                        .backoff
+                        .get(attempt)
+                        .copied()
+                        .unwrap_or(self.backoff[self.backoff.len() - 1]);
+                    let retry_after_hdr = Self::retry_after_delay(resp.headers(), fallback_delay);
+                    let has_rate_limit_hdr =
+                        resp.headers().contains_key(reqwest::header::RETRY_AFTER)
+                            || resp
+                                .headers()
+                                .get("x-ratelimit-remaining")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.trim() == "0");
                     let code = status.as_u16();
+                    let headers_snapshot = resp.headers().clone();
                     let detail = Self::read_error_body(resp).await;
-                    if let Some(wait) = retry_after {
-                        wait
+                    let is_rate_limited = status == StatusCode::TOO_MANY_REQUESTS
+                        || (status == StatusCode::FORBIDDEN
+                            && (has_rate_limit_hdr
+                                || Self::is_secondary_rate_limit(&headers_snapshot, &detail)));
+                    if is_rate_limited && attempt < self.backoff.len() {
+                        retry_after_hdr.unwrap_or(self.backoff[attempt])
                     } else if is_idempotent
                         && TRANSIENT_HTTP_STATUSES.contains(&code)
                         && attempt < self.backoff.len()

@@ -217,7 +217,7 @@ impl<G: GitHubApi> GitHubSync<G> {
     }
 }
 
-fn save_meta(store: &Store, dep: &DeploymentRecord) -> anyhow::Result<()> {
+async fn save_meta(store: &Store, dep: &DeploymentRecord) -> anyhow::Result<()> {
     let meta = GitHubMetaUpdate {
         gh_deployment_id: dep.gh_deployment_id,
         gh_active_deployment_id: dep.gh_active_deployment_id,
@@ -225,7 +225,10 @@ fn save_meta(store: &Store, dep: &DeploymentRecord) -> anyhow::Result<()> {
         check_run_completed: dep.check_run_completed,
         last_check_key: dep.last_check_key.clone(),
     };
-    let res = store.update_github_meta(dep.id, &meta);
+    let dep_id = dep.id;
+    let res = store
+        .run(move |s| s.update_github_meta(dep_id, &meta))
+        .await;
     if let Err(err) = &res {
         tracing::warn!(deployment_id = dep.id, error = %format!("{err:#}"), "failed to save GitHub meta");
     }
@@ -257,14 +260,21 @@ pub async fn supersede_queued<G: GitHubApi>(
     new_rev: &str,
     now_secs: i64,
 ) {
-    let Ok(Some(mut prev)) = store.get_deployment(prev_id) else {
+    let Ok(Some(mut prev)) = store.run(move |s| s.get_deployment(prev_id)).await else {
         return;
     };
-    if prev.phase != DeployPhase::Queued || prev.superseded {
+    if !matches!(
+        prev.phase,
+        DeployPhase::Queued | DeployPhase::WaitingForPeers
+    ) || prev.superseded
+    {
         return;
     }
     let Some(gh_dep_id) = prev.effective_gh_deployment_id() else {
-        if let Err(err) = store.mark_superseded(prev_id, now_secs) {
+        if let Err(err) = store
+            .run(move |s| s.mark_superseded(prev_id, now_secs))
+            .await
+        {
             tracing::warn!(prev_id, error = %format!("{err:#}"), "failed to mark uncreated deployment superseded");
         }
         return;
@@ -319,9 +329,12 @@ pub async fn supersede_queued<G: GitHubApi>(
         }
         prev.check_run_completed = true;
         prev.last_check_key = Some("superseded".to_owned());
-        let _ = save_meta(store, &prev);
+        let _ = save_meta(store, &prev).await;
     }
-    if let Err(err) = store.mark_superseded(prev_id, now_secs) {
+    if let Err(err) = store
+        .run(move |s| s.mark_superseded(prev_id, now_secs))
+        .await
+    {
         tracing::warn!(prev_id, error = %format!("{err:#}"), "failed to persist superseded flag");
     }
 }
@@ -333,10 +346,16 @@ pub async fn create_queued_on_github<G: GitHubApi>(
     repo: &str,
     deployment_id: u64,
 ) {
-    let Ok(Some(mut dep)) = store.get_deployment(deployment_id) else {
+    let Ok(Some(mut dep)) = store.run(move |s| s.get_deployment(deployment_id)).await else {
         return;
     };
-    if dep.gh_deployment_id.is_some() || (dep.superseded && dep.phase == DeployPhase::Queued) {
+    if dep.gh_deployment_id.is_some()
+        || (dep.superseded
+            && matches!(
+                dep.phase,
+                DeployPhase::Queued | DeployPhase::WaitingForPeers
+            ))
+    {
         return;
     }
     let rev = dep.rev.as_deref().unwrap_or("");
@@ -360,7 +379,7 @@ pub async fn create_queued_on_github<G: GitHubApi>(
     };
     dep.gh_deployment_id = Some(gh_dep_id);
     dep.gh_active_deployment_id = Some(gh_dep_id);
-    let _ = save_meta(store, &dep);
+    let _ = save_meta(store, &dep).await;
 
     let desc = format_status_description(&dep);
     if let Err(err) = gh
@@ -403,7 +422,7 @@ pub async fn create_queued_on_github<G: GitHubApi>(
             Ok(check_id) => {
                 dep.check_run_id = Some(check_id);
                 dep.last_check_key = Some("queued".to_owned());
-                let _ = save_meta(store, &dep);
+                let _ = save_meta(store, &dep).await;
             }
             Err(err) => {
                 tracing::warn!(host = %dep.host, error = %err, "failed to create queued check run");
@@ -421,10 +440,12 @@ pub async fn sync_deployment_phase<G: GitHubApi>(
     deployment_id: u64,
     now_secs: i64,
 ) {
-    let Ok(Some(mut dep)) = store.get_deployment(deployment_id) else {
+    let Ok(Some(mut dep)) = store.run(move |s| s.get_deployment(deployment_id)).await else {
         return;
     };
-    if dep.phase == DeployPhase::Queued {
+    if dep.phase == DeployPhase::Queued
+        && (dep.gh_deployment_id.is_none() || dep.is_timed_out() || dep.superseded)
+    {
         return;
     }
     let fp = deployment_fingerprint(&dep);
@@ -433,7 +454,7 @@ pub async fn sync_deployment_phase<G: GitHubApi>(
     }
     if dep.gh_deployment_id.is_none() {
         create_queued_on_github(gh, store, &cfg.repo, deployment_id).await;
-        if let Ok(Some(reloaded)) = store.get_deployment(deployment_id) {
+        if let Ok(Some(reloaded)) = store.run(move |s| s.get_deployment(deployment_id)).await {
             dep = reloaded;
         }
     }
@@ -481,10 +502,11 @@ pub async fn sync_deployment_phase<G: GitHubApi>(
         clear_resumed = true;
     }
 
-    let saved_ok = !dirty || save_meta(store, &dep).is_ok();
+    let saved_ok = !dirty || save_meta(store, &dep).await.is_ok();
     let cleared_ok = !clear_resumed
         || store
-            .clear_resumed_from_timeout(deployment_id)
+            .run(move |s| s.clear_resumed_from_timeout(deployment_id))
+            .await
             .inspect_err(|err| {
                 tracing::warn!(deployment_id, error = %format!("{err:#}"), "failed to clear resumed_from_timeout");
             })
@@ -564,7 +586,7 @@ async fn sync_gh_status<G: GitHubApi>(
     *active_gh_id = new_id;
     dep.gh_active_deployment_id = Some(new_id);
     *dirty = true;
-    let _ = save_meta(store, dep);
+    let _ = save_meta(store, dep).await;
     gh.create_deployment_status(repo, new_id, req())
         .await
         .is_ok()
@@ -596,8 +618,13 @@ async fn sync_gh_check<G: GitHubApi>(
         return true;
     }
     let now_iso = utc_iso(now_secs);
-    let output = format_check_output(dep, dep.is_resumed_from_timeout(), priv_log);
+    let output = if dep.phase == DeployPhase::Queued {
+        format_queued_check_output(dep)
+    } else {
+        format_check_output(dep, dep.is_resumed_from_timeout(), priv_log)
+    };
     let (status, conclusion, completed_at) = match dep.phase.github_state() {
+        "queued" => ("queued", None, None),
         "in_progress" => ("in_progress", None, None),
         "success" => ("completed", Some("success"), Some(now_iso.as_str())),
         _ => ("completed", Some("failure"), Some(now_iso.as_str())),
@@ -670,24 +697,34 @@ pub async fn timeout_deployment<G: GitHubApi>(
     deployment_id: u64,
     now_secs: i64,
 ) {
-    let Ok(Some(mut dep)) = store.get_deployment(deployment_id) else {
+    let Ok(Some(mut dep)) = store.run(move |s| s.get_deployment(deployment_id)).await else {
         return;
     };
-    if dep.phase != DeployPhase::Queued || dep.is_timed_out() || dep.superseded {
+    if !matches!(
+        dep.phase,
+        DeployPhase::Queued | DeployPhase::WaitingForPeers
+    ) || dep.is_timed_out()
+        || dep.superseded
+    {
         return;
     }
     let Some(gh_id) = dep.effective_gh_deployment_id() else {
-        let _ = store.mark_timed_out(deployment_id, now_secs);
+        let _ = store
+            .run(move |s| s.mark_timed_out(deployment_id, now_secs))
+            .await;
         return;
     };
     let Ok((last_state, _)) = gh.get_latest_deployment_status(&cfg.repo, gh_id).await else {
         return;
     };
-    if !matches!(last_state.as_deref(), Some("queued" | "inactive") | None) {
+    let can_timeout = matches!(last_state.as_deref(), Some("queued" | "inactive") | None)
+        || (dep.phase == DeployPhase::WaitingForPeers
+            && last_state.as_deref() == Some("in_progress"));
+    if !can_timeout {
         return;
     }
     let desc = format!("Timed out waiting for {} (offline/asleep)", dep.host);
-    if matches!(last_state.as_deref(), Some("queued") | None)
+    if last_state.as_deref() != Some("inactive")
         && let Err(err) = gh
             .create_deployment_status(
                 &cfg.repo,
@@ -734,13 +771,20 @@ pub async fn timeout_deployment<G: GitHubApi>(
         dep.check_run_completed = true;
         dep.last_check_key = Some("timed_out".to_owned());
     }
-    match store.record_timeout_result(
-        deployment_id,
-        dep.check_run_completed,
-        dep.last_check_key.as_deref(),
-        true,
-        now_secs,
-    ) {
+    let check_run_completed = dep.check_run_completed;
+    let last_check_key = dep.last_check_key.clone();
+    match store
+        .run(move |s| {
+            s.record_timeout_result(
+                deployment_id,
+                check_run_completed,
+                last_check_key.as_deref(),
+                true,
+                now_secs,
+            )
+        })
+        .await
+    {
         Ok(true) => {
             tracing::info!(host = %dep.host, deployment_id, "marked queued deployment inactive after timeout");
         }

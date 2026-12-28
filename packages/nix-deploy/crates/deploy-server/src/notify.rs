@@ -13,7 +13,8 @@ use tokio::process::Command;
 use url::Url;
 
 use crate::format::{
-    build_runlog_url, deserialize_opt_u64, extract_flake_rev, extract_host_builds,
+    ReadBodyError, build_runlog_url, deserialize_opt_u64, extract_flake_rev_for_repo,
+    extract_host_builds, read_bounded_http_body,
 };
 use crate::github::GitHubApi;
 use crate::orchestrator::{BatchContext, Orchestrator};
@@ -24,8 +25,11 @@ const GIT_FETCH_RETRIES: usize = 3;
 const GIT_RETRY_DELAY: Duration = Duration::from_secs(2);
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
-/// Maximum size in bytes of an inline `HYDRA_JSON` payload (fits inside `MAX_FRAME_BYTES` after escaping).
-pub const MAX_HYDRA_JSON_BYTES: usize = 512 * 1024;
+/// Maximum size in bytes of an inline `HYDRA_JSON` payload.
+///
+/// 128 KiB guarantees worst-case 6x JSON control-character escaping stays under `MAX_FRAME_BYTES` (1 MiB).
+pub const MAX_HYDRA_JSON_BYTES: usize = 128 * 1024;
+const MAX_HYDRA_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 512;
 
 /// Errors emitted while processing a Hydra notification.
@@ -101,9 +105,15 @@ impl HydraFetcher for HttpHydraFetcher {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
-                        match resp.json::<Value>().await {
-                            Ok(json) => return Ok(json),
-                            Err(err) => (err.is_timeout() || err.is_body(), err.to_string()),
+                        match read_bounded_http_body(resp, MAX_HYDRA_RESPONSE_BYTES).await {
+                            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                                Ok(json) => return Ok(json),
+                                Err(err) => (false, format!("invalid Hydra JSON: {err}")),
+                            },
+                            Err(ReadBodyError::Http(err)) => {
+                                (err.is_timeout() || err.is_body(), err.to_string())
+                            }
+                            Err(err @ ReadBodyError::TooLarge { .. }) => (false, err.to_string()),
                         }
                     } else {
                         let retryable =
@@ -160,7 +170,9 @@ fn is_strict_sha40(rev: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn is_valid_repo(repo: &str) -> bool {
+/// Validate an `owner/repo` GitHub repository slug.
+#[must_use]
+pub fn is_valid_repo(repo: &str) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
         return false;
     };
@@ -364,6 +376,7 @@ struct HydraEvent {
     build: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_opt_u64")]
     id: Option<u64>,
+    jobset: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +388,7 @@ struct HydraBuildInfo {
 #[derive(Deserialize)]
 struct HydraEvalInfo {
     flake: Option<String>,
+    jobset: Option<String>,
 }
 
 /// Notification input payload passed to [`run_notify`].
@@ -421,27 +435,91 @@ pub fn read_bounded_hydra_json_file(path: impl AsRef<Path>) -> Result<String, No
     })
 }
 
-async fn resolve_eval_rev<F: HydraFetcher>(
+async fn select_eval_and_rev<F: HydraFetcher>(
     fetcher: &F,
     hydra_api_base: &str,
-    eval_id: u64,
-) -> Result<String, NotifyError> {
-    let eval_value = fetcher
-        .fetch_json(&format!("{hydra_api_base}/eval/{eval_id}"))
-        .await?;
-    Ok(match serde_json::from_value::<HydraEvalInfo>(eval_value) {
-        Ok(info) => info
-            .flake
-            .and_then(|flake| extract_flake_rev(&flake))
-            .unwrap_or_else(|| {
-                tracing::warn!(eval_id, "could not extract flake revision from eval JSON");
-                String::new()
-            }),
-        Err(err) => {
-            tracing::warn!(eval_id, error = %err, "malformed eval JSON; rev unavailable");
-            String::new()
+    repo: &str,
+    event_jobset: Option<&str>,
+    jobsetevals: &[u64],
+) -> Result<Option<(u64, String)>, NotifyError> {
+    if jobsetevals.is_empty() {
+        return Ok(None);
+    }
+    let mut candidates = jobsetevals.to_vec();
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates.dedup();
+    if candidates.len() > 1 {
+        tracing::debug!(
+            ?candidates,
+            event_jobset,
+            "build belongs to multiple evals; selecting newest matching eval"
+        );
+    }
+    let mut fallback: Option<(u64, String)> = None;
+    for eval_id in candidates {
+        let eval_value = fetcher
+            .fetch_json(&format!("{hydra_api_base}/eval/{eval_id}"))
+            .await?;
+        let Ok(info) = serde_json::from_value::<HydraEvalInfo>(eval_value) else {
+            tracing::warn!(eval_id, "malformed eval JSON; rev unavailable");
+            fallback.get_or_insert_with(|| (eval_id, String::new()));
+            continue;
+        };
+        if let Some(expected_jobset) = event_jobset
+            && info.jobset.as_deref().is_some_and(|j| j != expected_jobset)
+        {
+            continue;
         }
-    })
+        let rev = info
+            .flake
+            .as_deref()
+            .and_then(|flake| extract_flake_rev_for_repo(flake, repo))
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    eval_id,
+                    repo,
+                    "could not extract matching flake revision from eval JSON"
+                );
+                String::new()
+            });
+        if !rev.is_empty() {
+            return Ok(Some((eval_id, rev)));
+        }
+        fallback.get_or_insert((eval_id, rev));
+    }
+    Ok(fallback)
+}
+
+async fn verify_notify_signature<V: CommitVerifier>(
+    cfg: &NotifyConfig,
+    verifier: &V,
+    eval_id: u64,
+    rev: &str,
+    err_log: &(dyn Fn(&str) + Send + Sync),
+) -> bool {
+    if !cfg.verify_signature {
+        return true;
+    }
+    if rev.is_empty() {
+        err_log(&format!(
+            "Refusing to deploy: could not resolve commit SHA for evaluation {eval_id}"
+        ));
+        return false;
+    }
+    let Some(allowed_signers) = cfg.allowed_signers.as_deref() else {
+        err_log(
+            "Refusing to deploy: --allowed-signers is required when signature verification is enabled",
+        );
+        return false;
+    };
+    if let Err(err) = verifier
+        .verify(&cfg.repo, rev, allowed_signers, cfg.clone_url.as_deref())
+        .await
+    {
+        err_log(&err.to_string());
+        return false;
+    }
+    true
 }
 
 /// Process a Hydra `RunCommand` notification and dispatch deployments via `orchestrator`.
@@ -503,34 +581,22 @@ where
                 message: "invalid build info JSON".to_owned(),
             })
         })?;
-    let Some(eval_id) = build_info.jobsetevals.into_iter().max() else {
+    let Some((eval_id, rev)) = select_eval_and_rev(
+        fetcher,
+        hydra_api_base,
+        &cfg.repo,
+        event.jobset.as_deref(),
+        &build_info.jobsetevals,
+    )
+    .await?
+    else {
         err_log(&format!(
             "Failed to resolve evaluation ID for build {req_build_id}"
         ));
         return Ok(1);
     };
-
-    let rev = resolve_eval_rev(fetcher, hydra_api_base, eval_id).await?;
-    if cfg.verify_signature {
-        if rev.is_empty() {
-            err_log(&format!(
-                "Refusing to deploy: could not resolve commit SHA for evaluation {eval_id}"
-            ));
-            return Ok(1);
-        }
-        let Some(allowed_signers) = cfg.allowed_signers.as_deref() else {
-            err_log(
-                "Refusing to deploy: --allowed-signers is required when signature verification is enabled",
-            );
-            return Ok(1);
-        };
-        if let Err(err) = verifier
-            .verify(&cfg.repo, &rev, allowed_signers, cfg.clone_url.as_deref())
-            .await
-        {
-            err_log(&err.to_string());
-            return Ok(1);
-        }
+    if !verify_notify_signature(cfg, verifier, eval_id, &rev, err_log).await {
+        return Ok(1);
     }
 
     let log_url = build_runlog_url(hydra_web_base, req_build_id, runlog_uuid.as_deref());

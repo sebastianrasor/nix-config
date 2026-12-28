@@ -111,7 +111,11 @@ impl SwitchOps for FakeOps {
         ready(ok)
     }
 
-    fn units_active(&self, _units: &[String]) -> impl Future<Output = bool> + Send {
+    fn units_active(
+        &self,
+        _units: &[String],
+        _timeout: Duration,
+    ) -> impl Future<Output = bool> + Send {
         let ok = self.state.lock().expect("lock").units_ok;
         ready(ok)
     }
@@ -286,6 +290,54 @@ async fn partial_commit_revert_failure_reports_failed_rollback() {
         execute_switch(&cfg, &ops).await,
         DeployPhase::FailedRollback
     );
+}
+
+#[tokio::test]
+async fn partial_commit_boot_and_rollback_test_failure_still_reverts_profile() {
+    let prev = "/nix/store/aaaa-nixos-system-prev";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (ops, st) = FakeOps::new(prev);
+    let cfg = base_cfg(tmp.path(), RollbackMode::Enabled, SwitchKind::Deploy);
+    {
+        let mut guard = st.lock().expect("lock");
+        guard.boot_fail_paths.push(cfg.store_path.clone());
+        guard.switch_test_fail_paths.push(prev.to_owned());
+    }
+
+    assert_eq!(
+        execute_switch(&cfg, &ops).await,
+        DeployPhase::FailedRollback
+    );
+    let st = st.lock().expect("lock");
+    assert_eq!(
+        st.profile_sets,
+        vec![cfg.store_path.clone(), prev.to_owned()]
+    );
+    assert_eq!(
+        st.actions.last(),
+        Some(&(prev.to_owned(), SwitchAction::Boot, SleepInhibit::Disabled))
+    );
+}
+
+#[tokio::test]
+async fn execute_deploy_rejects_unsafe_store_path() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (ops, st) = FakeOps::new("/nix/store/aaaa-nixos-system-prev");
+    let mut cfg = base_cfg(tmp.path(), RollbackMode::Enabled, SwitchKind::Deploy);
+    cfg.store_path = "/nix/store/../etc/passwd".to_owned();
+
+    assert_eq!(execute_switch(&cfg, &ops).await, DeployPhase::FailedSwitch);
+    let (realise_attempts, actions, profile_sets) = {
+        let guard = st.lock().expect("lock");
+        (
+            guard.realise_attempts,
+            guard.actions.clone(),
+            guard.profile_sets.clone(),
+        )
+    };
+    assert_eq!(realise_attempts, 0);
+    assert_eq!(actions, Vec::<(String, SwitchAction, SleepInhibit)>::new());
+    assert_eq!(profile_sets, Vec::<String>::new());
 }
 
 #[tokio::test]

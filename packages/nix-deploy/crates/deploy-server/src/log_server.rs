@@ -1,6 +1,7 @@
 //! Embedded read-only HTTP server serving private deploy logs and fleet history over Tailscale.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use askama::Template;
 use axum::Router;
@@ -12,17 +13,17 @@ use axum::response::{IntoResponse, Response};
 use deploy_protocol::{DeployPhase, HostStatusRow, is_safe_host};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::format::{
-    format_duration, non_empty, parse_digits, safe_http_url, short_store_hash, strip_ansi,
-};
+use crate::format::{format_duration, parse_digits, safe_http_url, short_store_hash, strip_ansi};
 use crate::github::GitHubApi;
 use crate::orchestrator::Orchestrator;
 use crate::store::DeploymentRecord;
 
 const CSP_VALUE: &str = "default-src 'none'; style-src 'unsafe-inline'";
+const MAX_CONCURRENT_RENDERS: usize = 8;
 
 /// Handle to a running embedded deploy log HTTP server.
 #[derive(Debug)]
@@ -103,13 +104,13 @@ pub fn render_deploy_log_text(dep: &DeploymentRecord, raw_log: &str) -> String {
 }
 
 /// Render a deploy log entry as a minimal, auto-escaped HTML5 document.
-#[must_use]
-pub fn render_deploy_log_html(dep: &DeploymentRecord, raw_log: &str) -> String {
-    let mut html = build_log_template(dep, raw_log)
-        .render()
-        .unwrap_or_default();
+///
+/// # Errors
+/// Returns an error if template rendering fails.
+pub fn render_deploy_log_html(dep: &DeploymentRecord, raw_log: &str) -> anyhow::Result<String> {
+    let mut html = build_log_template(dep, raw_log).render()?;
     html.push('\n');
-    html
+    Ok(html)
 }
 
 struct HostRow {
@@ -160,7 +161,8 @@ pub async fn try_render_index_html<G: GitHubApi>(orch: &Orchestrator<G>) -> anyh
         .collect();
     let recent = orch
         .store
-        .recent_deployments(30)?
+        .run(|s| s.recent_deployments(30))
+        .await?
         .into_iter()
         .map(|d| RecentRow {
             duration: format_duration(d.duration_seconds()),
@@ -173,11 +175,6 @@ pub async fn try_render_index_html<G: GitHubApi>(orch: &Orchestrator<G>) -> anyh
     let mut html = IndexTemplate { hosts, recent }.render()?;
     html.push('\n');
     Ok(html)
-}
-
-/// Render the HTML fleet dashboard, falling back to an empty string on error.
-pub async fn render_index_html<G: GitHubApi>(orch: &Orchestrator<G>) -> String {
-    try_render_index_html(orch).await.unwrap_or_default()
 }
 
 #[derive(Serialize)]
@@ -205,7 +202,8 @@ async fn try_render_status_json<G: GitHubApi>(orch: &Orchestrator<G>) -> anyhow:
     let hosts = orch.status_snapshot().await?;
     let recent = orch
         .store
-        .recent_deployments(30)?
+        .run(|s| s.recent_deployments(30))
+        .await?
         .into_iter()
         .map(|d| RecentDeploymentSummary {
             duration_seconds: d.duration_seconds(),
@@ -234,12 +232,16 @@ enum ContentKind {
 }
 
 fn build_response(status: StatusCode, body: String, kind: ContentKind, is_head: bool) -> Response {
+    let content_len = body.len();
     let mut resp = if is_head {
         (status, Body::empty()).into_response()
     } else {
         (status, body).into_response()
     };
     let headers = resp.headers_mut();
+    if let Ok(len_val) = HeaderValue::from_str(&content_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len_val);
+    }
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(match kind {
@@ -312,13 +314,40 @@ fn render_log_response(
     }
 }
 
-fn serve_deployment_record<G: GitHubApi>(
+struct LogServerState<G: GitHubApi> {
+    orch: Orchestrator<G>,
+    render_permits: Arc<Semaphore>,
+}
+
+impl<G: GitHubApi> Clone for LogServerState<G> {
+    fn clone(&self) -> Self {
+        Self {
+            orch: self.orch.clone(),
+            render_permits: Arc::clone(&self.render_permits),
+        }
+    }
+}
+
+async fn serve_deployment_record<G: GitHubApi>(
     orch: &Orchestrator<G>,
+    render_permits: &Arc<Semaphore>,
     dep: &DeploymentRecord,
     raw: bool,
     is_head: bool,
 ) -> Response {
-    let log_text = match orch.store.get_log_text(dep.id) {
+    let Ok(_permit) = Arc::clone(render_permits).try_acquire_owned() else {
+        let mut resp = build_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Busy rendering deploy logs.\n".to_owned(),
+            ContentKind::Text,
+            is_head,
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return resp;
+    };
+    let dep_id = dep.id;
+    let log_text = match orch.store.run(move |s| s.get_log_text(dep_id)).await {
         Ok(text) => text,
         Err(err) => {
             tracing::error!(deployment_id = dep.id, error = %format!("{err:#}"), "failed to load deployment logs");
@@ -333,14 +362,19 @@ fn serve_deployment_record<G: GitHubApi>(
     render_log_response(dep, &log_text, raw, is_head)
 }
 
-fn serve_deploy_log<G: GitHubApi>(
+async fn serve_deploy_log<G: GitHubApi>(
     orch: &Orchestrator<G>,
+    render_permits: &Arc<Semaphore>,
     host: &str,
     deployment_id: u64,
     raw: bool,
     is_head: bool,
 ) -> Response {
-    let dep = match orch.store.get_deployment(deployment_id) {
+    let dep = match orch
+        .store
+        .run(move |s| s.get_deployment(deployment_id))
+        .await
+    {
         Ok(Some(dep)) => dep,
         Ok(None) => {
             return build_response(
@@ -368,16 +402,22 @@ fn serve_deploy_log<G: GitHubApi>(
             is_head,
         );
     }
-    serve_deployment_record(orch, &dep, raw, is_head)
+    serve_deployment_record(orch, render_permits, &dep, raw, is_head).await
 }
 
-fn serve_latest_deploy_log<G: GitHubApi>(
+async fn serve_latest_deploy_log<G: GitHubApi>(
     orch: &Orchestrator<G>,
+    render_permits: &Arc<Semaphore>,
     host: &str,
     raw: bool,
     is_head: bool,
 ) -> Response {
-    let dep = match orch.store.latest_deployment_for_host(host) {
+    let host_owned = host.to_owned();
+    let dep = match orch
+        .store
+        .run(move |s| s.latest_deployment_for_host(&host_owned))
+        .await
+    {
         Ok(Some(dep)) => dep,
         Ok(None) => {
             return build_response(
@@ -397,32 +437,49 @@ fn serve_latest_deploy_log<G: GitHubApi>(
             );
         }
     };
-    serve_deployment_record(orch, &dep, raw, is_head)
+    serve_deployment_record(orch, render_permits, &dep, raw, is_head).await
+}
+
+fn not_found_response(is_head: bool) -> Response {
+    build_response(
+        StatusCode::NOT_FOUND,
+        "Not found.\n".to_owned(),
+        ContentKind::Text,
+        is_head,
+    )
+}
+
+fn internal_error_response(is_head: bool) -> Response {
+    build_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Internal server error.\n".to_owned(),
+        ContentKind::Text,
+        is_head,
+    )
 }
 
 async fn handle_request<G: GitHubApi>(
-    State(orch): State<Orchestrator<G>>,
+    State(state): State<LogServerState<G>>,
     method: Method,
     uri: Uri,
     query: Result<Query<RawQuery>, QueryRejection>,
 ) -> Response {
+    let orch = &state.orch;
     let is_head = method == Method::HEAD;
     if method != Method::GET && !is_head {
-        return build_response(
+        let mut resp = build_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "Method not allowed.\n".to_owned(),
             ContentKind::Text,
             false,
         );
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return resp;
     }
     let path = uri.path();
     if path.starts_with("//") || uri.authority().is_some() {
-        return build_response(
-            StatusCode::NOT_FOUND,
-            "Not found.\n".to_owned(),
-            ContentKind::Text,
-            is_head,
-        );
+        return not_found_response(is_head);
     }
     if path == "/healthz" {
         return build_response(
@@ -433,42 +490,27 @@ async fn handle_request<G: GitHubApi>(
         );
     }
     if path == "/status.json" {
-        return match try_render_status_json(&orch).await {
+        return match try_render_status_json(orch).await {
             Ok(json) => build_response(StatusCode::OK, json, ContentKind::Json, is_head),
             Err(err) => {
                 tracing::error!(error = %format!("{err:#}"), "failed to render deploy status JSON");
-                build_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal server error.\n".to_owned(),
-                    ContentKind::Text,
-                    is_head,
-                )
+                internal_error_response(is_head)
             }
         };
     }
     if path == "/" {
-        return match try_render_index_html(&orch).await {
+        return match try_render_index_html(orch).await {
             Ok(html) => build_response(StatusCode::OK, html, ContentKind::Html, is_head),
             Err(err) => {
                 tracing::error!(error = %format!("{err:#}"), "failed to render deploy index");
-                build_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal server error.\n".to_owned(),
-                    ContentKind::Text,
-                    is_head,
-                )
+                internal_error_response(is_head)
             }
         };
     }
 
     let mut segs = path.trim_start_matches('/').split('/');
     let (Some(host), Some(raw_dep), None) = (segs.next(), segs.next(), segs.next()) else {
-        return build_response(
-            StatusCode::NOT_FOUND,
-            "Not found.\n".to_owned(),
-            ContentKind::Text,
-            is_head,
-        );
+        return not_found_response(is_head);
     };
     let (dep_str, has_txt_ext) = raw_dep
         .strip_suffix(".txt")
@@ -479,31 +521,35 @@ async fn handle_request<G: GitHubApi>(
             return build_response(status, msg.to_owned(), ContentKind::Text, is_head);
         }
     };
-    if !is_safe_host(host) || non_empty(Some(dep_str)).is_none() {
-        return build_response(
-            StatusCode::NOT_FOUND,
-            "Not found.\n".to_owned(),
-            ContentKind::Text,
-            is_head,
-        );
+    if !is_safe_host(host) || dep_str.is_empty() {
+        return not_found_response(is_head);
     }
     if dep_str == "latest" {
-        return serve_latest_deploy_log(&orch, host, raw, is_head);
+        return serve_latest_deploy_log(orch, &state.render_permits, host, raw, is_head).await;
     }
     let Some(deployment_id) = parse_digits(dep_str) else {
-        return build_response(
-            StatusCode::NOT_FOUND,
-            "Not found.\n".to_owned(),
-            ContentKind::Text,
-            is_head,
-        );
+        return not_found_response(is_head);
     };
-    serve_deploy_log(&orch, host, deployment_id, raw, is_head)
+    serve_deploy_log(
+        orch,
+        &state.render_permits,
+        host,
+        deployment_id,
+        raw,
+        is_head,
+    )
+    .await
 }
 
 /// Build the Axum router backed by `orch`.
 pub fn build_router<G: GitHubApi>(orch: Orchestrator<G>) -> Router {
-    Router::new().fallback(handle_request::<G>).with_state(orch)
+    let state = LogServerState {
+        orch,
+        render_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_RENDERS)),
+    };
+    Router::new()
+        .fallback(handle_request::<G>)
+        .with_state(state)
 }
 
 /// Bind and spawn the embedded read-only deploy log HTTP server.

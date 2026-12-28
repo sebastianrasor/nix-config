@@ -39,6 +39,12 @@ const INITIAL_FRAME_CAP: usize = 8 * 1024;
 ///
 /// Returns `Ok(None)` on clean EOF before the length header begins.
 ///
+/// # Cancellation safety
+///
+/// This function is **not** cancel-safe: it performs multiple sequential reads into local
+/// buffers, so dropping the future mid-frame discards already-read bytes and desynchronizes
+/// the stream. Only cancel it in `tokio::select!` branches that terminate the stream loop.
+///
 /// # Errors
 /// Returns [`ProtocolError`] on truncated input, oversized frames, invalid JSON, or I/O errors.
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, ProtocolError>

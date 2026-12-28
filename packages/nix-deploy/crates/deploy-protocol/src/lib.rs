@@ -23,6 +23,8 @@ pub enum ProtocolError {
     FrameTooLarge { len: usize, max: usize },
     #[error("invalid cache path {0:?}")]
     InvalidCachePath(String),
+    #[error("invalid store path {0:?}")]
+    InvalidStorePath(String),
     #[error("{0}")]
     InvalidKey(String),
     #[error("unknown deploy phase {0:?}")]
@@ -94,6 +96,25 @@ impl DeployPhase {
                 | Self::Committing
                 | Self::RollingBack
         )
+    }
+
+    /// Monotonic rank for non-terminal phases, or `None` for terminal phases.
+    #[must_use]
+    pub const fn non_terminal_rank(self) -> Option<u8> {
+        match self {
+            Self::Queued => Some(0),
+            Self::WaitingForPeers => Some(1),
+            Self::Realising => Some(2),
+            Self::Switching => Some(3),
+            Self::Verifying => Some(4),
+            Self::Committing => Some(5),
+            Self::RollingBack => Some(6),
+            Self::Succeeded
+            | Self::RolledBack
+            | Self::FailedRealise
+            | Self::FailedSwitch
+            | Self::FailedRollback => None,
+        }
     }
 
     /// Return the corresponding GitHub Deployment status state string.
@@ -251,6 +272,12 @@ impl PathKind {
     }
 }
 
+impl std::fmt::Display for PathKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl std::str::FromStr for PathKind {
     type Err = ProtocolError;
 
@@ -342,6 +369,7 @@ pub enum WorkerMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerReply {
     Ok,
+    Dropped,
     Verified { reachable: bool },
     Acked,
 }
@@ -390,6 +418,84 @@ pub enum ControlEvent {
     LogChunk { text: String },
     Done { exit_code: i32 },
     Error { message: String },
+}
+
+/// Validate a Nix store path for safe inclusion in URLs, Markdown, SQLite, and CLI execution.
+///
+/// Rejects `.drv` derivations, traversal segments, slashes after `/nix/store/`, and unexpected bytes.
+#[must_use]
+pub fn is_safe_store_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/nix/store/") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('.')
+        && !rest.contains("..")
+        && !std::path::Path::new(rest)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("drv"))
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'='))
+}
+
+/// Validated Nix store path for a deployable system closure (never a `.drv` or traversal path).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct StorePath(String);
+
+impl StorePath {
+    /// Validate and wrap a Nix store path string.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidStorePath`] if `path` fails [`is_safe_store_path`].
+    pub fn parse(path: impl Into<String>) -> Result<Self, ProtocolError> {
+        let s = path.into();
+        if is_safe_store_path(&s) {
+            Ok(Self(s))
+        } else {
+            Err(ProtocolError::InvalidStorePath(s))
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for StorePath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for StorePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for StorePath {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for StorePath {
+    type Error = ProtocolError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<StorePath> for String {
+    fn from(value: StorePath) -> Self {
+        value.0
+    }
 }
 
 /// Validate a hostname for safe use in URLs, filenames, and CLI arguments.
@@ -589,5 +695,68 @@ mod tests {
         ] {
             assert!(!is_safe_host(bad), "expected {bad:?} to be rejected");
         }
+    }
+
+    #[test]
+    fn store_path_validation_and_newtype() {
+        for good in [
+            "/nix/store/next",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-nephele-25.11",
+            "/nix/store/aaaa+b_c=d.0-pkg",
+        ] {
+            assert!(is_safe_store_path(good), "expected {good:?} accepted");
+            let sp = StorePath::parse(good).expect("parse valid store path");
+            assert_eq!(sp.as_str(), good);
+            assert_eq!(sp.to_string(), good);
+        }
+        for bad in [
+            "",
+            "/tmp/evil",
+            "/nix/store/",
+            "/nix/store/.hidden",
+            "/nix/store/a/../b",
+            "/nix/store/sub/path",
+            "/nix/store/aaaa-foo.drv",
+            "/nix/store/bad space",
+            "/nix/store/bad$char",
+            "/nix/store/a;b",
+            "--option",
+        ] {
+            assert!(!is_safe_store_path(bad), "expected {bad:?} rejected");
+            assert!(matches!(
+                StorePath::parse(bad),
+                Err(ProtocolError::InvalidStorePath(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn non_terminal_rank_and_path_kind_display() {
+        assert!(
+            DeployPhase::Queued.non_terminal_rank()
+                < DeployPhase::WaitingForPeers.non_terminal_rank()
+        );
+        assert!(
+            DeployPhase::WaitingForPeers.non_terminal_rank()
+                < DeployPhase::Realising.non_terminal_rank()
+        );
+        assert!(
+            DeployPhase::Realising.non_terminal_rank() < DeployPhase::Switching.non_terminal_rank()
+        );
+        assert!(
+            DeployPhase::Switching.non_terminal_rank() < DeployPhase::Verifying.non_terminal_rank()
+        );
+        assert!(
+            DeployPhase::Verifying.non_terminal_rank()
+                < DeployPhase::Committing.non_terminal_rank()
+        );
+        assert!(
+            DeployPhase::Committing.non_terminal_rank()
+                < DeployPhase::RollingBack.non_terminal_rank()
+        );
+        assert_eq!(DeployPhase::Succeeded.non_terminal_rank(), None);
+        assert_eq!(PathKind::Direct.to_string(), "direct");
+        assert_eq!(PathKind::Relayed.to_string(), "relayed");
+        assert_eq!(PathKind::Unknown.to_string(), "unknown");
     }
 }

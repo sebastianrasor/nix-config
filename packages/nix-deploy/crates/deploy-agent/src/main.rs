@@ -170,6 +170,9 @@ async fn run() -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Switch(args) => {
+            if !args.rollback_only && !deploy_protocol::is_safe_store_path(&args.store_path) {
+                anyhow::bail!("refusing unsafe --store-path {:?}", args.store_path);
+            }
             let (state_dir, worker_socket, policy) = args.common.into_parts();
             let cfg = SwitchConfig {
                 deployment_id: args.deployment_id,

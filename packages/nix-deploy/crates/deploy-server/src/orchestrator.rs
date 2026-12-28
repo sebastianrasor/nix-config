@@ -243,6 +243,12 @@ impl<G: GitHubApi> Orchestrator<G> {
                 log(&format!("Skipping invalid host {:?}", entry.host));
                 continue;
             }
+            if !self.allowlisted_hosts.is_empty()
+                && !self.allowlisted_hosts.iter().any(|h| h == &entry.host)
+            {
+                log(&format!("Skipping unallowlisted host {:?}", entry.host));
+                continue;
+            }
             if self.self_host.as_deref() == Some(entry.host.as_str()) {
                 self_entry = Some(entry);
                 continue;
@@ -337,7 +343,11 @@ impl<G: GitHubApi> Orchestrator<G> {
         initial_phase: DeployPhase,
         log: &(dyn Fn(&str) + Send + Sync),
     ) -> anyhow::Result<Option<DeploymentRecord>> {
-        let latest = self.store.latest_deployment_for_host(&entry.host)?;
+        let host_for_lookup = entry.host.clone();
+        let latest = self
+            .store
+            .run(move |store| store.latest_deployment_for_host(&host_for_lookup))
+            .await?;
         if let Some(prev) = latest.as_ref()
             && prev.store_path == entry.store_path
             && !matches!(
@@ -356,7 +366,7 @@ impl<G: GitHubApi> Orchestrator<G> {
         }
         let prev_id = latest.as_ref().map(|d| d.id);
         let env_url = format!("{}/build/{}", ctx.hydra_web_base, entry.build_id);
-        let dep = self.store.create_deployment(&NewDeployment {
+        let new_dep = NewDeployment {
             host: entry.host.clone(),
             rev: (!ctx.rev.is_empty()).then(|| ctx.rev.clone()),
             store_path: entry.store_path.clone(),
@@ -369,7 +379,11 @@ impl<G: GitHubApi> Orchestrator<G> {
             force: false,
             initial_phase,
             is_rollback: false,
-        })?;
+        };
+        let dep = self
+            .store
+            .run(move |store| store.create_deployment(&new_dep))
+            .await?;
         self.github
             .notify_queued(&dep.host, dep.id, prev_id, &ctx.rev)
             .await;
@@ -390,7 +404,12 @@ impl<G: GitHubApi> Orchestrator<G> {
 
             let mut busy = false;
             for (peer_host, peer_id) in &peers {
-                let Ok(Some(dep)) = self.store.latest_deployment_for_host(peer_host) else {
+                let peer_host_owned = peer_host.clone();
+                let Ok(Some(dep)) = self
+                    .store
+                    .run(move |store| store.latest_deployment_for_host(&peer_host_owned))
+                    .await
+                else {
                     continue;
                 };
                 if dep.phase.is_in_progress()
@@ -409,7 +428,12 @@ impl<G: GitHubApi> Orchestrator<G> {
             let _ = tokio::time::timeout(remaining.min(Duration::from_secs(2)), notified).await;
         }
 
-        match self.store.latest_deployment_for_host(&self_dep.host) {
+        let self_host_owned = self_dep.host.clone();
+        match self
+            .store
+            .run(move |store| store.latest_deployment_for_host(&self_host_owned))
+            .await
+        {
             Ok(Some(cur)) if cur.id == self_dep.id && cur.phase == DeployPhase::WaitingForPeers => {
             }
             Ok(_) => {
@@ -443,17 +467,26 @@ impl<G: GitHubApi> Orchestrator<G> {
                 }),
             )
             .await;
-        if !sent
-            && let Err(err) = self
+        if !sent {
+            let dep_id = self_dep.id;
+            match self
                 .store
-                .reset_waiting_to_queued(self_dep.id, now_epoch_secs())
-        {
-            tracing::warn!(
-                host = %self_dep.host,
-                deployment_id = self_dep.id,
-                error = %format!("{err:#}"),
-                "failed to reset offline self_host deployment to queued"
-            );
+                .run(move |store| store.reset_waiting_to_queued(dep_id, now_epoch_secs()))
+                .await
+            {
+                Ok(true) => {
+                    self.github.notify_phase(&self_dep.host, self_dep.id).await;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        host = %self_dep.host,
+                        deployment_id = self_dep.id,
+                        error = %format!("{err:#}"),
+                        "failed to reset offline self_host deployment to queued"
+                    );
+                }
+            }
         }
     }
 
@@ -474,9 +507,23 @@ impl<G: GitHubApi> Orchestrator<G> {
             return Ok(None);
         }
         let now = now_epoch_secs();
-        self.store
-            .record_hello(host, current_system, booted_system, path_kind, now)?;
-        let Some(latest) = self.store.latest_deployment_for_host(host)? else {
+        let host_owned = host.to_owned();
+        let cur_owned = current_system.map(str::to_owned);
+        let booted_owned = booted_system.map(str::to_owned);
+        let latest = self
+            .store
+            .run(move |store| {
+                store.record_hello(
+                    &host_owned,
+                    cur_owned.as_deref(),
+                    booted_owned.as_deref(),
+                    path_kind,
+                    now,
+                )?;
+                store.latest_deployment_for_host(&host_owned)
+            })
+            .await?;
+        let Some(latest) = latest else {
             return Ok(None);
         };
         if active_deployment_id == Some(latest.id) {
@@ -490,21 +537,27 @@ impl<G: GitHubApi> Orchestrator<G> {
             && !latest.is_rollback()
             && current_system == Some(latest.store_path.as_str())
         {
-            if matches!(
-                self.store.update_phase(
-                    latest.id,
-                    host,
-                    &PhaseUpdate {
-                        phase: DeployPhase::Succeeded,
-                        previous_path: current_system,
-                        started_at: Some(now),
-                        finished_at: Some(now),
-                        diff: None,
-                        now,
-                    },
-                )?,
-                PhaseUpdateOutcome::Updated(_)
-            ) {
+            let host_owned = host.to_owned();
+            let cur_owned = current_system.map(str::to_owned);
+            let latest_id = latest.id;
+            let outcome = self
+                .store
+                .run(move |store| {
+                    store.update_phase(
+                        latest_id,
+                        &host_owned,
+                        &PhaseUpdate {
+                            phase: DeployPhase::Succeeded,
+                            previous_path: cur_owned.as_deref(),
+                            started_at: Some(now),
+                            finished_at: Some(now),
+                            diff: None,
+                            now,
+                        },
+                    )
+                })
+                .await?;
+            if matches!(outcome, PhaseUpdateOutcome::Updated(_)) {
                 self.github.notify_phase(host, latest.id).await;
                 self.sessions.changed.notify_waiters();
             }
@@ -536,30 +589,71 @@ impl<G: GitHubApi> Orchestrator<G> {
         report: &PhaseReport,
     ) -> anyhow::Result<PhaseUpdateOutcome> {
         let now = now_epoch_secs();
-        let outcome = self.store.update_phase(
-            report.deployment_id,
-            host,
-            &PhaseUpdate {
-                phase: report.phase,
-                previous_path: report.previous_path.as_deref(),
-                started_at: Some(report.started_at),
-                finished_at: report.finished_at,
-                diff: report.diff.as_deref(),
-                now,
-            },
-        )?;
+        let dep_id = report.deployment_id;
+        let host_owned = host.to_owned();
+        let phase = report.phase;
+        let previous_path = report.previous_path.clone();
+        let started_at = report.started_at;
+        let finished_at = report.finished_at;
+        let diff = report.diff.clone();
+        let outcome = self
+            .store
+            .run(move |store| {
+                store.update_phase(
+                    dep_id,
+                    &host_owned,
+                    &PhaseUpdate {
+                        phase,
+                        previous_path: previous_path.as_deref(),
+                        started_at: Some(started_at),
+                        finished_at,
+                        diff: diff.as_deref(),
+                        now,
+                    },
+                )
+            })
+            .await?;
         if let PhaseUpdateOutcome::Updated(ref updated) = outcome {
             self.github.notify_phase(host, report.deployment_id).await;
             if updated.phase.is_terminal() {
                 self.sessions.changed.notify_waiters();
+                let host_owned = host.to_owned();
+                if let Ok(Some(latest)) = self
+                    .store
+                    .run(move |store| store.latest_deployment_for_host(&host_owned))
+                    .await
+                    && latest.id != updated.id
+                    && latest.phase == DeployPhase::Queued
+                    && !latest.superseded
+                {
+                    let msg = if latest.is_rollback() {
+                        ServerMessage::Rollback {
+                            deployment_id: latest.id,
+                        }
+                    } else {
+                        ServerMessage::Deploy(DeployCommand {
+                            deployment_id: latest.id,
+                            store_path: latest.store_path,
+                            build_id: latest.build_id,
+                            force: latest.force,
+                        })
+                    };
+                    let _ = self.sessions.send(host, msg).await;
+                }
             }
         }
         Ok(outcome)
     }
 
     /// Persist a streamed log chunk (enforcing host ownership) and broadcast it to listeners.
-    pub fn handle_log_chunk(&self, host: &str, deployment_id: u64, seq: u64, text: &str) {
-        match self.store.append_log_chunk(deployment_id, host, seq, text) {
+    pub async fn handle_log_chunk(&self, host: &str, deployment_id: u64, seq: u64, text: &str) {
+        let host_owned = host.to_owned();
+        let text_owned = text.to_owned();
+        let res = self
+            .store
+            .run(move |store| store.append_log_chunk(deployment_id, &host_owned, seq, &text_owned))
+            .await;
+        match res {
             Ok(LogAppendOutcome::Inserted {
                 seq: stored_seq,
                 text: stored_text,
@@ -582,28 +676,35 @@ impl<G: GitHubApi> Orchestrator<G> {
     /// Returns an error if the host is invalid/unallowlisted, has no prior deployable entry, or SQLite fails.
     pub async fn retry_host(&self, host: &str) -> anyhow::Result<DeploymentRecord> {
         self.validate_operator_host(host)?;
-        let prev = self
+        let host_owned = host.to_owned();
+        let (prev_latest_id, dep) = self
             .store
-            .latest_non_rollback_deployment_for_host(host)?
-            .ok_or_else(|| anyhow::anyhow!("no non-rollback deployment found for host {host}"))?;
-        let prev_latest_id = self
-            .store
-            .latest_deployment_for_host(host)?
-            .map_or(prev.id, |d| d.id);
-        let dep = self.store.create_deployment(&NewDeployment {
-            host: host.to_owned(),
-            rev: prev.rev,
-            store_path: prev.store_path,
-            build_id: prev.build_id,
-            req_build_id: prev.req_build_id,
-            runlog_uuid: prev.runlog_uuid,
-            log_url: prev.log_url,
-            environment_url: prev.environment_url,
-            now: now_epoch_secs(),
-            force: true,
-            initial_phase: DeployPhase::Queued,
-            is_rollback: false,
-        })?;
+            .run(move |store| {
+                let prev = store
+                    .latest_non_rollback_deployment_for_host(&host_owned)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no non-rollback deployment found for host {host_owned}")
+                    })?;
+                let prev_latest_id = store
+                    .latest_deployment_for_host(&host_owned)?
+                    .map_or(prev.id, |d| d.id);
+                let dep = store.create_deployment(&NewDeployment {
+                    host: host_owned,
+                    rev: prev.rev,
+                    store_path: prev.store_path,
+                    build_id: prev.build_id,
+                    req_build_id: prev.req_build_id,
+                    runlog_uuid: prev.runlog_uuid,
+                    log_url: prev.log_url,
+                    environment_url: prev.environment_url,
+                    now: now_epoch_secs(),
+                    force: true,
+                    initial_phase: DeployPhase::Queued,
+                    is_rollback: false,
+                })?;
+                Ok((prev_latest_id, dep))
+            })
+            .await?;
         self.github
             .notify_queued(
                 host,
@@ -633,24 +734,29 @@ impl<G: GitHubApi> Orchestrator<G> {
     /// Returns an error if the host is invalid/unallowlisted or SQLite fails.
     pub async fn rollback_host(&self, host: &str) -> anyhow::Result<DeploymentRecord> {
         self.validate_operator_host(host)?;
-        let prev = self.store.latest_deployment_for_host(host)?;
-        let dep = self.store.create_deployment(&NewDeployment {
-            host: host.to_owned(),
-            rev: None,
-            store_path: "rollback".to_owned(),
-            build_id: None,
-            req_build_id: None,
-            runlog_uuid: None,
-            log_url: None,
-            environment_url: None,
-            now: now_epoch_secs(),
-            force: true,
-            initial_phase: DeployPhase::Queued,
-            is_rollback: true,
-        })?;
-        self.github
-            .notify_queued(host, dep.id, prev.map(|p| p.id), "")
-            .await;
+        let host_owned = host.to_owned();
+        let (prev_id, dep) = self
+            .store
+            .run(move |store| {
+                let prev = store.latest_deployment_for_host(&host_owned)?;
+                let dep = store.create_deployment(&NewDeployment {
+                    host: host_owned,
+                    rev: None,
+                    store_path: "rollback".to_owned(),
+                    build_id: None,
+                    req_build_id: None,
+                    runlog_uuid: None,
+                    log_url: None,
+                    environment_url: None,
+                    now: now_epoch_secs(),
+                    force: true,
+                    initial_phase: DeployPhase::Queued,
+                    is_rollback: true,
+                })?;
+                Ok((prev.map(|p| p.id), dep))
+            })
+            .await?;
+        self.github.notify_queued(host, dep.id, prev_id, "").await;
         let _ = self
             .sessions
             .send(
@@ -668,11 +774,22 @@ impl<G: GitHubApi> Orchestrator<G> {
     /// # Errors
     /// Returns an error if SQLite fails.
     pub async fn status_snapshot(&self) -> anyhow::Result<Vec<HostStatusRow>> {
-        let hosts = self.store.list_hosts(&self.allowlisted_hosts)?;
-        let mut rows = Vec::with_capacity(hosts.len());
-        for h in hosts {
+        let allowlisted = Arc::clone(&self.allowlisted_hosts);
+        let pairs = self
+            .store
+            .run(move |store| {
+                let hosts = store.list_hosts(&allowlisted)?;
+                let mut pairs = Vec::with_capacity(hosts.len());
+                for h in hosts {
+                    let latest = store.latest_deployment_for_host(&h.host)?;
+                    pairs.push((h, latest));
+                }
+                Ok(pairs)
+            })
+            .await?;
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (h, latest) in pairs {
             let (online, live_path) = self.sessions.status_of(&h.host).await;
-            let latest = self.store.latest_deployment_for_host(&h.host)?;
             rows.push(HostStatusRow {
                 host: h.host,
                 online,
@@ -689,14 +806,18 @@ impl<G: GitHubApi> Orchestrator<G> {
 
     /// Mark stale queued offline deployments inactive on GitHub.
     pub async fn sweep_timeouts(&self, now: i64) {
+        let timeout_secs = self.queued_timeout_secs;
         let Ok(candidates) = self
             .store
-            .list_timeout_candidates(now, self.queued_timeout_secs)
+            .run(move |store| store.list_timeout_candidates(now, timeout_secs))
+            .await
         else {
             return;
         };
         for dep in candidates {
-            if !self.sessions.is_online(&dep.host).await {
+            if dep.phase == DeployPhase::WaitingForPeers
+                || !self.sessions.is_online(&dep.host).await
+            {
                 self.github.notify_timeout(&dep.host, dep.id).await;
             }
         }

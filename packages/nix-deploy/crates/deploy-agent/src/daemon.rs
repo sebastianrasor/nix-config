@@ -3,31 +3,34 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
 use deploy_protocol::frames::{read_frame, write_frame};
 use deploy_protocol::{
     AgentMessage, DEPLOY_ALPN, DeployCommand, DeployPhase, PathKind, PhaseReport, ServerMessage,
-    StreamKind, WorkerMessage, WorkerReply,
+    StreamKind, WorkerMessage, WorkerReply, is_safe_store_path,
 };
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
+use tokio::io::AsyncWrite;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::cache_proxy::{CacheProxyHandle, connection_path_kind, start_cache_proxy};
 use crate::state::{
-    list_pending_reports, read_active_deployment, read_system_link, remove_active_deployment,
-    remove_pending_report, write_active_deployment, write_pending_report,
+    list_pending_reports, pending_report_path, read_active_deployment, read_pending_report,
+    read_system_link, remove_active_deployment, remove_pending_report, write_active_deployment,
+    write_pending_report,
 };
 use crate::switch::{HostRole, RollbackMode, SleepInhibit, SwitchPolicy};
 
@@ -35,8 +38,15 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const ACTIVE_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(15);
+const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const PROXY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const IS_ACTIVE_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEMD_RUN_TIMEOUT: Duration = Duration::from_secs(30);
+const RESYNC_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_WORKER_CONNS: usize = 32;
 const CONTROL_OUTBOX_CAPACITY: usize = 128;
 const LOG_OUTBOX_CAPACITY: usize = 64;
@@ -154,10 +164,10 @@ impl SystemdSwitchLauncher {
     }
 
     async fn run_cmd(mut cmd: Command) -> anyhow::Result<()> {
-        let status = cmd
-            .stdin(Stdio::null())
-            .status()
+        cmd.kill_on_drop(true).stdin(Stdio::null());
+        let status = tokio::time::timeout(SYSTEMD_RUN_TIMEOUT, cmd.status())
             .await
+            .with_context(|| format!("systemd-run timed out after {SYSTEMD_RUN_TIMEOUT:?}"))?
             .context("spawn systemd-run")?;
         anyhow::ensure!(status.success(), "systemd-run exited with {status}");
         Ok(())
@@ -166,13 +176,12 @@ impl SystemdSwitchLauncher {
 
 impl SwitchLauncher for SystemdSwitchLauncher {
     async fn is_active(&self) -> bool {
-        let Ok(out) = Command::new("systemctl")
-            .args(["is-active", &format!("{SWITCH_UNIT}.service")])
+        let mut cmd = Command::new("systemctl");
+        cmd.args(["is-active", &format!("{SWITCH_UNIT}.service")])
+            .kill_on_drop(true)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await
-        else {
+            .stderr(Stdio::null());
+        let Ok(Ok(out)) = tokio::time::timeout(IS_ACTIVE_TIMEOUT, cmd.output()).await else {
             return false;
         };
         matches!(
@@ -219,6 +228,8 @@ struct SharedState {
     ack_waiters: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     active_deployment: Mutex<Option<u64>>,
     next_nonce: AtomicU64,
+    resync_pending: AtomicBool,
+    resync_watcher_active: AtomicBool,
 }
 
 impl SharedState {
@@ -231,6 +242,8 @@ impl SharedState {
             ack_waiters: Mutex::new(HashMap::new()),
             active_deployment: Mutex::new(initial_active),
             next_nonce: AtomicU64::new(1),
+            resync_pending: AtomicBool::new(false),
+            resync_watcher_active: AtomicBool::new(false),
         }
     }
 
@@ -293,10 +306,16 @@ impl SharedState {
             self.verify_waiters.lock().await.remove(&nonce);
             return false;
         }
-        let ok = tokio::time::timeout(timeout, rx).await.is_ok();
+        let ok = matches!(tokio::time::timeout(timeout, rx).await, Ok(Ok(())));
         self.verify_waiters.lock().await.remove(&nonce);
         ok
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
 }
 
 fn own_uid() -> anyhow::Result<u32> {
@@ -305,22 +324,56 @@ fn own_uid() -> anyhow::Result<u32> {
         .map(|m| m.uid())
 }
 
-fn bind_worker_socket(path: &Path) -> anyhow::Result<UnixListener> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .with_context(|| format!("create worker socket dir {}", parent.display()))?;
+fn bind_worker_socket(path: &Path) -> anyhow::Result<(UnixListener, SocketIdentity)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .with_context(|| format!("create worker socket dir {}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("worker socket path must have a valid UTF-8 filename")?;
+    let tmp_path = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let listener = UnixListener::bind(&tmp_path)
+        .with_context(|| format!("bind temp worker socket {}", tmp_path.display()))?;
+    if let Err(err) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("chmod 0600 {}", tmp_path.display()));
     }
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("bind worker socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 0600 {}", path.display()))?;
-    Ok(listener)
+    let meta = match std::fs::symlink_metadata(&tmp_path) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("stat {}", tmp_path.display()));
+        }
+    };
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("rename worker socket {}", path.display()));
+    }
+    Ok((
+        listener,
+        SocketIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+    ))
+}
+
+fn remove_socket_if_matches(path: &Path, expected: SocketIdentity) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+        && meta.dev() == expected.dev
+        && meta.ino() == expected.ino
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 async fn handle_worker_conn(
@@ -364,8 +417,11 @@ async fn handle_worker_conn(
             Some(WorkerReply::Ok)
         }
         WorkerMessage::LogChunk(chunk) => {
-            let _ = state.try_send_log(AgentMessage::LogChunk(chunk)).await;
-            Some(WorkerReply::Ok)
+            if state.try_send_log(AgentMessage::LogChunk(chunk)).await {
+                Some(WorkerReply::Ok)
+            } else {
+                Some(WorkerReply::Dropped)
+            }
         }
         WorkerMessage::VerifyConnectivity { timeout_secs } => {
             let reachable = state
@@ -402,9 +458,10 @@ async fn handle_final_report(
         .send_control(AgentMessage::PendingReport(report))
         .await;
     let acked = sent
-        && tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .is_ok();
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(5), rx).await,
+            Ok(Ok(()))
+        );
     state.ack_waiters.lock().await.remove(&dep_id);
     if acked {
         Some(WorkerReply::Acked)
@@ -451,34 +508,106 @@ fn target_endpoint_addr(cfg: &DaemonConfig) -> EndpointAddr {
         })
 }
 
-fn spawn_session_writer(
-    mut send: iroh::endpoint::SendStream,
+async fn run_session_writer<W: AsyncWrite + Unpin + Send>(
+    mut send: W,
     mut control_rx: mpsc::Receiver<AgentMessage>,
     mut log_rx: mpsc::Receiver<AgentMessage>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut logs_open = true;
-        loop {
-            let msg = tokio::select! {
-                biased;
-                maybe_ctrl = control_rx.recv() => {
-                    let Some(msg) = maybe_ctrl else { break };
-                    msg
-                }
-                maybe_log = log_rx.recv(), if logs_open => {
-                    let Some(msg) = maybe_log else {
-                        logs_open = false;
-                        continue;
-                    };
-                    msg
-                }
-            };
-            if write_frame(&mut send, &msg).await.is_err() {
+    write_timeout: Duration,
+    session_cancel: CancellationToken,
+) -> W {
+    let mut logs_open = true;
+    loop {
+        let msg = tokio::select! {
+            biased;
+            () = session_cancel.cancelled() => break,
+            maybe_ctrl = control_rx.recv() => {
+                let Some(msg) = maybe_ctrl else { break };
+                msg
+            }
+            maybe_log = log_rx.recv(), if logs_open => {
+                let Some(msg) = maybe_log else {
+                    logs_open = false;
+                    continue;
+                };
+                msg
+            }
+        };
+        match tokio::time::timeout(write_timeout, write_frame(&mut send, &msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "session writer failed; closing session");
+                session_cancel.cancel();
+                break;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = write_timeout.as_secs(),
+                    "session writer timed out; closing session"
+                );
+                session_cancel.cancel();
                 break;
             }
         }
+    }
+    send
+}
+
+fn spawn_session_writer(
+    send: iroh::endpoint::SendStream,
+    control_rx: mpsc::Receiver<AgentMessage>,
+    log_rx: mpsc::Receiver<AgentMessage>,
+    session_cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut send = run_session_writer(
+            send,
+            control_rx,
+            log_rx,
+            WRITE_FRAME_TIMEOUT,
+            session_cancel,
+        )
+        .await;
         let _ = send.finish();
     })
+}
+
+async fn write_session_handshake<W: AsyncWrite + Unpin + Send>(
+    send: &mut W,
+    state_dir: &Path,
+    hello: &AgentMessage,
+    write_timeout: Duration,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(write_timeout, write_frame(send, &StreamKind::Control))
+        .await
+        .context("send stream discriminator timed out")?
+        .context("send stream discriminator")?;
+    // Replay durable completion reports before Hello so the server sees terminal outcomes
+    // before deciding whether to re-dispatch a queued deploy or rollback.
+    for pending in list_pending_reports(state_dir) {
+        tokio::time::timeout(
+            write_timeout,
+            write_frame(send, &AgentMessage::PendingReport(pending)),
+        )
+        .await
+        .context("replay pending report timed out")?
+        .context("replay pending report")?;
+    }
+    tokio::time::timeout(write_timeout, write_frame(send, hello))
+        .await
+        .context("send Hello timed out")?
+        .context("send Hello")?;
+    Ok(())
+}
+
+async fn build_hello(cfg: &DaemonConfig, conn: &Connection, state: &SharedState) -> AgentMessage {
+    let active_deployment_id = *state.active_deployment.lock().await;
+    AgentMessage::Hello {
+        host: cfg.host.clone(),
+        current_system: read_system_link("/run/current-system"),
+        booted_system: read_system_link("/run/booted-system"),
+        active_deployment_id,
+        path_kind: connection_path_kind(conn),
+    }
 }
 
 async fn run_session<L: SwitchLauncher>(
@@ -486,47 +615,44 @@ async fn run_session<L: SwitchLauncher>(
     conn: Connection,
     state: &Arc<SharedState>,
     proxy: &CacheProxyHandle,
-    launcher: &L,
+    launcher: &Arc<L>,
     shutdown: &CancellationToken,
     handshake_ok: &mut bool,
 ) -> anyhow::Result<()> {
+    let session_cancel = shutdown.child_token();
     let mut writer_task: Option<tokio::task::JoinHandle<()>> = None;
     let res = async {
-        let (mut send, mut recv) = conn.open_bi().await.context("open control bi-stream")?;
-        write_frame(&mut send, &StreamKind::Control)
-            .await
-            .context("send stream discriminator")?;
+        let (mut send, mut recv) = tokio::select! {
+            () = session_cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(OPEN_BI_TIMEOUT, conn.open_bi()) => {
+                res.context("open control bi-stream timed out")?
+                    .context("open control bi-stream")?
+            }
+        };
 
         let (control_tx, control_rx) = mpsc::channel::<AgentMessage>(CONTROL_OUTBOX_CAPACITY);
         let (log_tx, log_rx) = mpsc::channel::<AgentMessage>(LOG_OUTBOX_CAPACITY);
 
-        let path_kind = connection_path_kind(&conn);
-        let active_deployment_id = *state.active_deployment.lock().await;
-        let hello = AgentMessage::Hello {
-            host: cfg.host.clone(),
-            current_system: read_system_link("/run/current-system"),
-            booted_system: read_system_link("/run/booted-system"),
-            active_deployment_id,
-            path_kind,
-        };
-        write_frame(&mut send, &hello).await.context("send Hello")?;
-        for pending in list_pending_reports(&cfg.state_dir) {
-            write_frame(&mut send, &AgentMessage::PendingReport(pending))
-                .await
-                .context("replay pending report")?;
-        }
+        let hello = build_hello(cfg, &conn, state).await;
+        write_session_handshake(&mut send, &cfg.state_dir, &hello, HANDSHAKE_WRITE_TIMEOUT)
+            .await?;
 
         *handshake_ok = true;
         state.conn_tx.send_replace(Some(conn.clone()));
         *state.outbox.lock().await = Some(Outbox { control_tx, log_tx });
-        writer_task = Some(spawn_session_writer(send, control_rx, log_rx));
+        writer_task = Some(spawn_session_writer(
+            send,
+            control_rx,
+            log_rx,
+            session_cancel.clone(),
+        ));
 
         loop {
             tokio::select! {
-                () = shutdown.cancelled() => break Ok(()),
+                () = session_cancel.cancelled() => break Ok(()),
                 frame = read_frame::<_, ServerMessage>(&mut recv) => match frame {
                     Ok(Some(msg)) => {
-                        handle_server_msg(cfg, &conn, state, proxy, launcher, msg).await;
+                        handle_server_msg(cfg, &conn, state, proxy, launcher, &session_cancel, msg).await;
                     }
                     Ok(None) => break Ok(()),
                     Err(err) => break Err(err.into()),
@@ -536,31 +662,129 @@ async fn run_session<L: SwitchLauncher>(
     }
     .await;
 
+    session_cancel.cancel();
     if let Some(task) = writer_task {
         task.abort();
     }
     *state.outbox.lock().await = None;
     state.conn_tx.send_replace(None);
     state.verify_waiters.lock().await.clear();
+    state.ack_waiters.lock().await.clear();
     res
+}
+
+fn schedule_resync<L: SwitchLauncher>(
+    cfg: &DaemonConfig,
+    conn: &Connection,
+    state: &Arc<SharedState>,
+    launcher: &Arc<L>,
+    session_cancel: &CancellationToken,
+) {
+    state.resync_pending.store(true, Ordering::Release);
+    if state
+        .resync_watcher_active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let cfg = cfg.clone();
+    let conn = conn.clone();
+    let state = Arc::clone(state);
+    let launcher = Arc::clone(launcher);
+    let cancel = session_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            while launcher.is_active().await {
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        state.resync_watcher_active.store(false, Ordering::Release);
+                        return;
+                    }
+                    () = tokio::time::sleep(RESYNC_POLL_INTERVAL) => {}
+                }
+            }
+            if state.resync_pending.swap(false, Ordering::AcqRel) {
+                let hello = build_hello(&cfg, &conn, &state).await;
+                if !state.send_control(hello).await {
+                    cancel.cancel();
+                    state.resync_watcher_active.store(false, Ordering::Release);
+                    return;
+                }
+            }
+            state.resync_watcher_active.store(false, Ordering::Release);
+            if !state.resync_pending.load(Ordering::Acquire) {
+                return;
+            }
+            if state
+                .resync_watcher_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+}
+
+async fn replay_if_pending_report(
+    cfg: &DaemonConfig,
+    state: &SharedState,
+    deployment_id: u64,
+) -> bool {
+    if !pending_report_path(&cfg.state_dir, deployment_id).exists() {
+        return false;
+    }
+    tracing::info!(
+        deployment_id,
+        "skipping command because local pending report already exists"
+    );
+    if let Some(pending) = read_pending_report(&cfg.state_dir, deployment_id) {
+        let _ = state
+            .send_control(AgentMessage::PendingReport(pending))
+            .await;
+    }
+    true
 }
 
 async fn handle_deploy_cmd<L: SwitchLauncher>(
     cfg: &DaemonConfig,
     conn: &Connection,
-    state: &SharedState,
+    state: &Arc<SharedState>,
     proxy: &CacheProxyHandle,
-    launcher: &L,
+    launcher: &Arc<L>,
+    session_cancel: &CancellationToken,
     deploy: DeployCommand,
 ) {
+    if replay_if_pending_report(cfg, state, deploy.deployment_id).await {
+        return;
+    }
     if launcher.is_active().await {
         tracing::info!(
             deployment_id = deploy.deployment_id,
-            "ignoring deploy command while deploy-switch is active"
+            "deferring deploy command while deploy-switch is active"
         );
+        schedule_resync(cfg, conn, state, launcher, session_cancel);
         return;
     }
     let current = read_system_link("/run/current-system");
+    if !is_safe_store_path(&deploy.store_path) {
+        tracing::error!(
+            deployment_id = deploy.deployment_id,
+            store_path = %deploy.store_path,
+            "rejecting deploy command with unsafe store path"
+        );
+        report_launch_failure(
+            cfg,
+            state,
+            deploy.deployment_id,
+            deploy.store_path,
+            current,
+            DeployPhase::FailedSwitch,
+        )
+        .await;
+        return;
+    }
     if !deploy.force && current.as_deref() == Some(deploy.store_path.as_str()) {
         let now = jiff::Timestamp::now().as_second();
         let report = PhaseReport {
@@ -618,15 +842,21 @@ async fn handle_deploy_cmd<L: SwitchLauncher>(
 
 async fn handle_rollback_cmd<L: SwitchLauncher>(
     cfg: &DaemonConfig,
-    state: &SharedState,
-    launcher: &L,
+    conn: &Connection,
+    state: &Arc<SharedState>,
+    launcher: &Arc<L>,
+    session_cancel: &CancellationToken,
     deployment_id: u64,
 ) {
+    if replay_if_pending_report(cfg, state, deployment_id).await {
+        return;
+    }
     if launcher.is_active().await {
         tracing::info!(
             deployment_id,
-            "ignoring rollback while deploy-switch is active"
+            "deferring rollback while deploy-switch is active"
         );
+        schedule_resync(cfg, conn, state, launcher, session_cancel);
         return;
     }
     state
@@ -658,9 +888,10 @@ async fn handle_rollback_cmd<L: SwitchLauncher>(
 async fn handle_server_msg<L: SwitchLauncher>(
     cfg: &DaemonConfig,
     conn: &Connection,
-    state: &SharedState,
+    state: &Arc<SharedState>,
     proxy: &CacheProxyHandle,
-    launcher: &L,
+    launcher: &Arc<L>,
+    session_cancel: &CancellationToken,
     msg: ServerMessage,
 ) {
     match msg {
@@ -684,10 +915,10 @@ async fn handle_server_msg<L: SwitchLauncher>(
             }
         }
         ServerMessage::Deploy(deploy) => {
-            handle_deploy_cmd(cfg, conn, state, proxy, launcher, deploy).await;
+            handle_deploy_cmd(cfg, conn, state, proxy, launcher, session_cancel, deploy).await;
         }
         ServerMessage::Rollback { deployment_id } => {
-            handle_rollback_cmd(cfg, state, launcher, deployment_id).await;
+            handle_rollback_cmd(cfg, conn, state, launcher, session_cancel, deployment_id).await;
         }
     }
 }
@@ -700,6 +931,7 @@ fn spawn_worker_accept_loop(
     worker_stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let worker_permits = Arc::new(Semaphore::new(MAX_WORKER_CONNS));
+    let tracker = TaskTracker::new();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -712,7 +944,7 @@ fn spawn_worker_accept_loop(
                         };
                         let st = Arc::clone(&worker_state);
                         let dir = worker_state_dir.clone();
-                        tokio::spawn(async move {
+                        tracker.spawn(async move {
                             let _permit = permit;
                             handle_worker_conn(stream, st, dir, expected_uid).await;
                         });
@@ -721,6 +953,8 @@ fn spawn_worker_accept_loop(
                 }
             }
         }
+        tracker.close();
+        let _ = tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, tracker.wait()).await;
     })
 }
 
@@ -735,6 +969,57 @@ fn register_mdns(cfg: &DaemonConfig, endpoint: &Endpoint) {
             }
         }
         Err(err) => tracing::warn!(error = %err, "mDNS address lookup unavailable"),
+    }
+}
+
+async fn connect_and_run_once<L: SwitchLauncher>(
+    cfg: &DaemonConfig,
+    endpoint: &Endpoint,
+    state: &Arc<SharedState>,
+    proxy: &CacheProxyHandle,
+    launcher: &Arc<L>,
+    shutdown: &CancellationToken,
+    backoff: &mut Duration,
+) {
+    let addr = target_endpoint_addr(cfg);
+    let connect_res = tokio::select! {
+        () = shutdown.cancelled() => return,
+        res = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, DEPLOY_ALPN)) => res,
+    };
+    match connect_res {
+        Ok(Ok(conn)) => {
+            tracing::info!(
+                path = connection_path_kind(&conn).as_str(),
+                "connected to deploy-server"
+            );
+            let mut handshake_ok = false;
+            if let Err(err) = run_session(
+                cfg,
+                conn,
+                state,
+                proxy,
+                launcher,
+                shutdown,
+                &mut handshake_ok,
+            )
+            .await
+            {
+                tracing::warn!(error = %format!("{err:#}"), "session ended with error");
+            }
+            if handshake_ok {
+                *backoff = INITIAL_BACKOFF;
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, backoff_secs = backoff.as_secs(), "connect failed");
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = CONNECT_TIMEOUT.as_secs(),
+                backoff_secs = backoff.as_secs(),
+                "connect timed out"
+            );
+        }
     }
 }
 
@@ -761,9 +1046,10 @@ pub async fn run_agent_with_endpoint<L: SwitchLauncher>(
 
     register_mdns(cfg, &endpoint);
 
+    let launcher = Arc::new(launcher);
     let state = Arc::new(SharedState::new(initial_active));
     let proxy = start_cache_proxy(state.conn_tx.subscribe(), shutdown.clone()).await?;
-    let worker_listener = bind_worker_socket(&cfg.worker_socket)?;
+    let (worker_listener, worker_socket_id) = bind_worker_socket(&cfg.worker_socket)?;
     let worker_task = spawn_worker_accept_loop(
         worker_listener,
         Arc::clone(&state),
@@ -783,45 +1069,18 @@ pub async fn run_agent_with_endpoint<L: SwitchLauncher>(
 
     let mut backoff = INITIAL_BACKOFF;
     while !shutdown.is_cancelled() {
-        let addr = target_endpoint_addr(cfg);
-        let connect_res = tokio::select! {
-            () = shutdown.cancelled() => break,
-            res = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, DEPLOY_ALPN)) => res,
-        };
-        match connect_res {
-            Ok(Ok(conn)) => {
-                tracing::info!(
-                    path = connection_path_kind(&conn).as_str(),
-                    "connected to deploy-server"
-                );
-                let mut handshake_ok = false;
-                if let Err(err) = run_session(
-                    cfg,
-                    conn,
-                    &state,
-                    &proxy,
-                    &launcher,
-                    &shutdown,
-                    &mut handshake_ok,
-                )
-                .await
-                {
-                    tracing::warn!(error = %format!("{err:#}"), "session ended with error");
-                }
-                if handshake_ok {
-                    backoff = INITIAL_BACKOFF;
-                }
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, backoff_secs = backoff.as_secs(), "connect failed");
-            }
-            Err(_) => {
-                tracing::warn!(
-                    timeout_secs = CONNECT_TIMEOUT.as_secs(),
-                    backoff_secs = backoff.as_secs(),
-                    "connect timed out"
-                );
-            }
+        connect_and_run_once(
+            cfg,
+            &endpoint,
+            &state,
+            &proxy,
+            &launcher,
+            &shutdown,
+            &mut backoff,
+        )
+        .await;
+        if shutdown.is_cancelled() {
+            break;
         }
         let has_active = state.active_deployment.lock().await.is_some();
         let sleep_for = if has_active {
@@ -836,8 +1095,12 @@ pub async fn run_agent_with_endpoint<L: SwitchLauncher>(
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 
-    worker_task.abort();
-    let _ = std::fs::remove_file(&cfg.worker_socket);
+    let _ = tokio::time::timeout(
+        WORKER_SHUTDOWN_TIMEOUT + Duration::from_secs(1),
+        worker_task,
+    )
+    .await;
+    remove_socket_if_matches(&cfg.worker_socket, worker_socket_id);
     let mut proxy_task = proxy.task;
     if tokio::time::timeout(PROXY_SHUTDOWN_TIMEOUT, &mut proxy_task)
         .await
@@ -928,13 +1191,19 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = Arc::new(SharedState::new(Some(10)));
         let sock = tmp.path().join("sub").join("worker.sock");
-        let listener = bind_worker_socket(&sock).expect("bind worker socket");
+        let (listener, sock_id) = bind_worker_socket(&sock).expect("bind worker socket");
         let mode = std::fs::metadata(sock.parent().expect("parent"))
             .expect("stat parent")
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+        let sock_mode = std::fs::symlink_metadata(&sock)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600);
         let uid = own_uid().expect("uid");
 
         let st = Arc::clone(&state);
@@ -956,5 +1225,168 @@ mod tests {
         server_task.await.expect("server");
         // Terminal report for deployment 9 must not clear active deployment 10.
         assert_eq!(*state.active_deployment.lock().await, Some(10));
+
+        // Replacing the socket path atomically (before the old inode is freed) guarantees a
+        // distinct (dev, ino) so remove_socket_if_matches must leave the replacement intact.
+        let replacement = tmp.path().join("replacement");
+        std::fs::write(&replacement, b"new-instance").expect("create replacement");
+        std::fs::rename(&replacement, &sock).expect("replace socket");
+        remove_socket_if_matches(&sock, sock_id);
+        assert!(sock.exists());
+    }
+
+    #[tokio::test]
+    async fn verify_connectivity_and_final_report_return_false_on_disconnect() {
+        let state = Arc::new(SharedState::new(None));
+        let (control_tx, mut control_rx) = mpsc::channel(4);
+        let (log_tx, _log_rx) = mpsc::channel(1);
+        *state.outbox.lock().await = Some(Outbox { control_tx, log_tx });
+
+        let st = Arc::clone(&state);
+        let verify_task =
+            tokio::spawn(async move { st.verify_connectivity(Duration::from_secs(5)).await });
+        let msg = control_rx.recv().await.expect("VerifyRequest");
+        assert!(matches!(msg, AgentMessage::VerifyRequest { .. }));
+        // Simulate run_session disconnect clearing waiters.
+        state.verify_waiters.lock().await.clear();
+        assert!(!verify_task.await.expect("verify task"));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let st = Arc::clone(&state);
+        let dir = tmp.path().to_path_buf();
+        let report_task = tokio::spawn(async move {
+            handle_final_report(&st, &dir, sample_report(77, DeployPhase::Succeeded)).await
+        });
+        let msg = control_rx.recv().await.expect("PendingReport");
+        assert!(matches!(msg, AgentMessage::PendingReport(_)));
+        state.ack_waiters.lock().await.clear();
+        assert_eq!(
+            report_task.await.expect("report task"),
+            Some(WorkerReply::Ok)
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_replays_pending_reports_before_hello() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pending = sample_report(55, DeployPhase::RolledBack);
+        write_pending_report(tmp.path(), &pending).expect("write pending");
+        let hello = AgentMessage::Hello {
+            host: "nephele".to_owned(),
+            current_system: None,
+            booted_system: None,
+            active_deployment_id: None,
+            path_kind: PathKind::Direct,
+        };
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        write_session_handshake(&mut client, tmp.path(), &hello, Duration::from_secs(5))
+            .await
+            .expect("handshake");
+
+        let kind: StreamKind = read_frame(&mut server).await.expect("read").expect("kind");
+        assert_eq!(kind, StreamKind::Control);
+        let first: AgentMessage = read_frame(&mut server).await.expect("read").expect("first");
+        assert_eq!(first, AgentMessage::PendingReport(pending));
+        let second: AgentMessage = read_frame(&mut server)
+            .await
+            .expect("read")
+            .expect("second");
+        assert_eq!(second, hello);
+    }
+
+    #[tokio::test]
+    async fn session_writer_cancels_session_on_write_timeout() {
+        let (client, _server) = tokio::io::duplex(16);
+        let (control_tx, control_rx) = mpsc::channel(4);
+        let (_log_tx, log_rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let writer = tokio::spawn(run_session_writer(
+            client,
+            control_rx,
+            log_rx,
+            Duration::from_millis(80),
+            cancel.clone(),
+        ));
+        // Payload far exceeds the 16-byte duplex buffer with nobody reading, forcing a write stall.
+        control_tx
+            .send(AgentMessage::Hello {
+                host: "x".repeat(200),
+                current_system: None,
+                booted_system: None,
+                active_deployment_id: None,
+                path_kind: PathKind::Direct,
+            })
+            .await
+            .expect("send hello");
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .expect("write timeout must cancel session");
+        let _ = writer.await;
+    }
+
+    #[tokio::test]
+    async fn log_chunk_returns_dropped_when_offline_or_full() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(SharedState::new(None));
+        let (listener, _) =
+            bind_worker_socket(&tmp.path().join("worker.sock")).expect("bind worker socket");
+        let uid = own_uid().expect("uid");
+        let st = Arc::clone(&state);
+        let dir = tmp.path().to_path_buf();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_worker_conn(stream, st, dir, uid).await;
+        });
+
+        let mut client = UnixStream::connect(tmp.path().join("worker.sock"))
+            .await
+            .expect("connect");
+        write_frame(
+            &mut client,
+            &WorkerMessage::LogChunk(deploy_protocol::LogChunk {
+                deployment_id: 1,
+                seq: 0,
+                text: "offline\n".to_owned(),
+            }),
+        )
+        .await
+        .expect("write chunk");
+        let reply: WorkerReply = read_frame(&mut client).await.expect("read").expect("reply");
+        assert_eq!(reply, WorkerReply::Dropped);
+        srv.await.expect("srv");
+    }
+
+    #[tokio::test]
+    async fn replay_if_pending_report_resends_and_skips() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pending = sample_report(88, DeployPhase::RolledBack);
+        write_pending_report(tmp.path(), &pending).expect("write pending");
+        let (_, server_id) = deploy_protocol::keys::generate_keypair();
+        let cfg = DaemonConfig {
+            host: "nephele".to_owned(),
+            server_endpoint_id: server_id,
+            state_dir: tmp.path().to_path_buf(),
+            worker_socket: tmp.path().join("worker.sock"),
+            policy: SwitchPolicy {
+                role: HostRole::Agent,
+                rollback: RollbackMode::Enabled,
+                confirm_timeout_secs: 10,
+                critical_units: Vec::new(),
+                inhibit_sleep: SleepInhibit::Disabled,
+            },
+            server_addr_hints: Vec::new(),
+            mdns: MdnsMode::Disabled,
+        };
+        let state = SharedState::new(None);
+        let (control_tx, mut control_rx) = mpsc::channel(4);
+        let (log_tx, _log_rx) = mpsc::channel(1);
+        *state.outbox.lock().await = Some(Outbox { control_tx, log_tx });
+
+        assert!(replay_if_pending_report(&cfg, &state, 88).await);
+        assert_eq!(
+            control_rx.recv().await,
+            Some(AgentMessage::PendingReport(pending))
+        );
+        assert!(!replay_if_pending_report(&cfg, &state, 89).await);
     }
 }

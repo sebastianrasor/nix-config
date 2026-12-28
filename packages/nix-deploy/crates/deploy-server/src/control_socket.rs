@@ -1,6 +1,6 @@
 //! Unix domain socket control server powering `deploy notify`, `status`, `retry`, `rollback`, and `logs`.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,10 +8,12 @@ use std::time::Duration;
 use anyhow::Context;
 use deploy_protocol::frames::{read_frame, write_frame};
 use deploy_protocol::{ControlEvent, ControlRequest};
+use serde::Serialize;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::github::GitHubApi;
 use crate::notify::{GitCommitVerifier, HttpHydraFetcher, NotifyConfig, run_notify};
@@ -20,9 +22,76 @@ use crate::store::Store;
 
 const MAX_CONTROL_CLIENTS: usize = 32;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Keep raw chunks well under `MAX_FRAME_BYTES` (1 MiB) even with JSON control-char escaping.
 const LOG_STREAM_CHUNK_BYTES: usize = 128 * 1024;
 const NOTIFY_LINE_CHANNEL_CAPACITY: usize = 256;
+
+async fn write_control_frame<T: Serialize + Sync>(stream: &mut UnixStream, value: &T) -> bool {
+    matches!(
+        tokio::time::timeout(CONTROL_WRITE_TIMEOUT, write_frame(stream, value)).await,
+        Ok(Ok(()))
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+fn bind_control_socket(path: &Path) -> anyhow::Result<(UnixListener, SocketIdentity)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o750)
+        .create(parent)
+        .with_context(|| format!("create socket dir {}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("control socket path must have a valid UTF-8 filename")?;
+    let tmp_path = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let listener = UnixListener::bind(&tmp_path)
+        .with_context(|| format!("bind temp control socket {}", tmp_path.display()))?;
+    if let Err(err) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o660)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("chmod 0660 {}", tmp_path.display()));
+    }
+    let meta = match std::fs::symlink_metadata(&tmp_path) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("stat {}", tmp_path.display()));
+        }
+    };
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("rename control socket {}", path.display()));
+    }
+    Ok((
+        listener,
+        SocketIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+    ))
+}
+
+fn remove_socket_if_matches(path: &Path, expected: SocketIdentity) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+        && meta.dev() == expected.dev
+        && meta.ino() == expected.ino
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 /// Bind a mode-`0660` Unix socket at `path` and spawn the control listener loop.
 ///
@@ -34,19 +103,10 @@ pub fn start_control_socket<G: GitHubApi>(
     notify_cfg: Arc<NotifyConfig>,
     shutdown: CancellationToken,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create socket dir {}", parent.display()))?;
-    }
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("bind control socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .with_context(|| format!("chmod 0660 {}", path.display()))?;
-
+    let (listener, sock_id) = bind_control_socket(path)?;
+    let sock_path = path.to_path_buf();
     let client_sem = Arc::new(Semaphore::new(MAX_CONTROL_CLIENTS));
+    let clients = TaskTracker::new();
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -60,7 +120,7 @@ pub fn start_control_socket<G: GitHubApi>(
                         let o = orch.clone();
                         let n = Arc::clone(&notify_cfg);
                         let s = shutdown.clone();
-                        tokio::spawn(async move {
+                        clients.spawn(async move {
                             let _permit = permit;
                             handle_client(stream, o, n, s).await;
                         });
@@ -69,6 +129,14 @@ pub fn start_control_socket<G: GitHubApi>(
                 }
             }
         }
+        clients.close();
+        if tokio::time::timeout(CONTROL_SHUTDOWN_TIMEOUT, clients.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out waiting for control socket clients to finish");
+        }
+        remove_socket_if_matches(&sock_path, sock_id);
     });
     Ok(task)
 }
@@ -110,7 +178,7 @@ async fn handle_client<G: GitHubApi>(
             (stream, event)
         }
     };
-    let _ = write_frame(&mut stream, &event).await;
+    let _ = write_control_frame(&mut stream, &event).await;
 }
 
 async fn dispatch_request<G: GitHubApi>(
@@ -122,12 +190,12 @@ async fn dispatch_request<G: GitHubApi>(
     match req {
         ControlRequest::Status => {
             let hosts = orch.status_snapshot().await?;
-            let _ = write_frame(stream, &ControlEvent::StatusSnapshot { hosts }).await;
+            let _ = write_control_frame(stream, &ControlEvent::StatusSnapshot { hosts }).await;
             Ok(0)
         }
         ControlRequest::Retry { host } => {
             let dep = orch.retry_host(&host).await?;
-            let _ = write_frame(
+            let _ = write_control_frame(
                 stream,
                 &ControlEvent::LogLine {
                     stderr: false,
@@ -142,7 +210,7 @@ async fn dispatch_request<G: GitHubApi>(
         }
         ControlRequest::Rollback { host } => {
             let dep = orch.rollback_host(&host).await?;
-            let _ = write_frame(
+            let _ = write_control_frame(
                 stream,
                 &ControlEvent::LogLine {
                     stderr: false,
@@ -184,11 +252,7 @@ async fn handle_notify<G: GitHubApi>(
         let mut s = stream;
         let mut open = true;
         while let Some((stderr, line)) = line_rx.recv().await {
-            if open
-                && write_frame(&mut s, &ControlEvent::LogLine { stderr, line })
-                    .await
-                    .is_err()
-            {
+            if open && !write_control_frame(&mut s, &ControlEvent::LogLine { stderr, line }).await {
                 open = false;
             }
         }
@@ -228,30 +292,27 @@ async fn handle_notify<G: GitHubApi>(
     (stream, event)
 }
 
-async fn write_log_chunked(stream: &mut UnixStream, text: &str) -> Result<(), ()> {
+async fn write_log_chunked(stream: &mut UnixStream, text: &str) -> bool {
     let mut start = 0;
     while start < text.len() {
-        let mut end = start.saturating_add(LOG_STREAM_CHUNK_BYTES).min(text.len());
-        while end > start && !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end =
+            text.floor_char_boundary(start.saturating_add(LOG_STREAM_CHUNK_BYTES).min(text.len()));
         if end == start {
             break;
         }
-        if write_frame(
+        if !write_control_frame(
             stream,
             &ControlEvent::LogChunk {
                 text: text[start..end].to_owned(),
             },
         )
         .await
-        .is_err()
         {
-            return Err(());
+            return false;
         }
         start = end;
     }
-    Ok(())
+    true
 }
 
 async fn drain_new_from_db(
@@ -259,21 +320,25 @@ async fn drain_new_from_db(
     store: &Store,
     deployment_id: u64,
     last_seq: &mut Option<u64>,
-) -> Result<(), ()> {
-    let chunks = match store.get_log_chunks_after(deployment_id, *last_seq) {
+) -> bool {
+    let after = *last_seq;
+    let chunks = match store
+        .run(move |s| s.get_log_chunks_after(deployment_id, after))
+        .await
+    {
         Ok(c) => c,
         Err(err) => {
             tracing::warn!(deployment_id, error = %format!("{err:#}"), "failed to read log chunks from SQLite");
-            return Ok(());
+            return true;
         }
     };
     for (seq, text) in chunks {
-        if !text.is_empty() {
-            write_log_chunked(stream, &text).await?;
+        if !text.is_empty() && !write_log_chunked(stream, &text).await {
+            return false;
         }
         *last_seq = Some(seq);
     }
-    Ok(())
+    true
 }
 
 async fn handle_logs<G: GitHubApi>(
@@ -284,10 +349,16 @@ async fn handle_logs<G: GitHubApi>(
     follow: bool,
     shutdown: CancellationToken,
 ) -> anyhow::Result<i32> {
-    let dep = deployment_id.map_or_else(
-        || orch.store.latest_deployment_for_host(host),
-        |id| orch.store.get_deployment(id),
-    )?;
+    let host_owned = host.to_owned();
+    let dep = orch
+        .store
+        .run(move |s| {
+            deployment_id.map_or_else(
+                || s.latest_deployment_for_host(&host_owned),
+                |id| s.get_deployment(id),
+            )
+        })
+        .await?;
     let Some(dep) = dep else {
         anyhow::bail!("no deployment found for {host}");
     };
@@ -296,10 +367,7 @@ async fn handle_logs<G: GitHubApi>(
     }
     let mut rx = orch.log_tx.subscribe();
     let mut last_seq: Option<u64> = None;
-    if drain_new_from_db(stream, &orch.store, dep.id, &mut last_seq)
-        .await
-        .is_err()
-    {
+    if !drain_new_from_db(stream, &orch.store, dep.id, &mut last_seq).await {
         return Ok(0);
     }
     if !follow || dep.phase.is_terminal() {
@@ -314,7 +382,7 @@ async fn handle_logs<G: GitHubApi>(
             recv = rx.recv() => match recv {
                 Ok((id, seq, text)) if id == dep.id => {
                     if last_seq.is_none_or(|prev| seq > prev) {
-                        if !text.is_empty() && write_log_chunked(stream, &text).await.is_err() {
+                        if !text.is_empty() && !write_log_chunked(stream, &text).await {
                             break;
                         }
                         last_seq = Some(seq);
@@ -322,17 +390,15 @@ async fn handle_logs<G: GitHubApi>(
                 }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if drain_new_from_db(stream, &orch.store, dep.id, &mut last_seq)
-                        .await
-                        .is_err()
-                    {
+                    if !drain_new_from_db(stream, &orch.store, dep.id, &mut last_seq).await {
                         break;
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = poll.tick() => {
-                if let Ok(Some(cur)) = orch.store.get_deployment(dep.id)
+                let dep_id = dep.id;
+                if let Ok(Some(cur)) = orch.store.run(move |s| s.get_deployment(dep_id)).await
                     && cur.phase.is_terminal()
                 {
                     let _ = drain_new_from_db(stream, &orch.store, dep.id, &mut last_seq).await;

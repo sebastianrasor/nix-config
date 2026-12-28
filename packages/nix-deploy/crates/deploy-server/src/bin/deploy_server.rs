@@ -162,6 +162,9 @@ async fn run() -> anyhow::Result<()> {
     {
         anyhow::bail!("invalid --self-host {self_host:?}");
     }
+    if !deploy_server::notify::is_valid_repo(&args.repo) {
+        anyhow::bail!("invalid --repo {:?}", args.repo);
+    }
     let peers_map = parse_peers(&args.peers)?;
     let mut allowlisted_hosts: Vec<String> = peers_map.values().cloned().collect();
     allowlisted_hosts.sort();
@@ -241,7 +244,6 @@ async fn run() -> anyhow::Result<()> {
     sig_task.abort();
     let _ = sweep_task.await;
     let _ = control_task.await;
-    let _ = std::fs::remove_file(&args.control_socket);
     if let Some(task) = log_server {
         let _ = task.await;
     }
