@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Error, Result, anyhow, ensure};
+use anyhow::{Context, Error, Result, anyhow, bail, ensure};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,10 @@ pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const USER_AGENT: &str = "hydra-auto-merge";
+/// GitHub REST API maximum `per_page` value for paginated endpoints.
+const MAX_PER_PAGE: &str = "100";
+/// Upper bound on `/commits/{sha}/status` pages fetched to guard against runaway pagination.
+const MAX_STATUS_PAGES: usize = 100;
 
 /// Error returned when parsing a GitHub `owner/name` repository identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,7 @@ pub struct CommitStatus {
 struct StatusPayload {
     #[serde(default)]
     statuses: Vec<CommitStatus>,
+    total_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -226,7 +231,7 @@ impl GitHubClient {
         let mut req = auth_headers(self.agent.get(url.as_str()), token).query_pairs([
             ("state", "open"),
             ("base", base),
-            ("per_page", "100"),
+            ("per_page", MAX_PER_PAGE),
         ]);
         if let Some(etag) = if_none_match.filter(|s| !s.is_empty()) {
             req = req.header("If-None-Match", etag);
@@ -252,13 +257,44 @@ impl GitHubClient {
         }
     }
 
-    /// Fetch combined commit statuses for `sha`.
+    /// Fetch all combined commit statuses for `sha`, following pagination.
     ///
     /// # Errors
-    /// Returns an error on transport, non-2xx HTTP status, or JSON decode failure.
+    /// Returns an error on transport, non-2xx HTTP status, JSON decode failure,
+    /// or if pagination exceeds the page safety limit.
     pub fn commit_statuses(&self, token: &SecretString, sha: &str) -> Result<Vec<CommitStatus>> {
-        let payload: StatusPayload = self.get_json(token, ["commits", sha, "status"])?;
-        Ok(payload.statuses)
+        let url = self.endpoint(["commits", sha, "status"])?;
+        let mut all = Vec::new();
+        for page in 1..=MAX_STATUS_PAGES {
+            let page_str = page.to_string();
+            let mut resp = auth_headers(self.agent.get(url.as_str()), token)
+                .query_pairs([("per_page", MAX_PER_PAGE), ("page", page_str.as_str())])
+                .call()
+                .with_context(|| format!("GET {} failed", url.path()))?;
+            if !resp.status().is_success() {
+                return Err(status_err(&mut resp, "GET", &url));
+            }
+            let has_next = resp
+                .headers()
+                .get("link")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(has_next_link);
+            let payload: StatusPayload = resp
+                .body_mut()
+                .read_json()
+                .with_context(|| format!("failed to parse JSON from GET {}", url.path()))?;
+            let page_len = payload.statuses.len();
+            all.extend(payload.statuses);
+
+            let more_by_count = payload.total_count.is_some_and(|total| all.len() < total);
+            if page_len == 0 || (!has_next && !more_by_count) {
+                return Ok(all);
+            }
+        }
+        bail!(
+            "GET {} exceeded maximum pagination limit ({MAX_STATUS_PAGES} pages)",
+            url.path()
+        );
     }
 
     pub(crate) fn get_pull(&self, token: &SecretString, pr_num: u64) -> Result<PullDetail> {
@@ -317,6 +353,25 @@ fn auth_headers<B>(req: ureq::RequestBuilder<B>, token: &SecretString) -> ureq::
     req.header("Accept", "application/vnd.github+json")
         .header("Authorization", format!("Bearer {}", token.expose_secret()))
         .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+}
+
+fn has_next_link(header: &str) -> bool {
+    header.split(',').any(|entry| {
+        let Some((_, params)) = entry.split_once('>') else {
+            return false;
+        };
+        params.split(';').any(|param| {
+            let Some((key, val)) = param.trim().split_once('=') else {
+                return false;
+            };
+            key.trim().eq_ignore_ascii_case("rel")
+                && val
+                    .trim()
+                    .trim_matches('"')
+                    .split_ascii_whitespace()
+                    .any(|rel| rel.eq_ignore_ascii_case("next"))
+        })
+    })
 }
 
 fn read_body(resp: &mut Response<ureq::Body>) -> String {

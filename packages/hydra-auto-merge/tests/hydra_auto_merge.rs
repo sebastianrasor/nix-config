@@ -71,9 +71,38 @@ impl MockGitHub {
         self.mock_pulls_builder(base, pulls, etag).create()
     }
 
+    fn mock_status_page(
+        &mut self,
+        sha: &str,
+        page: usize,
+        body: &Value,
+        link: Option<&str>,
+    ) -> Mock {
+        let mut m = self
+            .server
+            .mock(
+                "GET",
+                format!("/repos/owner/repo/commits/{sha}/status").as_str(),
+            )
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("per_page".into(), "100".into()),
+                Matcher::UrlEncoded("page".into(), page.to_string()),
+            ]))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string());
+        if let Some(link) = link {
+            m = m.with_header("Link", link);
+        }
+        m.create()
+    }
+
     fn mock_status(&mut self, sha: &str, state: &str) -> Mock {
-        let body = json!({ "statuses": [{ "context": "ci/hydra:required", "state": state }] });
-        self.get_json(&format!("/repos/owner/repo/commits/{sha}/status"), &body)
+        let body = json!({
+            "total_count": 1,
+            "statuses": [{ "context": "ci/hydra:required", "state": state }],
+        });
+        self.mock_status_page(sha, 1, &body, None)
     }
 
     fn mock_pull(&mut self, num: u64, pr: &Value) -> Mock {
@@ -613,11 +642,138 @@ fn github_client_headers_encoding_and_decode_error() {
     let bad = gh
         .server
         .mock("GET", "/repos/owner/repo/commits/badjson/status")
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("per_page".into(), "100".into()),
+            Matcher::UrlEncoded("page".into(), "1".into()),
+        ]))
         .with_status(200)
         .with_body("{not-json")
         .create();
     assert!(client.commit_statuses(&token, "badjson").is_err());
     bad.assert();
+}
+
+#[test]
+fn paginated_status_finds_required_on_later_page() {
+    let fx = GitRepoFixture::new();
+    let sha = fx.commit("pg.txt", "paginated\n", "paginated", Some(&fx.good_key));
+    fx.push_pr_ref(21, &sha);
+    let mut gh = MockGitHub::new();
+    let pr = pr_json(21, &sha, false, 1);
+    gh.mock_pulls("main", &json!([pr]), Some("\"etag-1\""));
+    let p1 = gh.mock_status_page(
+        &sha,
+        1,
+        &json!({
+            "total_count": 2,
+            "statuses": [{ "context": "ci/hydra:other", "state": "success" }],
+        }),
+        Some(
+            "<https://api.github.com/repositories/1/status/sha?per_page=100&page=2>; rel=\"next\", \
+             <https://api.github.com/repositories/1/status/sha?per_page=100&page=2>; rel=\"last\"",
+        ),
+    );
+    let p2 = gh.mock_status_page(
+        &sha,
+        2,
+        &json!({
+            "total_count": 2,
+            "statuses": [{ "context": "ci/hydra:required", "state": "success" }],
+        }),
+        Some(
+            "<https://api.github.com/repositories/1/status/sha?per_page=100&page=1>; rel=\"prev\"",
+        ),
+    );
+    gh.mock_pull(21, &pr);
+    gh.mock_head_sha("main", &fx.base_sha);
+    let patch = gh.mock_patch(&sha, 200, &json!({ "object": { "sha": sha } }).to_string());
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| fx.verify(req),
+    );
+
+    assert_eq!(merger.run_once(&test_token()).expect("run_once"), 1);
+    p1.assert();
+    p2.assert();
+    patch.assert();
+}
+
+#[test]
+fn commit_statuses_pagination_edge_cases() {
+    let mut gh = MockGitHub::new();
+    let (client, token) = (gh.client(), test_token());
+
+    // Case A: total_count-driven pagination without a Link header.
+    let count_p1 = gh.mock_status_page(
+        "count-sha",
+        1,
+        &json!({
+            "total_count": 2,
+            "statuses": [{ "context": "a", "state": "success" }],
+        }),
+        None,
+    );
+    let count_p2 = gh.mock_status_page(
+        "count-sha",
+        2,
+        &json!({
+            "total_count": 2,
+            "statuses": [{ "context": "b", "state": "success" }],
+        }),
+        None,
+    );
+    let count_res = client
+        .commit_statuses(&token, "count-sha")
+        .expect("count pagination");
+    assert_eq!(
+        count_res
+            .iter()
+            .map(|s| s.context.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    count_p1.assert();
+    count_p2.assert();
+
+    // Case B: Link-header-driven pagination without total_count (unquoted rel=next).
+    let link_p1 = gh.mock_status_page(
+        "link-sha",
+        1,
+        &json!({ "statuses": [{ "context": "first", "state": "success" }] }),
+        Some("<https://example.test/p2>; rel=next"),
+    );
+    let link_p2 = gh.mock_status_page(
+        "link-sha",
+        2,
+        &json!({ "statuses": [{ "context": "second", "state": "success" }] }),
+        Some("<https://example.test/p1>; rel=\"prev\", <https://example.test/p2>; rel=\"last\""),
+    );
+    let link_res = client
+        .commit_statuses(&token, "link-sha")
+        .expect("link pagination");
+    assert_eq!(
+        link_res
+            .iter()
+            .map(|s| s.context.as_str())
+            .collect::<Vec<_>>(),
+        vec!["first", "second"]
+    );
+    link_p1.assert();
+    link_p2.assert();
+
+    // Case C: empty page terminates pagination even when total_count and Link claim more.
+    let empty_p1 = gh.mock_status_page(
+        "empty-sha",
+        1,
+        &json!({ "total_count": 5, "statuses": [] }),
+        Some("<https://example.test/p2>; rel=\"next\""),
+    );
+    let empty_res = client
+        .commit_statuses(&token, "empty-sha")
+        .expect("empty page");
+    assert_eq!(empty_res, []);
+    empty_p1.assert();
 }
 
 #[test]
