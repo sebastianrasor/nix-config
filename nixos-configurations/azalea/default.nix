@@ -9,13 +9,9 @@
     "dmask=0077"
   ];
 
-  # TODO: Re-enable suspend-then-hibernate once boot.resumeDevice and resume_offset are set:
-  #   sudo filefrag -v /nix/persist/swapfile | awk '$1=="0:" {print substr($4, 1, length($4)-2)}'
-  #   boot.resumeDevice = "/dev/disk/by-uuid/3e50da91-9d68-4888-819f-0a9de1903be7";
-  #   boot.kernelParams = [ "resume_offset=<offset>" ];
-  services.logind.settings.Login = {
-    HandleLidSwitch = lib.mkForce "suspend";
-    HandlePowerKey = lib.mkForce "suspend";
+  boot = {
+    resumeDevice = "/dev/disk/by-uuid/3e50da91-9d68-4888-819f-0a9de1903be7";
+    kernelParams = [ "resume_offset=459968512" ];
   };
 
   sebastianrasor = {
