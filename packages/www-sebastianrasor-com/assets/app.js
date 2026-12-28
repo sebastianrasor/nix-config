@@ -1,4 +1,4 @@
-import { BASE_V86_OPTIONS, getReadyVirtioRx } from "../vm/v86-common.js";
+import { BASE_V86_OPTIONS, getReadyVirtioQueue } from "../vm/v86-common.js";
 import { hterm } from "./vendor/hterm/index.js";
 import htermMessages from "./vendor/hterm_messages.json";
 import { lib } from "./vendor/libdot/index.js";
@@ -7,7 +7,9 @@ import { V86 } from "./vendor/v86/build/libv86.mjs";
 const INPUT_CHUNK_SIZE = 2048;
 const CONTACT_ENDPOINT = "/api/contact";
 const INITIAL_PROMPT = typeof __INITIAL_PROMPT__ === "string" ? __INITIAL_PROMPT__ : "~ # ";
-const DIR_READMES = new Set(["", "contact", "targets"]);
+const DIR_READMES = new Set(
+  typeof __DIR_READMES__ !== "undefined" ? __DIR_READMES__ : ["", "contact", "targets"],
+);
 
 const encoder = new TextEncoder();
 
@@ -23,6 +25,9 @@ const stateBufferPromise = stateUrl
   ? fetch(stateUrl)
       .then((res) => (res.ok ? res.arrayBuffer() : null))
       .catch(() => null)
+  : Promise.resolve(null);
+const wasmModulePromise = stateUrl
+  ? WebAssembly.compileStreaming(fetch(wasmUrl))
   : Promise.resolve(null);
 
 function initialCommandForPath(pathname) {
@@ -66,6 +71,8 @@ function attachSerialRelay(instance, isAlive) {
       close();
       return;
     }
+    // 0x00 is the out-of-band session reset sentinel emitted by /bin/smtp-bridge;
+    // RFC 5321 7-bit/8BITMIME forbids NUL in SMTP messages.
     if (byte === 0x00) {
       close();
       const url = new URL(CONTACT_ENDPOINT, window.location.href);
@@ -126,21 +133,29 @@ function focusTerminalIfDesktop() {
   }
 }
 
+let runInitialCommand = true;
+let pinScrollRow = 0;
+
 const origOpenUrl = hterm.openUrl.bind(hterm);
 hterm.openUrl = (url) => {
   if (url.startsWith("sh:")) {
-    const cmd = decodeURIComponent(url.slice(3));
+    let cmd;
+    try {
+      cmd = decodeURIComponent(url.slice(3));
+    } catch {
+      return;
+    }
     if (cmd && term.isPrimaryScreen()) {
       const nextRoute = routeForShCommand(cmd);
       if (nextRoute && window.location.pathname !== nextRoute) {
         window.history.replaceState(null, "", nextRoute);
       }
       runInitialCommand = false;
-      if (halted) {
-        restartVm(vm, `${cmd}\r`);
+      if (vmController.isHalted()) {
+        vmController.restart(`${cmd}\r`);
       } else {
         pinScrollRow = term.scrollPort_.getTopRowIndex();
-        sendInput(`\x15${cmd}\r`);
+        vmController.sendInput(`\x15${cmd}\r`);
       }
       focusTerminalIfDesktop();
     }
@@ -236,7 +251,7 @@ compactViewportQuery.addEventListener("change", (e) => applyViewportPrefs(e.matc
 await new Promise((resolve) => setTimeout(resolve, 0));
 
 term.document_?.fonts
-  ?.load('15px "Atkinson Hyperlegible Mono"')
+  ?.load(`${prefs.get("font-size")}px "Atkinson Hyperlegible Mono"`)
   .then(() => term.syncFontFamily(), () => {});
 
 term.vt.oscTimeLimit_ = 20_000;
@@ -253,143 +268,41 @@ focusTerminalIfDesktop();
 
 io.print("\x1b[2mBooting Linux...\x1b[0m");
 
-let vm = null;
-let started = false;
-let halted = false;
-let rebooting = false;
-let txChunks = [];
-let txTimer = null;
-let pendingResize = null;
-let resizeTimer = null;
-
-function flushInput() {
-  txTimer = null;
-  if (!vm || !started || txChunks.length === 0) return;
-
-  const rxQueue = getReadyVirtioRx(vm);
-  if (!rxQueue) {
-    txTimer = setTimeout(flushInput, 8);
-    return;
-  }
-
-  while (txChunks.length > 0 && rxQueue.has_request()) {
-    const head = txChunks[0];
-    if (head.length <= INPUT_CHUNK_SIZE) {
-      txChunks.shift();
-      vm.bus.send("virtio-console0-input-bytes", head);
-    } else {
-      vm.bus.send("virtio-console0-input-bytes", head.subarray(0, INPUT_CHUNK_SIZE));
-      txChunks[0] = head.subarray(INPUT_CHUNK_SIZE);
-    }
-  }
-  if (txChunks.length > 0) {
-    txTimer = setTimeout(flushInput, 4);
-  }
-}
-
-function sendInput(str) {
-  const bytes = encoder.encode(str);
-  if (bytes.length > 0) {
-    txChunks.push(bytes);
-  }
-  if (started && txTimer === null) {
-    flushInput();
-  }
-}
-
-function flushResize() {
-  resizeTimer = null;
-  if (!vm || !started || !pendingResize) return;
-
-  const ctrlRxQueue = vm.v86?.cpu?.devices?.virtio_console?.virtio?.queues?.[2];
-  if (!ctrlRxQueue?.is_configured() || !ctrlRxQueue.has_request()) {
-    resizeTimer = setTimeout(flushResize, 8);
-    return;
-  }
-
-  const size = pendingResize;
-  pendingResize = null;
-  vm.bus.send("virtio-console0-resize", size);
-}
-
-function sendResize(cols, rows) {
-  if (!vm || !started) return;
-  const safeCols = Math.max(20, Math.floor(Number(cols) || 80));
-  const safeRows = Math.max(6, Math.floor(Number(rows) || 24));
-  pendingResize = [safeCols, safeRows];
-  if (resizeTimer === null) {
-    flushResize();
-  }
-}
-
-function restartVm(oldVm, pendingStr = "") {
-  if (rebooting) return;
-  rebooting = true;
-  halted = false;
+class VmController {
   vm = null;
-  started = false;
-  txChunks = pendingStr ? [encoder.encode(pendingStr)] : [];
+  stateBuffer = null;
+  state = "booting";
+  clearedScreen = false;
+  txChunks = [];
+  txTimer = null;
   pendingResize = null;
-  clearTimeout(resizeTimer);
   resizeTimer = null;
-  setTimeout(async () => {
-    if (oldVm) {
-      await oldVm.destroy();
-    }
-    rebooting = false;
-    await bootVm();
-  }, 0);
-}
+  closeSerialRelay = () => {};
 
-let runInitialCommand = true;
-let pinScrollRow = 0;
-
-function handleUserInput(str) {
-  runInitialCommand = false;
-  pinScrollRow = null;
-  if (halted) {
-    restartVm(vm);
-    return;
-  }
-  sendInput(str);
-}
-
-io.onVTKeystroke = handleUserInput;
-io.sendString = handleUserInput;
-io.onTerminalResize = sendResize;
-
-async function bootVm() {
-  started = false;
-  halted = false;
-  const stateBuffer = await stateBufferPromise;
-  if (!stateBuffer) {
-    io.print("\r\n\x1b[2mVM snapshot unavailable (enter the Nix devShell to boot Linux).\x1b[0m");
-    return;
+  isHalted() {
+    return this.state === "halted";
   }
 
-  let clearedScreen = false;
+  resetTransientState() {
+    clearTimeout(this.txTimer);
+    this.txTimer = null;
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = null;
+    this.txChunks = [];
+    this.pendingResize = null;
+    this.closeSerialRelay();
+  }
 
-  const instance = new V86({
-    ...BASE_V86_OPTIONS,
-    wasm_fn: async (env) =>
-      (await WebAssembly.instantiateStreaming(fetch(wasmUrl), env)).instance.exports,
-    initial_state: { buffer: stateBuffer },
-    filesystem: { baseurl: "/" },
-  });
-  vm = instance;
-
-  const closeSerialRelay = attachSerialRelay(instance, () => vm === instance);
-
-  function ensureScreenCleared() {
-    if (clearedScreen) return;
-    clearedScreen = true;
+  ensureScreenCleared() {
+    if (this.clearedScreen) return;
+    this.clearedScreen = true;
     term.setAlternateMode(false);
     term.reset();
     term.clearScrollback();
   }
 
-  function handleConsoleOutput(bytes) {
-    ensureScreenCleared();
+  handleConsoleOutput(bytes) {
+    this.ensureScreenCleared();
     io.writeUTF8(bytes);
     if (!term.isPrimaryScreen()) {
       if (pinScrollRow !== null) {
@@ -408,47 +321,159 @@ async function bootVm() {
     }
     if (runInitialCommand) {
       runInitialCommand = false;
-      sendInput(`${initialCommand}\r`);
+      this.sendInput(`${initialCommand}\r`);
     }
   }
 
-  instance.add_listener("virtio-console0-output-bytes", (bytes) => {
-    if (vm !== instance) return;
-    handleConsoleOutput(bytes);
-  });
+  flushInput = () => {
+    this.txTimer = null;
+    if (!this.vm || this.state !== "running" || this.txChunks.length === 0) return;
 
-  instance.add_listener("cpu-event-halt", () => {
-    if (vm !== instance || halted || rebooting) return;
-    halted = true;
-    started = false;
-    txChunks = [];
-    pendingResize = null;
-    clearTimeout(resizeTimer);
-    resizeTimer = null;
-    closeSerialRelay();
-    instance.stop();
-    io.print("\r\n\x1b[2m[System halted — press any key to reboot]\x1b[0m");
-  });
+    const rxQueue = getReadyVirtioQueue(this.vm, 0);
+    if (!rxQueue) {
+      this.txTimer = setTimeout(this.flushInput, 8);
+      return;
+    }
 
-  instance.add_listener("emulator-started", () => {
-    if (vm !== instance) return;
+    while (this.txChunks.length > 0 && rxQueue.has_request()) {
+      const head = this.txChunks[0];
+      if (head.length <= INPUT_CHUNK_SIZE) {
+        this.txChunks.shift();
+        this.vm.bus.send("virtio-console0-input-bytes", head);
+      } else {
+        this.vm.bus.send("virtio-console0-input-bytes", head.subarray(0, INPUT_CHUNK_SIZE));
+        this.txChunks[0] = head.subarray(INPUT_CHUNK_SIZE);
+      }
+    }
+    if (this.txChunks.length > 0) {
+      this.txTimer = setTimeout(this.flushInput, 4);
+    }
+  };
 
-    // When booted via `bzimage` or `initial_state`, guest RAM has been modified, so a
-    // guest hardware reset (`reboot`) needs a fresh V86 instance.
-    const cpu = instance.v86.cpu;
-    const origRebootInternal = cpu.reboot_internal.bind(cpu);
-    cpu.reboot_internal = () => {
-      closeSerialRelay();
+  sendInput(str) {
+    const bytes = encoder.encode(str);
+    if (bytes.length > 0) {
+      this.txChunks.push(bytes);
+    }
+    if (this.state === "running" && this.txTimer === null) {
+      this.flushInput();
+    }
+  }
+
+  flushResize = () => {
+    this.resizeTimer = null;
+    if (!this.vm || this.state !== "running" || !this.pendingResize) return;
+
+    const ctrlRxQueue = getReadyVirtioQueue(this.vm, 2);
+    if (!ctrlRxQueue) {
+      this.resizeTimer = setTimeout(this.flushResize, 8);
+      return;
+    }
+
+    const size = this.pendingResize;
+    this.pendingResize = null;
+    this.vm.bus.send("virtio-console0-resize", size);
+  };
+
+  sendResize = (cols, rows) => {
+    if (!this.vm || this.state !== "running") return;
+    const safeCols = Math.max(20, Math.floor(Number(cols) || 80));
+    const safeRows = Math.max(6, Math.floor(Number(rows) || 24));
+    this.pendingResize = [safeCols, safeRows];
+    if (this.resizeTimer === null) {
+      this.flushResize();
+    }
+  };
+
+  restart(pendingStr = "") {
+    if (this.state === "rebooting" || !this.vm || !this.stateBuffer) return;
+    this.state = "rebooting";
+    this.resetTransientState();
+    this.clearedScreen = false;
+    this.txChunks = pendingStr ? [encoder.encode(pendingStr)] : [];
+    const instance = this.vm;
+    const stateBuffer = this.stateBuffer;
+    setTimeout(async () => {
+      try {
+        await instance.stop();
+        await instance.restore_state(stateBuffer);
+        await instance.run();
+      } catch (err) {
+        console.error("Failed to reboot VM:", err);
+        this.state = "halted";
+        io.print("\r\n\x1b[2m[Failed to reboot VM — press any key to retry]\x1b[0m");
+      }
+    }, 0);
+  }
+
+  async boot() {
+    this.state = "booting";
+    this.clearedScreen = false;
+    this.stateBuffer = await stateBufferPromise;
+    if (!this.stateBuffer) {
+      io.print("\r\n\x1b[2mVM snapshot unavailable (enter the Nix devShell to boot Linux).\x1b[0m");
+      return;
+    }
+
+    const instance = new V86({
+      ...BASE_V86_OPTIONS,
+      wasm_fn: async (env) =>
+        (await WebAssembly.instantiate(await wasmModulePromise, env)).exports,
+      initial_state: { buffer: this.stateBuffer },
+      filesystem: { baseurl: "/" },
+    });
+    this.vm = instance;
+
+    this.closeSerialRelay = attachSerialRelay(
+      instance,
+      () => this.vm === instance && this.state === "running",
+    );
+
+    instance.add_listener("virtio-console0-output-bytes", (bytes) => {
+      if (this.vm !== instance || this.state !== "running") return;
+      this.handleConsoleOutput(bytes);
+    });
+
+    instance.add_listener("cpu-event-halt", () => {
+      if (this.vm !== instance || this.state === "halted" || this.state === "rebooting") return;
+      this.state = "halted";
+      this.resetTransientState();
       instance.stop();
-      origRebootInternal();
-      restartVm(instance);
-    };
+      io.print("\r\n\x1b[2m[System halted — press any key to reboot]\x1b[0m");
+    });
 
-    started = true;
-    sendResize(io.columnCount || 80, io.rowCount || 24);
-    handleConsoleOutput(encoder.encode(INITIAL_PROMPT));
-    flushInput();
-  });
+    instance.add_listener("emulator-loaded", () => {
+      if (this.vm !== instance) return;
+      instance.v86.cpu.reboot_internal = () => {
+        instance.v86.stop();
+        this.restart();
+      };
+    });
+
+    instance.add_listener("emulator-started", () => {
+      if (this.vm !== instance) return;
+      this.state = "running";
+      this.sendResize(io.columnCount || 80, io.rowCount || 24);
+      this.handleConsoleOutput(encoder.encode(INITIAL_PROMPT));
+      this.flushInput();
+    });
+  }
 }
 
-await bootVm();
+const vmController = new VmController();
+
+function handleUserInput(str) {
+  runInitialCommand = false;
+  pinScrollRow = null;
+  if (vmController.isHalted()) {
+    vmController.restart();
+    return;
+  }
+  vmController.sendInput(str);
+}
+
+io.onVTKeystroke = handleUserInput;
+io.sendString = handleUserInput;
+io.onTerminalResize = vmController.sendResize;
+
+await vmController.boot();

@@ -1,10 +1,10 @@
 import { isUtf8 } from "node:buffer";
-import { cpSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, posix, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-import { BASE_V86_OPTIONS, getReadyVirtioRx } from "./v86-common.js";
+import { BASE_V86_OPTIONS, getReadyVirtioQueue } from "./v86-common.js";
 
 const S_IFDIR_0755 = 0o040_755;
 const S_IFREG_0644 = 0o100_644;
@@ -25,7 +25,7 @@ function isTerminalText(filePath, bytes) {
 
 async function waitForVirtioRx(vm, initialDelayMs = 0) {
   if (initialDelayMs > 0) await sleep(initialDelayMs);
-  while (!getReadyVirtioRx(vm)) {
+  while (!getReadyVirtioQueue(vm, 0)) {
     await sleep(10);
   }
 }
@@ -45,6 +45,10 @@ function scanHome(homeDir, outLazyDir) {
   const root = new Map();
   const eagerFiles = [];
   let totalSize = 0;
+
+  if (outLazyDir) {
+    mkdirSync(outLazyDir, { recursive: true });
+  }
 
   for (const entry of readdirSync(homeDir, { recursive: true }).sort(codepointCmp)) {
     const fullPath = join(homeDir, entry);
@@ -119,6 +123,7 @@ let saving = false;
 
 const vm = new V86({
   ...BASE_V86_OPTIONS,
+  autostart: false,
   wasm_path: values.wasm,
   bios: { url: values.bios },
   bzimage: { url: values.bzimage },
@@ -128,12 +133,13 @@ const vm = new V86({
     "console=hvc0 rdinit=/bin/init HOME=/root TERM=xterm-256color lpj=1000000 noapic nolapic init_on_free=1 quiet",
 });
 
-vm.add_listener("emulator-started", async () => {
+vm.add_listener("emulator-loaded", async () => {
   try {
     vm.fs9p.load_from_json(homeFs);
     for (const { rel, bytes } of eagerFiles) {
       await vm.create_file(rel, bytes);
     }
+    vm.run();
   } catch (err) {
     reject(err);
   }

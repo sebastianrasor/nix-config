@@ -8,7 +8,7 @@ export const BASE_V86_OPTIONS = {
   autostart: true,
 };
 
-export function getReadyVirtioRx(vm) {
-  const rxQueue = vm?.v86?.cpu?.devices?.virtio_console?.virtio?.queues?.[0];
-  return rxQueue?.is_configured() && rxQueue.has_request() ? rxQueue : null;
+export function getReadyVirtioQueue(vm, queueIndex = 0) {
+  const queue = vm?.v86?.cpu?.devices?.virtio_console?.virtio?.queues?.[queueIndex];
+  return queue?.is_configured() && queue.has_request() ? queue : null;
 }

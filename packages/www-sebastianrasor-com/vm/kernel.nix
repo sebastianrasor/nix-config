@@ -30,6 +30,8 @@ let
     KERNEL_XZ = true;
     COMPAT_32BIT_TIME = true;
     BUG = true;
+    EXPERT = true;
+    DEBUG_KERNEL = true;
     DEBUG_BUGVERBOSE = false;
     PRINTK = true;
     PRINTK_TIME = true;
@@ -81,17 +83,59 @@ let
     "9P_FS" = true;
   };
 
-  configArgs = lib.concatStringsSep " " (
+  configArgs = lib.concatLists (
     lib.mapAttrsToList (
       name: value:
       if builtins.isBool value then
-        "${if value then "--enable" else "--disable"} ${name}"
+        [
+          (if value then "--enable" else "--disable")
+          name
+        ]
       else if builtins.isInt value then
-        "--set-val ${name} ${toString value}"
+        [
+          "--set-val"
+          name
+          (toString value)
+        ]
       else
-        "--set-str ${name} ${lib.escapeShellArg value}"
+        [
+          "--set-str"
+          name
+          value
+        ]
     ) kernelConfig
   );
+
+  verifyConfig = ''
+    failed=0
+    ${lib.concatStringsSep "\n" (
+      lib.mapAttrsToList (
+        name: value:
+        if value == false then
+          ''
+            state="$(./scripts/config --state ${lib.escapeShellArg name})"
+            case "$state" in
+              n|undef) ;;
+              *) echo "CONFIG_${name}: expected n|undef, got $state" >&2; failed=1 ;;
+            esac
+          ''
+        else
+          let
+            expected = if value == true then "y" else toString value;
+          in
+          ''
+            state="$(./scripts/config --state ${lib.escapeShellArg name})"
+            if [ "$state" != ${lib.escapeShellArg expected} ]; then
+              echo "CONFIG_${name}: expected ${expected}, got $state" >&2
+              failed=1
+            fi
+          ''
+      ) kernelConfig
+    )}
+    if [ "$failed" -ne 0 ]; then
+      exit 1
+    fi
+  '';
 in
 stdenvNoCC.mkDerivation {
   pname = "linux-v86";
@@ -132,15 +176,10 @@ stdenvNoCC.mkDerivation {
     runHook preConfigure
 
     make $makeFlags allnoconfig
-    ./scripts/config ${configArgs}
+    ./scripts/config ${lib.escapeShellArgs configArgs}
     make $makeFlags olddefconfig
 
-    grep -q '^CONFIG_CC_OPTIMIZE_FOR_SIZE=y$' .config
-    grep -q '^CONFIG_KERNEL_XZ=y$' .config
-    grep -q '^CONFIG_UNIX=y$' .config
-    grep -q '^CONFIG_NET_9P=y$' .config
-    grep -q '^CONFIG_NET_9P_VIRTIO=y$' .config
-    grep -q '^CONFIG_9P_FS=y$' .config
+    ${verifyConfig}
 
     runHook postConfigure
   '';

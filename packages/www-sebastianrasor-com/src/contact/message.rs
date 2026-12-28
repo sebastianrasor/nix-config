@@ -10,7 +10,7 @@ use lettre::{
 };
 use mail_parser::{Address as ParsedAddress, HeaderName, HeaderValue, MessageParser};
 
-use super::{Config, Error};
+use super::Error;
 
 const MAX_MESSAGE_BODY_BYTES: usize = 32 * 1024;
 const MAX_HEADER_CHARS: usize = 200;
@@ -66,17 +66,16 @@ fn has_routable_mx(mx: &Lookup) -> bool {
         .any(|r| matches!(&r.data, RData::MX(m) if !m.exchange.is_root()))
 }
 
-fn build_message(reply_to: Mailbox, subject: String, body: String, config: &Config) -> Message {
-    Message::builder()
-        .from(Mailbox::new(
-            reply_to.name.clone(),
-            config.from_address.clone(),
-        ))
-        .reply_to(reply_to)
-        .to(config.to_mailbox.clone())
-        .subject(subject)
-        .singlepart(SinglePart::plain(body))
-        .expect("From and To are single valid Mailboxes")
+pub(super) async fn verify_mx(fqdn: Name, resolver: &TokioResolver) -> Result<(), Error> {
+    match resolver.mx_lookup(fqdn).await {
+        Ok(mx) if has_routable_mx(&mx) => Ok(()),
+        Ok(_) => Err(ParseError::InvalidEmail.into()),
+        Err(e) if e.is_no_records_found() => Err(ParseError::InvalidEmail.into()),
+        Err(e) => {
+            tracing::warn!(error = %e, "sender domain DNS verification failed");
+            Err(Error::Dns(e))
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -129,26 +128,18 @@ impl Submission {
         })
     }
 
-    pub(super) async fn verify_dns(
-        self,
-        resolver: &TokioResolver,
-        config: &Config,
-    ) -> Result<Message, Error> {
-        let Self {
-            reply_to,
-            fqdn,
-            subject,
-            body,
-        } = self;
-        match resolver.mx_lookup(fqdn).await {
-            Ok(mx) if has_routable_mx(&mx) => Ok(build_message(reply_to, subject, body, config)),
-            Ok(_) => Err(ParseError::InvalidEmail.into()),
-            Err(e) if e.is_no_records_found() => Err(ParseError::InvalidEmail.into()),
-            Err(e) => {
-                tracing::warn!(error = %e, "sender domain DNS verification failed");
-                Err(Error::Dns(e))
-            }
-        }
+    pub(super) const fn fqdn(&self) -> &Name {
+        &self.fqdn
+    }
+
+    pub(super) fn into_message(self, from_address: Address, to_mailbox: Mailbox) -> Message {
+        Message::builder()
+            .from(Mailbox::new(self.reply_to.name.clone(), from_address))
+            .reply_to(self.reply_to)
+            .to(to_mailbox)
+            .subject(self.subject)
+            .singlepart(SinglePart::plain(self.body))
+            .expect("From and To are single valid Mailboxes")
     }
 }
 
@@ -177,11 +168,9 @@ mod tests {
         assert_eq!(parsed.subject, "Website Message: Hello World!");
         assert_eq!(parsed.body.trim_end(), "Café message");
 
-        let email = build_message(
-            parsed.reply_to,
-            parsed.subject,
-            parsed.body,
-            &Config::default(),
+        let email = parsed.into_message(
+            super::super::default_from_address(),
+            super::super::default_to_mailbox(),
         );
         let reply_to = Mailboxes::from(email.headers().get::<header::ReplyTo>().unwrap())
             .into_single()

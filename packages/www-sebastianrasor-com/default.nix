@@ -152,6 +152,12 @@ let
         };
         EOF
 
+        dir_readmes=$(
+          find "${homeDir}" -type f -name README -printf '%P\n' \
+            | sed -e 's|^README$||' -e 's|/README$||' \
+            | LC_ALL=C sort \
+            | jq -R . | jq -sc .
+        )
         cp ${./assets/app.js} assets/app.js
         esbuild assets/app.js \
           --bundle \
@@ -160,6 +166,7 @@ let
           --platform=browser \
           --target=es2022 \
           "--define:__INITIAL_PROMPT__=$(jq -Rs . "${vmState}/prompt.txt")" \
+          "--define:__DIR_READMES__=$dir_readmes" \
           --loader:.html=text \
           --loader:.svg=text \
           --loader:.png=dataurl \
@@ -199,7 +206,6 @@ let
   packageArgs = {
     inherit src cargoArtifacts;
     strictDeps = true;
-    env.WWW_ASSETS_DIR = assets;
   };
 
   updateScript = writeShellApplication {
@@ -224,6 +230,8 @@ let
       libapps_url=$(jq -r '.libapps.url' "$sources_file")
       v86_url=$(curl -fsSL https://registry.npmjs.org/v86/latest | jq -r '.dist.tarball')
 
+      tmp=$(mktemp "$(dirname "$sources_file")/sources.json.XXXXXX")
+      trap 'rm -f "$tmp"' EXIT
       jq -n \
         --argjson libapps "$(nix-prefetch-git --quiet "$libapps_url")" \
         --arg v86_url "$v86_url" \
@@ -231,7 +239,9 @@ let
         '{
           libapps: ($libapps | { url, rev, hash }),
           v86: { url: $v86_url, hash: $v86_prefetch.hash }
-        }' > "$sources_file"
+        }' > "$tmp"
+      chmod 0644 "$tmp"
+      mv "$tmp" "$sources_file"
 
       cargo update --manifest-path "$manifest"
     '';
@@ -240,6 +250,7 @@ in
 craneLib.buildPackage (
   packageArgs
   // {
+    env.WWW_ASSETS_DIR = assets;
     passthru = {
       inherit
         assets
@@ -253,6 +264,7 @@ craneLib.buildPackage (
         clippy = craneLib.cargoClippy (
           packageArgs
           // {
+            env.WWW_ASSETS_DIR = "${./assets}";
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
           }
         );
