@@ -213,6 +213,9 @@ let
       roVhosts = srvReadOnlyProxyCfg.services.nginx.virtualHosts;
       roDeployLogs = roVhosts.deploy-logs-readonly;
       roHydra = roVhosts.hydra-readonly;
+      roHydraProxiedLocations = lib.filter (loc: (loc.proxyPass or null) != null) (
+        builtins.attrValues roHydra.locations
+      );
       srvSvc = srvCfg.systemd.services;
       cliSvc = cliCfg.systemd.services;
       vpsSvc = vpsCfg.systemd.services;
@@ -263,6 +266,20 @@ let
     assert lib.hasInfix "deny all;" roHydra.extraConfig;
     assert roHydra.locations."/".return == "404";
     assert !(lib.any (lib.hasInfix "push") (builtins.attrNames roHydra.locations));
+    assert roHydraProxiedLocations != [ ];
+    assert lib.all (loc: !(loc.recommendedProxySettings or true)) roHydraProxiedLocations;
+    assert lib.all (
+      loc: lib.hasInfix "proxy_set_header Host $host:$server_port;" loc.extraConfig
+    ) roHydraProxiedLocations;
+    assert lib.all (
+      loc: lib.hasInfix "proxy_set_header X-Forwarded-Host $host:$server_port;" loc.extraConfig
+    ) roHydraProxiedLocations;
+    assert lib.all (
+      loc: lib.hasInfix "proxy_set_header X-Forwarded-Port $server_port;" loc.extraConfig
+    ) roHydraProxiedLocations;
+    assert lib.any (lib.hasInfix "^/log/") (builtins.attrNames roHydra.locations);
+    assert lib.any (lib.hasInfix "^/runcommandlog/") (builtins.attrNames roHydra.locations);
+    assert lib.any (lib.hasInfix "/step/") (builtins.attrNames roHydra.locations);
     assert !(lib.hasInfix "--legacy-nats-url" srvSvc.deploy-server.serviceConfig.ExecStart);
     assert !(lib.elem "nats.service" srvSvc.deploy-server.after);
     assert lib.elem "harmonia.socket" srvCriticalUnits;

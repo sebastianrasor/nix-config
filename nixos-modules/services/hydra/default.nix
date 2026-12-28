@@ -84,10 +84,18 @@ let
 
   readOnlyHydraLocation = {
     proxyPass = hydraApi;
+    recommendedProxySettings = false;
     extraConfig = ''
       limit_except GET HEAD {
         deny all;
       }
+      proxy_set_header Host $host:$server_port;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_set_header X-Forwarded-Host $host:$server_port;
+      proxy_set_header X-Forwarded-Port $server_port;
+      proxy_set_header X-Forwarded-Server $hostname;
       proxy_set_header Cookie "";
       proxy_set_header Authorization "";
       proxy_buffering off;
@@ -313,8 +321,10 @@ in
           '';
           locations = {
             "/".return = "404";
-            "~ ^/build/[0-9]+(/constituents|/log(/raw)?|/nixlog/[0-9]+(/raw)?|/runcommandlog/[0-9a-fA-F-]+)?$" =
+            "~ ^/build/[0-9]+(/constituents|/log(/(raw|tail))?|/nixlog/[0-9]+(/(raw|tail))?|/step/[0-9]+(/log(/(raw|tail))?)?|/runcommandlog/[0-9a-fA-F-]+(/(raw|tail))?)?$" =
               readOnlyHydraLocation;
+            "~ ^/log/(?!.*\\.\\.)[0-9a-z]+-[A-Za-z0-9+._?=-]+\\.drv$" = readOnlyHydraLocation;
+            "~ ^/runcommandlog/[0-9a-fA-F-]+$" = readOnlyHydraLocation;
             "~ ^/eval/[0-9]+(/builds)?$" = readOnlyHydraLocation;
             "~ ^/jobset/(?!.*\\.\\.)[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(/evals|/latest-eval|/errors)?$" =
               readOnlyHydraLocation;
