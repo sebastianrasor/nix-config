@@ -4,7 +4,7 @@
   "description": "Declarative jobsets for nix-config",
   "nixexprinput": "src",
   "nixexprpath": "nixos-modules/services/hydra/jobsets.nix",
-  "checkinterval": 3600,
+  "checkinterval": 180,
   "schedulingshares": 100,
   "enableemail": false,
   "emailoverride": "",

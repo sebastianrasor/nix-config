@@ -28,7 +28,7 @@ in
           name = "pr-${num}";
           value =
             mkFlakeJobset 60 "PR #${num}: ${prs.${num}.title}"
-              "github:sebastianrasor/nix-config/${prs.${num}.head.sha}";
+              "github:sebastianrasor/nix-config/pull/${num}/head";
         }) (builtins.attrNames prs)
       )
     );
