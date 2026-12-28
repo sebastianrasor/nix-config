@@ -219,10 +219,29 @@ let
   );
 
   direnvBashEnvFile = pkgs.writeText "direnv-bash-env" ''
-    if [[ -z "''${DIRENV_DIR:-}" && -z "''${_DIRENV_BASH_ENV_LOADING:-}" ]]; then
-      _DIRENV_BASH_ENV_LOADING=1
-      eval "$(DIRENV_CONFIG=/etc/direnv _DIRENV_BASH_ENV_LOADING=1 ${lib.getExe pkgs.direnv} export bash 2>/dev/null)"
-      unset _DIRENV_BASH_ENV_LOADING
+    _agy_direnv_reload() {
+      [[ -z "''${_DIRENV_BASH_ENV_LOADING:-}" ]] || return 0
+      case "$PWD" in
+        /var/lib/antigravity/home/workspace|/var/lib/antigravity/home/workspace/*) ;;
+        *) [[ -n "''${DIRENV_DIR:-}" ]] || return 0 ;;
+      esac
+      local _agy_direnv_exports=""
+      _agy_direnv_exports="$(DIRENV_CONFIG=/etc/direnv _DIRENV_BASH_ENV_LOADING=1 ${lib.getExe pkgs.direnv} export bash 2>/dev/null)" || true
+      if [[ -n "$_agy_direnv_exports" ]]; then
+        _DIRENV_BASH_ENV_LOADING=1
+        eval "$_agy_direnv_exports" || true
+        unset _DIRENV_BASH_ENV_LOADING
+      fi
+    }
+
+    if [[ -z "''${_DIRENV_BASH_ENV_LOADING:-}" ]]; then
+      cd() {
+        builtin cd "$@" || return $?
+        _agy_direnv_reload
+      }
+      if [[ -z "''${DIRENV_DIR:-}" ]]; then
+        _agy_direnv_reload
+      fi
     fi
   '';
 
@@ -1145,6 +1164,7 @@ in
               antigravity = {
                 isNormalUser = true;
                 group = "antigravity";
+                extraGroups = [ "systemd-journal" ];
                 home = "/var/lib/antigravity/home";
                 createHome = true;
                 linger = true;
@@ -1183,11 +1203,21 @@ in
                 agy-ws
                 antigravity-cli
                 curl
+                deadnix
+                fd
                 git
                 jq
                 jujutsu
+                nixfmt
                 python3
                 ripgrep
+                shellcheck
+                shfmt
+                sqlite
+                statix
+                tree
+                unzip
+                yq-go
               ]
               ++ lib.optionals cfg.githubApp.enable [
                 ghWrapped
