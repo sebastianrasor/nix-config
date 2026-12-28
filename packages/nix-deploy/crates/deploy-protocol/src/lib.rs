@@ -345,7 +345,7 @@ pub enum WorkerReply {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlRequest {
     Notify {
-        hydra_json_path: String,
+        hydra_json: String,
         runlog_uuid: Option<String>,
     },
     Status,

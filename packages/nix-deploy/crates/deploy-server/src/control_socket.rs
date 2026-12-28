@@ -96,9 +96,9 @@ async fn handle_client<G: GitHubApi>(
     };
     let (mut stream, event) = match req {
         ControlRequest::Notify {
-            hydra_json_path,
+            hydra_json,
             runlog_uuid,
-        } => handle_notify(stream, &orch, &notify_cfg, hydra_json_path, runlog_uuid).await,
+        } => handle_notify(stream, &orch, &notify_cfg, &hydra_json, runlog_uuid).await,
         other => {
             let result = dispatch_request(&mut stream, &orch, other, shutdown).await;
             let event = match result {
@@ -165,7 +165,7 @@ async fn handle_notify<G: GitHubApi>(
     stream: UnixStream,
     orch: &Orchestrator<G>,
     notify_cfg: &NotifyConfig,
-    hydra_json_path: String,
+    hydra_json: &str,
     runlog_uuid: Option<String>,
 ) -> (UnixStream, ControlEvent) {
     let fetcher = match HttpHydraFetcher::new() {
@@ -194,29 +194,30 @@ async fn handle_notify<G: GitHubApi>(
         }
         s
     });
-    let tx_out = line_tx.clone();
-    let emit_out = move |msg: &str| {
-        let _ = tx_out.try_send((false, msg.to_owned()));
+    let res = {
+        let tx_out = line_tx.clone();
+        let emit_out = move |msg: &str| {
+            let _ = tx_out.try_send((false, msg.to_owned()));
+        };
+        let tx_err = line_tx.clone();
+        let emit_err = move |msg: &str| {
+            let _ = tx_err.try_send((true, msg.to_owned()));
+        };
+        drop(line_tx);
+        run_notify(
+            notify_cfg,
+            crate::notify::NotifyInput {
+                hydra_json,
+                runlog_uuid,
+            },
+            orch,
+            &fetcher,
+            &GitCommitVerifier,
+            &emit_out,
+            &emit_err,
+        )
+        .await
     };
-    let tx_err = line_tx.clone();
-    let emit_err = move |msg: &str| {
-        let _ = tx_err.try_send((true, msg.to_owned()));
-    };
-    let path = std::path::PathBuf::from(hydra_json_path);
-    let res = run_notify(
-        notify_cfg,
-        crate::notify::NotifyInput {
-            hydra_json_path: &path,
-            runlog_uuid,
-        },
-        orch,
-        &fetcher,
-        &GitCommitVerifier,
-        &emit_out,
-        &emit_err,
-    )
-    .await;
-    drop(line_tx);
     let stream = writer.await.expect("notify log writer panicked");
     let event = match res {
         Ok(exit_code) => ControlEvent::Done { exit_code },

@@ -9,7 +9,6 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use url::Url;
 
@@ -25,7 +24,8 @@ const GIT_FETCH_RETRIES: usize = 3;
 const GIT_RETRY_DELAY: Duration = Duration::from_secs(2);
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_HYDRA_JSON_BYTES: u64 = 1024 * 1024;
+/// Maximum size in bytes of an inline `HYDRA_JSON` payload (fits inside `MAX_FRAME_BYTES` after escaping).
+pub const MAX_HYDRA_JSON_BYTES: usize = 512 * 1024;
 const MAX_STDERR_BYTES: usize = 512;
 
 /// Errors emitted while processing a Hydra notification.
@@ -37,9 +37,10 @@ pub enum NotifyError {
         #[source]
         source: std::io::Error,
     },
-    #[error("failed to parse Hydra JSON {path}: {source}")]
+    #[error("Hydra JSON exceeds {max} byte limit")]
+    HydraJsonTooLarge { max: usize },
+    #[error("failed to parse Hydra JSON: {source}")]
     ParseHydraJson {
-        path: PathBuf,
         #[source]
         source: serde_json::Error,
     },
@@ -379,41 +380,44 @@ struct HydraEvalInfo {
 /// Notification input payload passed to [`run_notify`].
 #[derive(Debug, Clone)]
 pub struct NotifyInput<'a> {
-    pub hydra_json_path: &'a Path,
+    pub hydra_json: &'a str,
     pub runlog_uuid: Option<String>,
 }
 
-async fn read_bounded_hydra_json(hydra_json_path: &Path) -> Result<Value, NotifyError> {
-    let file = tokio::fs::File::open(hydra_json_path)
-        .await
-        .map_err(|source| NotifyError::ReadHydraJson {
-            path: hydra_json_path.to_path_buf(),
-            source,
-        })?;
+/// Read a bounded UTF-8 `HYDRA_JSON` file on the caller side (matching `hydra-queue-runner` ownership).
+///
+/// # Errors
+/// Returns [`NotifyError::ReadHydraJson`] if opening, reading, UTF-8 decoding, or size validation fails.
+pub fn read_bounded_hydra_json_file(path: impl AsRef<Path>) -> Result<String, NotifyError> {
+    use std::io::Read;
+
+    let path = path.as_ref();
+    let file = std::fs::File::open(path).map_err(|source| NotifyError::ReadHydraJson {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let mut buf = Vec::new();
-    file.take(MAX_HYDRA_JSON_BYTES + 1)
+    let limit = u64::try_from(MAX_HYDRA_JSON_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(limit)
         .read_to_end(&mut buf)
-        .await
         .map_err(|source| NotifyError::ReadHydraJson {
-            path: hydra_json_path.to_path_buf(),
+            path: path.to_path_buf(),
             source,
         })?;
-    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_HYDRA_JSON_BYTES {
+    if buf.len() > MAX_HYDRA_JSON_BYTES {
         return Err(NotifyError::ReadHydraJson {
-            path: hydra_json_path.to_path_buf(),
+            path: path.to_path_buf(),
             source: std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("HYDRA_JSON exceeds {MAX_HYDRA_JSON_BYTES} byte limit"),
             ),
         });
     }
-    let raw = String::from_utf8(buf).map_err(|err| NotifyError::ReadHydraJson {
-        path: hydra_json_path.to_path_buf(),
+    String::from_utf8(buf).map_err(|err| NotifyError::ReadHydraJson {
+        path: path.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
-    })?;
-    serde_json::from_str(&raw).map_err(|source| NotifyError::ParseHydraJson {
-        path: hydra_json_path.to_path_buf(),
-        source,
     })
 }
 
@@ -459,26 +463,32 @@ where
     V: CommitVerifier,
 {
     let NotifyInput {
-        hydra_json_path,
+        hydra_json,
         runlog_uuid,
     } = input;
-    let payload = read_bounded_hydra_json(hydra_json_path).await?;
+    if hydra_json.len() > MAX_HYDRA_JSON_BYTES {
+        return Err(NotifyError::HydraJsonTooLarge {
+            max: MAX_HYDRA_JSON_BYTES,
+        });
+    }
+    let payload: Value = serde_json::from_str(hydra_json)
+        .map_err(|source| NotifyError::ParseHydraJson { source })?;
     let event = match serde_json::from_value::<HydraEvent>(payload) {
         Ok(ev) => ev,
         Err(err) => {
-            tracing::warn!(path = %hydra_json_path.display(), error = %err, "ignoring malformed HYDRA_JSON payload");
+            tracing::warn!(error = %err, "ignoring malformed HYDRA_JSON payload");
             err_log(&format!("Ignoring malformed HYDRA_JSON payload: {err}"));
             return Ok(0);
         }
     };
     if event.build_status != Some(0) {
         if event.build_status.is_none() {
-            tracing::warn!(path = %hydra_json_path.display(), "ignoring HYDRA_JSON missing buildStatus");
+            tracing::warn!("ignoring HYDRA_JSON missing buildStatus");
         }
         return Ok(0);
     }
     let Some(req_build_id) = event.build.or(event.id) else {
-        tracing::warn!(path = %hydra_json_path.display(), "ignoring HYDRA_JSON missing build/id");
+        tracing::warn!("ignoring HYDRA_JSON missing build/id");
         return Ok(0);
     };
 

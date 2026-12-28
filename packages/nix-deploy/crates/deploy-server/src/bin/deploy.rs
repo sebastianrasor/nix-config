@@ -10,6 +10,7 @@ use deploy_protocol::frames::{read_frame, write_frame};
 use deploy_protocol::keys::{encode_secret_key, generate_keypair};
 use deploy_protocol::{ControlEvent, ControlRequest};
 use deploy_server::format::{detect_runlog_uuid, short_store_hash};
+use deploy_server::notify::read_bounded_hydra_json_file;
 use tokio::net::UnixStream;
 
 const DEFAULT_CONTROL_SOCKET: &str = "/run/hydra-deploy/control.sock";
@@ -244,11 +245,18 @@ async fn main() -> ExitCode {
                 eprintln!("deploy notify: HYDRA_JSON or --hydra-json is required");
                 return ExitCode::FAILURE;
             };
+            let hydra_json = match read_bounded_hydra_json_file(&hydra_json_path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    eprintln!("error: {err:#}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let uuid = runlog_uuid.or_else(|| detect_runlog_uuid(Path::new("/proc/self/fd/1")));
             send_request(
                 &cli.control_socket,
                 &ControlRequest::Notify {
-                    hydra_json_path: hydra_json_path.to_string_lossy().into_owned(),
+                    hydra_json,
                     runlog_uuid: uuid,
                 },
                 true,

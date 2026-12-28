@@ -30,10 +30,13 @@ use deploy_server::github_sync::{
     timeout_deployment,
 };
 use deploy_server::iroh_hub::run_iroh_hub;
-use deploy_server::log_server::{render_deploy_log_html, render_index_html, start_log_server};
+use deploy_server::legacy_nats::LegacyDeployLog;
+use deploy_server::log_server::{
+    render_deploy_log_html, render_index_html, render_legacy_deploy_log_html, start_log_server,
+};
 use deploy_server::notify::{
-    CommitVerifier, HydraFetcher, NotifyConfig, NotifyError, NotifyInput, run_notify,
-    verify_commit_signature,
+    CommitVerifier, HydraFetcher, MAX_HYDRA_JSON_BYTES, NotifyConfig, NotifyError, NotifyInput,
+    read_bounded_hydra_json_file, run_notify, verify_commit_signature,
 };
 use deploy_server::orchestrator::{BatchContext, Orchestrator};
 use deploy_server::store::{
@@ -827,8 +830,7 @@ async fn notify_and_ssh_commit_signature_verification() {
         .is_err()
     );
 
-    let hydra_json = tmp.path().join("hydra.json");
-    std::fs::write(&hydra_json, r#"{"buildStatus": 0, "build": 100}"#).expect("hydra json");
+    let hydra_json = r#"{"buildStatus": 0, "build": 100}"#;
     let store = Store::open_in_memory().expect("store");
     let orch = make_orch(&store, Some("carbon"), &["nephele"]);
     let fetcher = FakeFetcher {
@@ -865,7 +867,7 @@ async fn notify_and_ssh_commit_signature_verification() {
     let rejected = run_notify(
         &cfg,
         NotifyInput {
-            hydra_json_path: &hydra_json,
+            hydra_json,
             runlog_uuid: None,
         },
         &orch,
@@ -885,7 +887,7 @@ async fn notify_and_ssh_commit_signature_verification() {
     let accepted = run_notify(
         &cfg,
         NotifyInput {
-            hydra_json_path: &hydra_json,
+            hydra_json,
             runlog_uuid: Some("11111111-1111-1111-1111-111111111111".to_owned()),
         },
         &orch,
@@ -1608,4 +1610,124 @@ fn format_edge_cases_urls_fences_rev_and_builds() {
     assert!(text.chars().count() <= MAX_CHECK_OUTPUT_TEXT_CHARS);
     assert!(text.contains(&format!("### Closure diff\n\n{}text\n", "`".repeat(21))));
     assert!(format_queued_check_output(&dep).summary.len() <= MAX_CHECK_OUTPUT_TEXT_CHARS);
+}
+
+#[tokio::test]
+async fn control_socket_notify_completes_without_deadlock() {
+    install_ring();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, Some("carbon"), &["carbon"]);
+    let notify_cfg = Arc::new(NotifyConfig {
+        hydra_api: "http://127.0.0.1:9".to_owned(),
+        hydra_url: "https://hydra.example.test".to_owned(),
+        repo: "owner/repo".to_owned(),
+        verify_signature: false,
+        allowed_signers: None,
+        clone_url: None,
+    });
+    let sock = tmp.path().join("control.sock");
+    let shutdown = CancellationToken::new();
+    let task = start_control_socket(&sock, orch, notify_cfg, shutdown.clone()).expect("socket");
+
+    let mut invalid = UnixStream::connect(&sock).await.expect("connect invalid");
+    write_frame(
+        &mut invalid,
+        &ControlRequest::Notify {
+            hydra_json: "{invalid".to_owned(),
+            runlog_uuid: None,
+        },
+    )
+    .await
+    .expect("write invalid");
+    let ev = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame::<_, ControlEvent>(&mut invalid),
+    )
+    .await
+    .expect("no deadlock on invalid notify")
+    .expect("read")
+    .expect("event");
+    assert!(matches!(ev, ControlEvent::Error { .. }), "got {ev:?}");
+
+    let mut skipped = UnixStream::connect(&sock).await.expect("connect skipped");
+    write_frame(
+        &mut skipped,
+        &ControlRequest::Notify {
+            hydra_json: r#"{"buildStatus": 1, "build": 100}"#.to_owned(),
+            runlog_uuid: None,
+        },
+    )
+    .await
+    .expect("write skipped");
+    let ev = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame::<_, ControlEvent>(&mut skipped),
+    )
+    .await
+    .expect("no deadlock on skipped notify")
+    .expect("read")
+    .expect("event");
+    assert_eq!(ev, ControlEvent::Done { exit_code: 0 });
+
+    shutdown.cancel();
+    let _ = task.await;
+}
+
+#[test]
+fn bounded_hydra_json_reader_enforces_limit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ok_path = tmp.path().join("ok.json");
+    std::fs::write(&ok_path, r#"{"buildStatus": 0}"#).expect("write ok");
+    assert_eq!(
+        read_bounded_hydra_json_file(&ok_path).expect("read ok"),
+        r#"{"buildStatus": 0}"#
+    );
+
+    let big_path = tmp.path().join("big.json");
+    std::fs::write(&big_path, vec![b' '; MAX_HYDRA_JSON_BYTES + 1]).expect("write big");
+    assert!(matches!(
+        read_bounded_hydra_json_file(&big_path),
+        Err(NotifyError::ReadHydraJson { .. })
+    ));
+}
+
+#[test]
+fn legacy_nats_deploy_log_parses_and_renders() {
+    let in_progress_json = r#"{
+      "host": "carbon",
+      "store_path": "/nix/store/70plk85g-nixos-system-carbon",
+      "previous_path": "/nix/store/prev-nixos-system-carbon",
+      "phase": "switching",
+      "started_at": 1700000000,
+      "finished_at": null,
+      "diff": "<script>pkg: 1 -> 2</script>",
+      "log": "activating<img src=x>"
+    }"#;
+    let in_progress: LegacyDeployLog =
+        serde_json::from_str(in_progress_json).expect("parse in-progress legacy log");
+    let html = render_legacy_deploy_log_html("carbon", 8_900_559_565, in_progress);
+    assert!(html.contains("8900559565"));
+    assert!(html.contains("http-equiv=\"refresh\""));
+    assert!(html.contains("&#60;script&#62;pkg: 1 -&#62; 2&#60;/script&#62;"));
+    assert!(html.contains("activating&#60;img src=x&#62;"));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("<img src=x>"));
+
+    let done_json = r#"{
+      "host": "carbon",
+      "store_path": "/nix/store/70plk85g-nixos-system-carbon",
+      "previous_path": "/nix/store/prev-nixos-system-carbon",
+      "phase": "succeeded",
+      "started_at": 1700000000,
+      "finished_at": 1700000065,
+      "diff": "",
+      "log": "done"
+    }"#;
+    let done: LegacyDeployLog = serde_json::from_str(done_json).expect("parse done legacy log");
+    let html = render_legacy_deploy_log_html("carbon", 8_900_559_565, done);
+    assert!(!html.contains("http-equiv=\"refresh\""));
+    assert!(html.contains("1m 5s"));
+    assert!(html.contains("(no package changes)"));
+    assert!(html.contains("done"));
 }
