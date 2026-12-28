@@ -384,13 +384,19 @@ impl<G: GitHubApi> Orchestrator<G> {
         let deadline = tokio::time::Instant::now() + self.peer_wait_timeout;
 
         loop {
+            let notified = self.sessions.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let mut busy = false;
             for (peer_host, peer_id) in &peers {
-                if !self.sessions.is_online(peer_host).await {
+                let Ok(Some(dep)) = self.store.latest_deployment_for_host(peer_host) else {
                     continue;
-                }
-                if let Ok(Some(dep)) = self.store.get_deployment(*peer_id)
-                    && !dep.phase.is_terminal()
+                };
+                if dep.phase.is_in_progress()
+                    || (dep.id == *peer_id
+                        && dep.phase == DeployPhase::Queued
+                        && self.sessions.is_online(peer_host).await)
                 {
                     busy = true;
                     break;
@@ -400,11 +406,7 @@ impl<G: GitHubApi> Orchestrator<G> {
                 break;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let _ = tokio::time::timeout(
-                remaining.min(Duration::from_secs(2)),
-                self.sessions.changed.notified(),
-            )
-            .await;
+            let _ = tokio::time::timeout(remaining.min(Duration::from_secs(2)), notified).await;
         }
 
         match self.store.latest_deployment_for_host(&self_dep.host) {

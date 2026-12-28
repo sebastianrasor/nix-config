@@ -227,7 +227,12 @@ fn install_ring() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn make_orch(store: &Store, self_host: Option<&str>, hosts: &[&str]) -> Orchestrator<FakeGitHub> {
+fn make_orch_with_peer_wait(
+    store: &Store,
+    self_host: Option<&str>,
+    peer_wait_timeout: Duration,
+    hosts: &[&str],
+) -> Orchestrator<FakeGitHub> {
     let sync = GitHubSync::new(
         FakeGitHub::default(),
         store.clone(),
@@ -241,10 +246,14 @@ fn make_orch(store: &Store, self_host: Option<&str>, hosts: &[&str]) -> Orchestr
         store.clone(),
         sync,
         self_host.map(str::to_owned),
-        Duration::from_secs(5),
+        peer_wait_timeout,
         60,
         hosts.iter().copied().map(str::to_owned).collect(),
     )
+}
+
+fn make_orch(store: &Store, self_host: Option<&str>, hosts: &[&str]) -> Orchestrator<FakeGitHub> {
+    make_orch_with_peer_wait(store, self_host, Duration::from_secs(5), hosts)
 }
 
 async fn bind_minimal_server(secret: iroh_base::SecretKey) -> (Endpoint, Vec<SocketAddr>) {
@@ -575,6 +584,233 @@ async fn phased_rollout_holds_self_behind_online_peer() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn phased_rollout_waits_for_in_progress_peer_across_disconnect() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, Some("carbon"), &["carbon", "nephele", "dahlia"]);
+    let (self_tx, mut self_rx) = tokio::sync::mpsc::channel(8);
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(8);
+    let _ = orch
+        .sessions
+        .register("carbon", self_tx, PathKind::Direct)
+        .await;
+    let (peer_conn_id, _peer_cancel) = orch
+        .sessions
+        .register("nephele", peer_tx, PathKind::Direct)
+        .await;
+
+    let builds = extract_host_builds(
+        &json!([
+            { "id": 1, "buildstatus": 0, "job": "nixosConfigurations.carbon", "buildoutputs": { "out": { "path": "/nix/store/cccccccc-carbon" } } },
+            { "id": 2, "buildstatus": 0, "job": "nixosConfigurations.nephele", "buildoutputs": { "out": { "path": "/nix/store/nnnnnnnn-nephele" } } },
+            { "id": 3, "buildstatus": 0, "job": "nixosConfigurations.dahlia", "buildoutputs": { "out": { "path": "/nix/store/dddddddd-dahlia" } } }
+        ]),
+        Some("carbon"),
+    );
+    let ctx = BatchContext {
+        rev: "b".repeat(40),
+        req_build_id: 99,
+        runlog_uuid: None,
+        log_url: "https://hydra.example.test/build/99".to_owned(),
+        hydra_web_base: "https://hydra.example.test".to_owned(),
+    };
+    orch.dispatch_batch(&builds, &ctx, &|_| {})
+        .await
+        .expect("batch");
+    let peer_cmd = tokio::time::timeout(Duration::from_secs(1), peer_rx.recv())
+        .await
+        .expect("peer cmd")
+        .expect("some");
+    let deploy_protocol::ServerMessage::Deploy(cmd) = peer_cmd else {
+        panic!("expected deploy cmd, got {peer_cmd:?}");
+    };
+
+    orch.handle_phase_update(
+        "nephele",
+        &PhaseReport {
+            deployment_id: cmd.deployment_id,
+            store_path: cmd.store_path.clone(),
+            previous_path: None,
+            phase: DeployPhase::Switching,
+            started_at: 10,
+            finished_at: None,
+            diff: None,
+        },
+    )
+    .await
+    .expect("switching update");
+    orch.sessions.unregister("nephele", peer_conn_id).await;
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), self_rx.recv())
+            .await
+            .is_err()
+    );
+
+    let (peer_tx2, _peer_rx2) = tokio::sync::mpsc::channel(8);
+    let _ = orch
+        .sessions
+        .register("nephele", peer_tx2, PathKind::Direct)
+        .await;
+    orch.handle_phase_update(
+        "nephele",
+        &PhaseReport {
+            deployment_id: cmd.deployment_id,
+            store_path: cmd.store_path,
+            previous_path: None,
+            phase: DeployPhase::Succeeded,
+            started_at: 10,
+            finished_at: Some(20),
+            diff: None,
+        },
+    )
+    .await
+    .expect("succeeded update");
+
+    let self_cmd = tokio::time::timeout(Duration::from_secs(2), self_rx.recv())
+        .await
+        .expect("self cmd")
+        .expect("some");
+    assert!(matches!(
+        self_cmd,
+        deploy_protocol::ServerMessage::Deploy(_)
+    ));
+}
+
+#[tokio::test]
+async fn phased_rollout_releases_self_if_queued_peer_disconnects() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, Some("carbon"), &["carbon", "nephele"]);
+    let (self_tx, mut self_rx) = tokio::sync::mpsc::channel(8);
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(8);
+    let _ = orch
+        .sessions
+        .register("carbon", self_tx, PathKind::Direct)
+        .await;
+    let (peer_conn_id, _peer_cancel) = orch
+        .sessions
+        .register("nephele", peer_tx, PathKind::Direct)
+        .await;
+
+    let builds = extract_host_builds(
+        &json!([
+            { "id": 1, "buildstatus": 0, "job": "nixosConfigurations.carbon", "buildoutputs": { "out": { "path": "/nix/store/cccccccc-carbon" } } },
+            { "id": 2, "buildstatus": 0, "job": "nixosConfigurations.nephele", "buildoutputs": { "out": { "path": "/nix/store/nnnnnnnn-nephele" } } }
+        ]),
+        Some("carbon"),
+    );
+    let ctx = BatchContext {
+        rev: "b".repeat(40),
+        req_build_id: 99,
+        runlog_uuid: None,
+        log_url: "https://hydra.example.test/build/99".to_owned(),
+        hydra_web_base: "https://hydra.example.test".to_owned(),
+    };
+    orch.dispatch_batch(&builds, &ctx, &|_| {})
+        .await
+        .expect("batch");
+    let peer_cmd = tokio::time::timeout(Duration::from_secs(1), peer_rx.recv())
+        .await
+        .expect("peer cmd")
+        .expect("some");
+    assert!(matches!(
+        peer_cmd,
+        deploy_protocol::ServerMessage::Deploy(_)
+    ));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), self_rx.recv())
+            .await
+            .is_err()
+    );
+
+    orch.sessions.unregister("nephele", peer_conn_id).await;
+    let self_cmd = tokio::time::timeout(Duration::from_secs(2), self_rx.recv())
+        .await
+        .expect("self cmd")
+        .expect("some");
+    assert!(matches!(
+        self_cmd,
+        deploy_protocol::ServerMessage::Deploy(_)
+    ));
+}
+
+#[tokio::test]
+async fn phased_rollout_times_out_disconnected_in_progress_peer() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch_with_peer_wait(
+        &store,
+        Some("carbon"),
+        Duration::from_millis(400),
+        &["carbon", "nephele"],
+    );
+    let (self_tx, mut self_rx) = tokio::sync::mpsc::channel(8);
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(8);
+    let _ = orch
+        .sessions
+        .register("carbon", self_tx, PathKind::Direct)
+        .await;
+    let (peer_conn_id, _peer_cancel) = orch
+        .sessions
+        .register("nephele", peer_tx, PathKind::Direct)
+        .await;
+
+    let builds = extract_host_builds(
+        &json!([
+            { "id": 1, "buildstatus": 0, "job": "nixosConfigurations.carbon", "buildoutputs": { "out": { "path": "/nix/store/cccccccc-carbon" } } },
+            { "id": 2, "buildstatus": 0, "job": "nixosConfigurations.nephele", "buildoutputs": { "out": { "path": "/nix/store/nnnnnnnn-nephele" } } }
+        ]),
+        Some("carbon"),
+    );
+    let ctx = BatchContext {
+        rev: "b".repeat(40),
+        req_build_id: 99,
+        runlog_uuid: None,
+        log_url: "https://hydra.example.test/build/99".to_owned(),
+        hydra_web_base: "https://hydra.example.test".to_owned(),
+    };
+    orch.dispatch_batch(&builds, &ctx, &|_| {})
+        .await
+        .expect("batch");
+    let peer_cmd = tokio::time::timeout(Duration::from_secs(1), peer_rx.recv())
+        .await
+        .expect("peer cmd")
+        .expect("some");
+    let deploy_protocol::ServerMessage::Deploy(cmd) = peer_cmd else {
+        panic!("expected deploy cmd, got {peer_cmd:?}");
+    };
+
+    orch.handle_phase_update(
+        "nephele",
+        &PhaseReport {
+            deployment_id: cmd.deployment_id,
+            store_path: cmd.store_path,
+            previous_path: None,
+            phase: DeployPhase::Switching,
+            started_at: 10,
+            finished_at: None,
+            diff: None,
+        },
+    )
+    .await
+    .expect("switching update");
+    orch.sessions.unregister("nephele", peer_conn_id).await;
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), self_rx.recv())
+            .await
+            .is_err()
+    );
+    let self_cmd = tokio::time::timeout(Duration::from_secs(3), self_rx.recv())
+        .await
+        .expect("self cmd after peer_wait_timeout")
+        .expect("some");
+    assert!(matches!(
+        self_cmd,
+        deploy_protocol::ServerMessage::Deploy(_)
+    ));
 }
 
 #[tokio::test]
