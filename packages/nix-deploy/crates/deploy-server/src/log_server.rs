@@ -9,8 +9,8 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use deploy_protocol::is_safe_host;
-use serde::Deserialize;
+use deploy_protocol::{DeployPhase, HostStatusRow, is_safe_host};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -180,7 +180,60 @@ pub async fn render_index_html<G: GitHubApi>(orch: &Orchestrator<G>) -> String {
     try_render_index_html(orch).await.unwrap_or_default()
 }
 
-fn build_response(status: StatusCode, body: String, is_html: bool, is_head: bool) -> Response {
+#[derive(Serialize)]
+struct RecentDeploymentSummary {
+    id: u64,
+    host: String,
+    rev: Option<String>,
+    store_path: String,
+    phase: DeployPhase,
+    build_id: Option<u64>,
+    queued_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+    updated_at: i64,
+    duration_seconds: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct StatusPayload {
+    hosts: Vec<HostStatusRow>,
+    recent: Vec<RecentDeploymentSummary>,
+}
+
+async fn try_render_status_json<G: GitHubApi>(orch: &Orchestrator<G>) -> anyhow::Result<String> {
+    let hosts = orch.status_snapshot().await?;
+    let recent = orch
+        .store
+        .recent_deployments(30)?
+        .into_iter()
+        .map(|d| RecentDeploymentSummary {
+            duration_seconds: d.duration_seconds(),
+            id: d.id,
+            host: d.host,
+            rev: d.rev,
+            store_path: d.store_path,
+            phase: d.phase,
+            build_id: d.build_id,
+            queued_at: d.queued_at,
+            started_at: d.started_at,
+            finished_at: d.finished_at,
+            updated_at: d.updated_at,
+        })
+        .collect();
+    let mut json = serde_json::to_string_pretty(&StatusPayload { hosts, recent })?;
+    json.push('\n');
+    Ok(json)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentKind {
+    Text,
+    Html,
+    Json,
+}
+
+fn build_response(status: StatusCode, body: String, kind: ContentKind, is_head: bool) -> Response {
     let mut resp = if is_head {
         (status, Body::empty()).into_response()
     } else {
@@ -189,10 +242,10 @@ fn build_response(status: StatusCode, body: String, is_html: bool, is_head: bool
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(if is_html {
-            "text/html; charset=utf-8"
-        } else {
-            "text/plain; charset=utf-8"
+        HeaderValue::from_static(match kind {
+            ContentKind::Text => "text/plain; charset=utf-8",
+            ContentKind::Html => "text/html; charset=utf-8",
+            ContentKind::Json => "application/json; charset=utf-8",
         }),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -200,7 +253,7 @@ fn build_response(status: StatusCode, body: String, is_html: bool, is_head: bool
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if is_html {
+    if kind == ContentKind::Html {
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(CSP_VALUE),
@@ -238,25 +291,46 @@ fn render_log_response(
         return build_response(
             StatusCode::OK,
             render_deploy_log_text(dep, log_text),
-            false,
+            ContentKind::Text,
             is_head,
         );
     }
     match build_log_template(dep, log_text).render() {
         Ok(mut html) => {
             html.push('\n');
-            build_response(StatusCode::OK, html, true, is_head)
+            build_response(StatusCode::OK, html, ContentKind::Html, is_head)
         }
         Err(err) => {
             tracing::error!(deployment_id = dep.id, error = %err, "failed to render deploy log HTML");
             build_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error.\n".to_owned(),
-                false,
+                ContentKind::Text,
                 is_head,
             )
         }
     }
+}
+
+fn serve_deployment_record<G: GitHubApi>(
+    orch: &Orchestrator<G>,
+    dep: &DeploymentRecord,
+    raw: bool,
+    is_head: bool,
+) -> Response {
+    let log_text = match orch.store.get_log_text(dep.id) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::error!(deployment_id = dep.id, error = %format!("{err:#}"), "failed to load deployment logs");
+            return build_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error.\n".to_owned(),
+                ContentKind::Text,
+                is_head,
+            );
+        }
+    };
+    render_log_response(dep, &log_text, raw, is_head)
 }
 
 fn serve_deploy_log<G: GitHubApi>(
@@ -272,7 +346,7 @@ fn serve_deploy_log<G: GitHubApi>(
             return build_response(
                 StatusCode::NOT_FOUND,
                 "Deploy log not found.\n".to_owned(),
-                false,
+                ContentKind::Text,
                 is_head,
             );
         }
@@ -281,7 +355,7 @@ fn serve_deploy_log<G: GitHubApi>(
             return build_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error.\n".to_owned(),
-                false,
+                ContentKind::Text,
                 is_head,
             );
         }
@@ -290,23 +364,40 @@ fn serve_deploy_log<G: GitHubApi>(
         return build_response(
             StatusCode::NOT_FOUND,
             "Deploy log not found.\n".to_owned(),
-            false,
+            ContentKind::Text,
             is_head,
         );
     }
-    let log_text = match orch.store.get_log_text(deployment_id) {
-        Ok(text) => text,
+    serve_deployment_record(orch, &dep, raw, is_head)
+}
+
+fn serve_latest_deploy_log<G: GitHubApi>(
+    orch: &Orchestrator<G>,
+    host: &str,
+    raw: bool,
+    is_head: bool,
+) -> Response {
+    let dep = match orch.store.latest_deployment_for_host(host) {
+        Ok(Some(dep)) => dep,
+        Ok(None) => {
+            return build_response(
+                StatusCode::NOT_FOUND,
+                "Deploy log not found.\n".to_owned(),
+                ContentKind::Text,
+                is_head,
+            );
+        }
         Err(err) => {
-            tracing::error!(deployment_id, error = %format!("{err:#}"), "failed to load deployment logs");
+            tracing::error!(host, error = %format!("{err:#}"), "failed to load latest deployment");
             return build_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error.\n".to_owned(),
-                false,
+                ContentKind::Text,
                 is_head,
             );
         }
     };
-    render_log_response(&dep, &log_text, raw, is_head)
+    serve_deployment_record(orch, &dep, raw, is_head)
 }
 
 async fn handle_request<G: GitHubApi>(
@@ -320,7 +411,7 @@ async fn handle_request<G: GitHubApi>(
         return build_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "Method not allowed.\n".to_owned(),
-            false,
+            ContentKind::Text,
             false,
         );
     }
@@ -329,22 +420,41 @@ async fn handle_request<G: GitHubApi>(
         return build_response(
             StatusCode::NOT_FOUND,
             "Not found.\n".to_owned(),
-            false,
+            ContentKind::Text,
             is_head,
         );
     }
     if path == "/healthz" {
-        return build_response(StatusCode::OK, "ok\n".to_owned(), false, is_head);
+        return build_response(
+            StatusCode::OK,
+            "ok\n".to_owned(),
+            ContentKind::Text,
+            is_head,
+        );
+    }
+    if path == "/status.json" {
+        return match try_render_status_json(&orch).await {
+            Ok(json) => build_response(StatusCode::OK, json, ContentKind::Json, is_head),
+            Err(err) => {
+                tracing::error!(error = %format!("{err:#}"), "failed to render deploy status JSON");
+                build_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error.\n".to_owned(),
+                    ContentKind::Text,
+                    is_head,
+                )
+            }
+        };
     }
     if path == "/" {
         return match try_render_index_html(&orch).await {
-            Ok(html) => build_response(StatusCode::OK, html, true, is_head),
+            Ok(html) => build_response(StatusCode::OK, html, ContentKind::Html, is_head),
             Err(err) => {
                 tracing::error!(error = %format!("{err:#}"), "failed to render deploy index");
                 build_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Internal server error.\n".to_owned(),
-                    false,
+                    ContentKind::Text,
                     is_head,
                 )
             }
@@ -356,7 +466,7 @@ async fn handle_request<G: GitHubApi>(
         return build_response(
             StatusCode::NOT_FOUND,
             "Not found.\n".to_owned(),
-            false,
+            ContentKind::Text,
             is_head,
         );
     };
@@ -365,21 +475,26 @@ async fn handle_request<G: GitHubApi>(
         .map_or((raw_dep, false), |stem| (stem, true));
     let raw = match parse_raw_flag(has_txt_ext, query) {
         Ok(flag) => flag,
-        Err((status, msg)) => return build_response(status, msg.to_owned(), false, is_head),
+        Err((status, msg)) => {
+            return build_response(status, msg.to_owned(), ContentKind::Text, is_head);
+        }
     };
     if !is_safe_host(host) || non_empty(Some(dep_str)).is_none() {
         return build_response(
             StatusCode::NOT_FOUND,
             "Not found.\n".to_owned(),
-            false,
+            ContentKind::Text,
             is_head,
         );
+    }
+    if dep_str == "latest" {
+        return serve_latest_deploy_log(&orch, host, raw, is_head);
     }
     let Some(deployment_id) = parse_digits(dep_str) else {
         return build_response(
             StatusCode::NOT_FOUND,
             "Not found.\n".to_owned(),
-            false,
+            ContentKind::Text,
             is_head,
         );
     };

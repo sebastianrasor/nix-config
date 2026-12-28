@@ -23,13 +23,23 @@
         }
         {
           address = config.sebastianrasor.antigravity-sandbox.hostAddress;
+          hostNames = [
+            "deploy-logs.sandbox"
+            "hydra.sandbox"
+          ];
           ports = [
             config.sebastianrasor.harmonia.port
+            config.sebastianrasor.hydra.readOnlyProxy.deployLogsPort
+            config.sebastianrasor.hydra.readOnlyProxy.hydraPort
             config.sebastianrasor.llama-cpp.port
           ];
         }
       ];
       githubApp.enable = true;
+      observability = {
+        deployLogsUrl = "http://deploy-logs.sandbox:${toString config.sebastianrasor.hydra.readOnlyProxy.deployLogsPort}";
+        hydraUrl = "http://hydra.sandbox:${toString config.sebastianrasor.hydra.readOnlyProxy.hydraPort}";
+      };
       haMonitor = {
         enable = true;
         haBaseUrl = "https://homeassistant.ts.${constants.domain}";
@@ -69,6 +79,10 @@
         appId = "6418435";
         installationId = "198127537";
         privateKeyFile = config.sops.secrets."github/apps/merger/privateKey".path;
+      };
+      readOnlyProxy = {
+        enable = true;
+        allowedClient = config.sebastianrasor.antigravity-sandbox.guestAddress;
       };
     };
     immich.enable = true;

@@ -185,6 +185,15 @@ let
       syntheticSelf = {
         nixosConfigurations = {
           srv = mkSrv { };
+          srvReadOnlyProxy = mkSrv {
+            extraConfig = {
+              services.nginx.enable = true;
+              sebastianrasor.hydra.readOnlyProxy = {
+                enable = true;
+                allowedClient = "172.30.0.2";
+              };
+            };
+          };
           srvStage2a = mkSrv {
             extraConfig.sebastianrasor.deploy.iroh.endpointId = null;
           };
@@ -196,9 +205,14 @@ let
         };
       };
       srvCfg = syntheticSelf.nixosConfigurations.srv.config;
+      srvReadOnlyProxyCfg = syntheticSelf.nixosConfigurations.srvReadOnlyProxy.config;
       srvStage2aCfg = syntheticSelf.nixosConfigurations.srvStage2a.config;
       cliCfg = syntheticSelf.nixosConfigurations.cli.config;
       vpsCfg = syntheticSelf.nixosConfigurations.vps.config;
+      srvVhosts = srvCfg.services.nginx.virtualHosts;
+      roVhosts = srvReadOnlyProxyCfg.services.nginx.virtualHosts;
+      roDeployLogs = roVhosts.deploy-logs-readonly;
+      roHydra = roVhosts.hydra-readonly;
       srvSvc = srvCfg.systemd.services;
       cliSvc = cliCfg.systemd.services;
       vpsSvc = vpsCfg.systemd.services;
@@ -236,6 +250,19 @@ let
     assert !(lib.elem 5353 vpsCfg.networking.firewall.allowedUDPPorts);
     assert lib.hasInfix "--disable-mdns" vpsSvc.deploy-agent.serviceConfig.ExecStart;
     assert !srvCfg.services.nats.enable;
+    assert !(srvVhosts ? deploy-logs-readonly);
+    assert !(srvVhosts ? hydra-readonly);
+    assert roVhosts ? deploy-logs-readonly;
+    assert roVhosts ? hydra-readonly;
+    assert (lib.head roDeployLogs.listen).port == 9143;
+    assert lib.hasInfix "allow 172.30.0.2;" roDeployLogs.extraConfig;
+    assert lib.hasInfix "deny all;" roDeployLogs.extraConfig;
+    assert lib.hasInfix "limit_except GET HEAD" roDeployLogs.locations."/".extraConfig;
+    assert (lib.head roHydra.listen).port == 9144;
+    assert lib.hasInfix "allow 172.30.0.2;" roHydra.extraConfig;
+    assert lib.hasInfix "deny all;" roHydra.extraConfig;
+    assert roHydra.locations."/".return == "404";
+    assert !(lib.any (lib.hasInfix "push") (builtins.attrNames roHydra.locations));
     assert !(lib.hasInfix "--legacy-nats-url" srvSvc.deploy-server.serviceConfig.ExecStart);
     assert !(lib.elem "nats.service" srvSvc.deploy-server.after);
     assert lib.elem "harmonia.socket" srvCriticalUnits;

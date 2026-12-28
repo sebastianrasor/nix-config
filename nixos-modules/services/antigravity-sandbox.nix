@@ -349,6 +349,38 @@ let
     - Once the `${cfg.githubApp.branchPrefix}*` bookmark(s) are pushed, PR(s) are open, and CI is green, park `@` on `main@origin` (`jj --no-pager new main@origin`) rather than atop the unsigned `${cfg.githubApp.branchPrefix}*` commit so the next `jj git fetch --remote origin` automatically deletes the merged `${cfg.githubApp.branchPrefix}*` bookmarks and abandons the superseded unsigned commits cleanly.
   '';
 
+  hasObservability = cfg.observability.deployLogsUrl != null || cfg.observability.hydraUrl != null;
+
+  observabilityRuleFile = pkgs.writeText "deploy-and-hydra-logs.md" (
+    ''
+      ---
+      trigger: model_decision
+      description: "Use whenever checking NixOS fleet deployment status, deploy switch logs, closure diffs, or Hydra CI build/evaluation logs and failures."
+      ---
+
+      Read-only deployment and Hydra log proxies are reachable from this sandbox with `curl` (no authentication required):
+    ''
+    + lib.optionalString (cfg.observability.deployLogsUrl != null) ''
+
+      ## Deploy logs (`$DEPLOY_LOGS_URL` = `${cfg.observability.deployLogsUrl}`)
+      - `GET $DEPLOY_LOGS_URL/status.json` — fleet online state, path kind, current/desired store paths, latest deployment IDs/phases, and recent 30 deployments (pipe through `jq`)
+      - `GET $DEPLOY_LOGS_URL/<host>/latest.txt` — plain-text ANSI-stripped metadata, closure diff, and switch log for `<host>`'s latest deployment
+      - `GET $DEPLOY_LOGS_URL/<host>/<id>.txt` — plain-text deploy log for a specific deployment ID
+    ''
+    + lib.optionalString (cfg.observability.hydraUrl != null) ''
+
+      ## Hydra read-only logs (`$HYDRA_READONLY_URL` = `${cfg.observability.hydraUrl}`)
+      - `GET $HYDRA_READONLY_URL/build/<id>` — build summary (send `Accept: application/json` for JSON)
+      - `GET $HYDRA_READONLY_URL/build/<id>/constituents` — constituent builds of an aggregate job such as `required`
+      - `GET $HYDRA_READONLY_URL/build/<id>/log/raw` — raw build log
+      - `GET $HYDRA_READONLY_URL/build/<id>/nixlog/<step>/raw` — raw log for a specific derivation step
+      - `GET $HYDRA_READONLY_URL/build/<id>/runcommandlog/<uuid>` — runcommand hook output (e.g., `deploy notify`)
+      - `GET $HYDRA_READONLY_URL/eval/<id>` and `/eval/<id>/builds` — evaluation metadata and builds
+      - `GET $HYDRA_READONLY_URL/jobset/<project>/<jobset>` (`/evals`, `/latest-eval`, `/errors`) and `/project/<project>`
+      - `GET $HYDRA_READONLY_URL/queue-summary`, `/status`, `/steps`, `/api/latestbuilds`
+    ''
+  );
+
   guestVolumes = [
     {
       image = "state.img";
@@ -631,6 +663,20 @@ in
         type = lib.types.str;
         default = "agy/";
         description = "Prefix applied to sandbox-pushed jj bookmarks.";
+      };
+    };
+
+    observability = {
+      deployLogsUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional read-only deploy-logs base URL exported as DEPLOY_LOGS_URL inside the MicroVM.";
+      };
+
+      hydraUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional read-only Hydra base URL exported as HYDRA_READONLY_URL inside the MicroVM.";
       };
     };
 
@@ -1016,12 +1062,17 @@ in
             ++ lib.optionals (cfg.mcpServers != { }) [
               "L+ /var/lib/antigravity/home/.gemini/config/mcp_config.json - - - - ${mcpConfigFile}"
             ]
+            ++ lib.optionals (cfg.githubApp.enable || hasObservability) [
+              "d /var/lib/antigravity/home/.gemini/config/rules 0750 antigravity antigravity -"
+            ]
             ++ lib.optionals cfg.githubApp.enable [
               "d ${cfg.githubApp.configDir} 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.config/git 0755 antigravity antigravity -"
-              "d /var/lib/antigravity/home/.gemini/config/rules 0750 antigravity antigravity -"
               "L+ /var/lib/antigravity/home/.config/git/config - - - - ${gitConfigFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/github-pr-workflow.md - - - - ${githubPrRuleFile}"
+            ]
+            ++ lib.optionals hasObservability [
+              "L+ /var/lib/antigravity/home/.gemini/config/rules/deploy-and-hydra-logs.md - - - - ${observabilityRuleFile}"
             ]
             ++ lib.optionals cfg.haMonitor.enable [
               "d ${haMonitorDir} 0750 antigravity antigravity -"
@@ -1114,6 +1165,12 @@ in
           environment = {
             sessionVariables = {
               CARGO_TARGET_DIR = "/var/lib/antigravity/home/.cache/cargo-target";
+            }
+            // lib.optionalAttrs (cfg.observability.deployLogsUrl != null) {
+              DEPLOY_LOGS_URL = cfg.observability.deployLogsUrl;
+            }
+            // lib.optionalAttrs (cfg.observability.hydraUrl != null) {
+              HYDRA_READONLY_URL = cfg.observability.hydraUrl;
             }
             // lib.optionalAttrs cfg.nix.enable {
               BASH_ENV = "${direnvBashEnvFile}";

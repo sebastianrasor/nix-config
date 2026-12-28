@@ -965,6 +965,208 @@ async fn log_server_html_escaping_refresh_and_control_socket() {
     let _ = ctrl_task.await;
 }
 
+fn seed_sakura_status_deployments(store: &Store) -> u64 {
+    let dep1 = store
+        .create_deployment(&NewDeployment {
+            host: "sakura".to_owned(),
+            rev: Some("1".repeat(40)),
+            store_path: "/nix/store/11111111-sakura".to_owned(),
+            build_id: Some(1),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 90,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("dep1");
+    assert!(matches!(
+        store
+            .append_log_chunk(dep1.id, "sakura", 0, "first log\n")
+            .expect("append dep1"),
+        LogAppendOutcome::Inserted { .. }
+    ));
+    let dep2 = store
+        .create_deployment(&NewDeployment {
+            host: "sakura".to_owned(),
+            rev: Some("2".repeat(40)),
+            store_path: "/nix/store/22222222-sakura".to_owned(),
+            build_id: Some(2),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 100,
+            force: false,
+            initial_phase: DeployPhase::Queued,
+            is_rollback: false,
+        })
+        .expect("dep2");
+    for (phase, finished_at, now) in [
+        (DeployPhase::Switching, None, 105),
+        (DeployPhase::Succeeded, Some(112), 112),
+    ] {
+        store
+            .update_phase(
+                dep2.id,
+                "sakura",
+                &PhaseUpdate {
+                    phase,
+                    previous_path: Some("/nix/store/11111111-sakura"),
+                    started_at: Some(100),
+                    finished_at,
+                    diff: Some("pkg: 1 -> 2\n"),
+                    now,
+                },
+            )
+            .expect("update phase");
+    }
+    assert!(matches!(
+        store
+            .append_log_chunk(dep2.id, "sakura", 0, "second log\n")
+            .expect("append dep2"),
+        LogAppendOutcome::Inserted { .. }
+    ));
+    dep2.id
+}
+
+fn header_value<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+#[tokio::test]
+async fn log_server_status_json_and_method_restriction() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["sakura"]);
+    let dep2_id = seed_sakura_status_deployments(&store);
+    let shutdown = CancellationToken::new();
+    let server = start_log_server("127.0.0.1:0", orch, shutdown.clone())
+        .await
+        .expect("log server");
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+
+    let status_resp = client
+        .get(format!("{base}/status.json"))
+        .send()
+        .await
+        .expect("get status.json");
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_value(&status_resp, "content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(
+        header_value(&status_resp, "cache-control"),
+        Some("no-store")
+    );
+    let status_json: Value = status_resp.json().await.expect("parse status json");
+    assert_eq!(status_json["hosts"][0]["host"], "sakura");
+    assert_eq!(status_json["hosts"][0]["latest_deployment_id"], dep2_id);
+    assert_eq!(status_json["hosts"][0]["phase"], "succeeded");
+    assert_eq!(status_json["recent"][0]["id"], dep2_id);
+    assert_eq!(status_json["recent"][0]["duration_seconds"], 12);
+
+    let head_resp = client
+        .head(format!("{base}/status.json"))
+        .send()
+        .await
+        .expect("head status.json");
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_value(&head_resp, "content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    assert!(head_resp.bytes().await.expect("head body").is_empty());
+
+    let post_status = client
+        .post(format!("{base}/status.json"))
+        .send()
+        .await
+        .expect("post status.json")
+        .status();
+    assert_eq!(post_status, StatusCode::METHOD_NOT_ALLOWED);
+
+    shutdown.cancel();
+    let _ = server.task.await;
+}
+
+#[tokio::test]
+async fn log_server_latest_log_variants() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["sakura"]);
+    let dep2_id = seed_sakura_status_deployments(&store);
+    let shutdown = CancellationToken::new();
+    let server = start_log_server("127.0.0.1:0", orch, shutdown.clone())
+        .await
+        .expect("log server");
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+
+    let latest_txt_resp = client
+        .get(format!("{base}/sakura/latest.txt"))
+        .send()
+        .await
+        .expect("get latest.txt");
+    assert_eq!(latest_txt_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_value(&latest_txt_resp, "content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    let latest_txt = latest_txt_resp.text().await.expect("latest.txt body");
+    assert!(latest_txt.contains(&format!("Deployment: {dep2_id}")));
+    assert!(latest_txt.contains("pkg: 1 -> 2"));
+    assert!(latest_txt.contains("second log"));
+    assert!(!latest_txt.contains("first log"));
+
+    let raw_query_txt = client
+        .get(format!("{base}/sakura/latest?raw=1"))
+        .send()
+        .await
+        .expect("get latest?raw=1")
+        .text()
+        .await
+        .expect("raw query body");
+    assert_eq!(raw_query_txt, latest_txt);
+
+    let latest_html_resp = client
+        .get(format!("{base}/sakura/latest"))
+        .send()
+        .await
+        .expect("get latest html");
+    assert_eq!(latest_html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_value(&latest_html_resp, "content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(
+        latest_html_resp
+            .headers()
+            .get("content-security-policy")
+            .is_some()
+    );
+    assert!(
+        latest_html_resp
+            .text()
+            .await
+            .expect("latest html body")
+            .contains("second log")
+    );
+
+    let missing_status = client
+        .get(format!("{base}/unknown/latest.txt"))
+        .send()
+        .await
+        .expect("get unknown latest")
+        .status();
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+    shutdown.cancel();
+    let _ = server.task.await;
+}
+
 struct FakeFetcher {
     responses: HashMap<String, Value>,
 }

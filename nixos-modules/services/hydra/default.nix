@@ -81,6 +81,19 @@ let
       ]
     }
   '';
+
+  readOnlyHydraLocation = {
+    proxyPass = hydraApi;
+    extraConfig = ''
+      limit_except GET HEAD {
+        deny all;
+      }
+      proxy_set_header Cookie "";
+      proxy_set_header Authorization "";
+      proxy_buffering off;
+      proxy_read_timeout 60s;
+    '';
+  };
 in
 {
   options.sebastianrasor.hydra = {
@@ -138,6 +151,27 @@ in
       };
     };
 
+    readOnlyProxy = {
+      enable = lib.mkEnableOption "read-only local HTTP proxies for deploy logs and Hydra build logs restricted to an allowlisted client IP";
+
+      allowedClient = lib.mkOption {
+        type = lib.types.str;
+        description = "Client IP address permitted to reach the read-only nginx listeners (for example, the MicroVM guest address).";
+      };
+
+      deployLogsPort = lib.mkOption {
+        type = lib.types.port;
+        default = 9143;
+        description = "TCP port for the read-only deploy-logs nginx listener.";
+      };
+
+      hydraPort = lib.mkOption {
+        type = lib.types.port;
+        default = 9144;
+        description = "TCP port for the read-only Hydra build/evaluation log nginx listener.";
+      };
+    };
+
     autoMerge = {
       enable = lib.mkEnableOption "automatic fast-forward of YubiKey-signed single-commit PRs after Hydra required checks pass";
 
@@ -162,6 +196,23 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.readOnlyProxy.enable || config.services.nginx.enable;
+        message = "sebastianrasor.hydra.readOnlyProxy requires services.nginx.enable = true.";
+      }
+      {
+        assertion =
+          !cfg.readOnlyProxy.enable || cfg.readOnlyProxy.deployLogsPort != cfg.readOnlyProxy.hydraPort;
+        message = "sebastianrasor.hydra.readOnlyProxy.deployLogsPort and hydraPort must differ.";
+      }
+      {
+        assertion =
+          !cfg.readOnlyProxy.enable || cfg.readOnlyProxy.deployLogsPort != cfg.deploy.logServerPort;
+        message = "sebastianrasor.hydra.readOnlyProxy.deployLogsPort must differ from sebastianrasor.hydra.deploy.logServerPort.";
+      }
+    ];
+
     services = {
       hydra = {
         enable = true;
@@ -212,13 +263,65 @@ in
         queueRunnerAddr = "http://[::1]:${toString config.services.hydra.queueRunner.grpc.port}";
       };
 
-      nginx.virtualHosts."hydra-webhook.${constants.domain}".locations = {
-        "/".return = "444";
-        "= /api/push-github" = {
-          proxyPass = "${hydraApi}/api/push-github";
+      nginx.virtualHosts = {
+        "hydra-webhook.${constants.domain}".locations = {
+          "/".return = "444";
+          "= /api/push-github" = {
+            proxyPass = "${hydraApi}/api/push-github";
+            extraConfig = ''
+              client_max_body_size 10M;
+            '';
+          };
+        };
+
+        "deploy-logs-readonly" = lib.mkIf (cfg.readOnlyProxy.enable && irohServerActive) {
+          listen = [
+            {
+              addr = "0.0.0.0";
+              port = cfg.readOnlyProxy.deployLogsPort;
+              extraParameters = [ "default_server" ];
+            }
+          ];
           extraConfig = ''
-            client_max_body_size 10M;
+            allow ${cfg.readOnlyProxy.allowedClient};
+            deny all;
           '';
+          locations."/" = {
+            proxyPass = "http://127.0.0.1:${toString cfg.deploy.logServerPort}";
+            extraConfig = ''
+              limit_except GET HEAD {
+                deny all;
+              }
+              proxy_set_header Cookie "";
+              proxy_set_header Authorization "";
+              proxy_buffering off;
+            '';
+          };
+        };
+
+        "hydra-readonly" = lib.mkIf cfg.readOnlyProxy.enable {
+          listen = [
+            {
+              addr = "0.0.0.0";
+              port = cfg.readOnlyProxy.hydraPort;
+              extraParameters = [ "default_server" ];
+            }
+          ];
+          extraConfig = ''
+            allow ${cfg.readOnlyProxy.allowedClient};
+            deny all;
+          '';
+          locations = {
+            "/".return = "404";
+            "~ ^/build/[0-9]+(/constituents|/log(/raw)?|/nixlog/[0-9]+(/raw)?|/runcommandlog/[0-9a-fA-F-]+)?$" =
+              readOnlyHydraLocation;
+            "~ ^/eval/[0-9]+(/builds)?$" = readOnlyHydraLocation;
+            "~ ^/jobset/(?!.*\\.\\.)[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(/evals|/latest-eval|/errors)?$" =
+              readOnlyHydraLocation;
+            "~ ^/project/(?!.*\\.\\.)[A-Za-z0-9._-]+$" = readOnlyHydraLocation;
+            "~ ^/(queue|queue-summary|status|steps)$" = readOnlyHydraLocation;
+            "~ ^/api/(latestbuilds|jobsets|nrqueue|nrbuilds)$" = readOnlyHydraLocation;
+          };
         };
       };
     };
