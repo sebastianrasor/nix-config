@@ -6,6 +6,7 @@
 - `hjem-configurations/`, `hjem-modules/`, `nixos-modules/`: Shared system and user modules. `nixos-modules/services/antigravity-sandbox.nix` declares the sandbox MicroVM, hooks, settings, and NixOS-managed agent rules.
 - `overlays/`: `crane.nix` (`craneLib`) and `packages.nix` (exposes `./packages` on `pkgs`).
 - `packages/`: Repo-owned packages (`agy-ws`, `antigravity-customizations`, `cheaters-swear-jar`, `github-app-token`, `ha-monitor`, `hydra-auto-merge`, `laptop-activity`, `nix-deploy`, `targets`, `www-sebastianrasor-com`).
+- `WORKAROUNDS.md`: Persistent tracker of temporary upstream workarounds. Add an entry whenever introducing a temporary workaround (with an `assert` or `--replace-fail` guard where practical); proactively test and remove entries once resolved upstream.
 
 ## Flake Inputs & Pins
 - Rolling inputs: `nixpkgs` (`nixos-unstable`), `authentik-nix`, `crane`, `disko`, `hjem`, `impermanence`, `microvm` (follows `nixpkgs`), `sops-nix`.
@@ -36,3 +37,4 @@ Defined in `apps.nix`:
 - Runs `nix flake update`, then `nix run .#update-<pkg>` for every package defining `passthru.updateScript` (`antigravity-customizations`, `cheaters-swear-jar`, `github-app-token`, `ha-monitor`, `hydra-auto-merge`, `laptop-activity`, `nix-deploy`, `www-sebastianrasor-com`; `agy-ws` has no `updateScript`).
 - Accepts specific target names (`nix run .#update -- flake ha-monitor`).
 - Resolves repo root via `git rev-parse --show-toplevel` (works directly inside claimed `.worktrees/nix-config/slot-N`) and re-evaluates `flake.nix` with the updated `flake.lock` between `flake` and package targets.
+- Follow `WORKAROUNDS.md` and the `nix-config-update` skill (`packages/antigravity-customizations/skills/nix-config-update/SKILL.md`), which is also run weekly by the scheduled `nix-config-auto-update` systemd timer in `nixos-modules/services/antigravity-sandbox.nix`.

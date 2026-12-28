@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Inspect or update local Antigravity conversation annotations via ConversationService."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from typing import Any
+
+
+def call_service(
+    address: str, csrf_token: str, method: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    url = f"http://{address}/product.v1.ConversationService/{method}"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf_token,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"HTTP {exc.code} calling {method}: {body or exc.reason}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Failed calling {method} at {url}: {exc.reason}") from exc
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"Unexpected response type from {method}: {type(parsed).__name__}")
+    return parsed
+
+
+def unwrap_conversation(payload: dict[str, Any]) -> dict[str, Any]:
+    inner = payload.get("conversation")
+    if isinstance(inner, dict):
+        return inner
+    return payload
+
+
+def summarize_conversation(conv: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": conv.get("id"),
+        "annotations": conv.get("annotations") or {},
+        "state": conv.get("state") or {},
+    }
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--conversation-id",
+        default=os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""),
+        help="Conversation ID (defaults to $ANTIGRAVITY_CONVERSATION_ID)",
+    )
+    parser.add_argument("--title", help="Set annotations.title")
+    archive_group = parser.add_mutually_exclusive_group()
+    archive_group.add_argument(
+        "--archive",
+        action="store_true",
+        help="Set annotations.archived = true",
+    )
+    archive_group.add_argument(
+        "--unarchive",
+        action="store_true",
+        help="Set annotations.archived = false",
+    )
+    parser.add_argument(
+        "--show",
+        action="store_true",
+        help="Read-only: call GetConversation and print JSON",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    conversation_id = args.conversation_id.strip()
+
+    if not address:
+        raise RuntimeError("ANTIGRAVITY_LS_ADDRESS is unset or empty")
+    if not csrf_token:
+        raise RuntimeError("ANTIGRAVITY_CSRF_TOKEN is unset or empty")
+    if not conversation_id:
+        raise RuntimeError("ANTIGRAVITY_CONVERSATION_ID (or --conversation-id) is unset or empty")
+
+    if args.show:
+        conv = unwrap_conversation(
+            call_service(address, csrf_token, "GetConversation", {"conversationId": conversation_id})
+        )
+        print(json.dumps(summarize_conversation(conv), indent=2))
+        return 0
+
+    patch: dict[str, Any] = {}
+    if args.title is not None:
+        patch["title"] = args.title
+    if args.archive:
+        patch["archived"] = True
+    elif args.unarchive:
+        patch["archived"] = False
+
+    if not patch:
+        raise RuntimeError("Specify --show or at least one of --title, --archive, --unarchive")
+
+    call_service(
+        address,
+        csrf_token,
+        "UpdateConversation",
+        {"conversationId": conversation_id, "annotations": patch},
+    )
+
+    conv = unwrap_conversation(
+        call_service(address, csrf_token, "GetConversation", {"conversationId": conversation_id})
+    )
+    annotations = conv.get("annotations") or {}
+
+    mismatches: list[str] = []
+    if "title" in patch and annotations.get("title") != patch["title"]:
+        mismatches.append(f"title: expected {patch['title']!r}, got {annotations.get('title')!r}")
+    if "archived" in patch and bool(annotations.get("archived", False)) != bool(patch["archived"]):
+        mismatches.append(
+            f"archived: expected {patch['archived']!r}, got {bool(annotations.get('archived', False))!r}"
+        )
+    if mismatches:
+        raise RuntimeError(
+            "Conversation annotation update did not persist: " + "; ".join(mismatches)
+        )
+
+    print(json.dumps(summarize_conversation(conv), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except RuntimeError as err:
+        print(f"error: {err}", file=sys.stderr)
+        raise SystemExit(1) from err

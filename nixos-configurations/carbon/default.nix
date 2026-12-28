@@ -16,6 +16,7 @@
     actual.enable = true;
     antigravity-sandbox = {
       enable = true;
+      autoUpdate.enable = true;
       allowedTargets = [
         {
           address = "100.64.0.6";

@@ -85,6 +85,14 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     mkdir -p "$out/bin"
     ln -s ../skills/rust-guidelines/scripts/rust-docs "$out/bin/rust-docs"
 
+    install -Dm644 skills/nix-config-update/SKILL.md "$out/skills/nix-config-update/SKILL.md"
+    install -Dm755 skills/nix-config-update/scripts/nix-config-dix-diff "$out/skills/nix-config-update/scripts/nix-config-dix-diff"
+    install -Dm755 skills/nix-config-update/scripts/agy-conversation-annotation "$out/skills/nix-config-update/scripts/agy-conversation-annotation"
+
+    mkdir -p "$out/bin"
+    ln -s ../skills/nix-config-update/scripts/nix-config-dix-diff "$out/bin/nix-config-dix-diff"
+    ln -s ../skills/nix-config-update/scripts/agy-conversation-annotation "$out/bin/agy-conversation-annotation"
+
     install -Dm644 plugins/rust-guidelines-guard/plugin.json "$out/plugins/rust-guidelines-guard/plugin.json"
     install -Dm644 plugins/rust-guidelines-guard/hooks.json "$out/plugins/rust-guidelines-guard/hooks.json"
     install -Dm755 plugins/rust-guidelines-guard/hooks/stop_audit.py "$out/plugins/rust-guidelines-guard/hooks/stop_audit.py"
@@ -177,6 +185,21 @@ stdenvNoCC.mkDerivation (finalAttrs: {
               and (.["jj-sensei-guard"].enabled // true) == true
             ' "${finalAttrs.finalPackage}/plugins/jj-sensei/hooks.json" >/dev/null
             test -f "${finalAttrs.finalPackage}/plugins/egm/plugin.json"
+
+            touch "$out"
+          '';
+
+      nix-config-update =
+        runCommand "check-nix-config-update"
+          {
+            nativeBuildInputs = [ python3 ];
+          }
+          ''
+            python3 -B -m unittest discover -s ${src}/skills/nix-config-update/tests -v
+
+            test -r "${finalAttrs.finalPackage}/skills/nix-config-update/SKILL.md"
+            test -x "${finalAttrs.finalPackage}/bin/nix-config-dix-diff"
+            test -x "${finalAttrs.finalPackage}/bin/agy-conversation-annotation"
 
             touch "$out"
           '';

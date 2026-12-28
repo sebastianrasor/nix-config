@@ -266,6 +266,175 @@ let
 
   haMonitorRulesFile = pkgs.writeText "ha-monitor-rules.json" (builtins.toJSON cfg.haMonitor.rules);
 
+  autoUpdateSettingsFile = pkgs.writeText "auto-update-settings.json" (
+    builtins.toJSON {
+      enableTerminalSandbox = false;
+      toolPermission = "always-proceed";
+      trustedWorkspaces = [ "/var/lib/antigravity/home/workspace" ];
+      permissions.deny = [
+        "mcp(ha-mcp/*)"
+        "mcp(fuck_data_brokers/*)"
+      ];
+    }
+  );
+
+  autoUpdateOutcomeSchemaFile = pkgs.writeText "auto-update-outcome-schema.json" (
+    builtins.toJSON {
+      type = "object";
+      properties = {
+        status = {
+          type = "string";
+          enum = [
+            "pr_ready"
+            "up_to_date"
+            "needs_human_input"
+            "failed"
+          ];
+        };
+        pr_url = {
+          type = [
+            "string"
+            "null"
+          ];
+        };
+        archived = {
+          type = "boolean";
+        };
+        summary = {
+          type = "string";
+        };
+        blockers = {
+          type = "array";
+          items = {
+            type = "string";
+          };
+        };
+        workarounds_added = {
+          type = "array";
+          items = {
+            type = "string";
+          };
+        };
+        workarounds_removed = {
+          type = "array";
+          items = {
+            type = "string";
+          };
+        };
+      };
+      required = [
+        "status"
+        "pr_url"
+        "archived"
+        "summary"
+        "blockers"
+        "workarounds_added"
+        "workarounds_removed"
+      ];
+      additionalProperties = false;
+    }
+  );
+
+  autoUpdatePromptFile = pkgs.writeText "auto-update-prompt.txt" ''
+    Run the scheduled autonomous nix-config update task in autonomous scheduled mode by following the `nix-config-update` skill (`~/.gemini/config/skills/nix-config-update/SKILL.md`).
+
+    Target branch: `${cfg.autoUpdate.branchName}` (single commit atop `main@origin`).
+
+    Requirements:
+    - Audit every entry in `WORKAROUNDS.md` and remove any workaround whose upstream fix has landed (along with its entry).
+    - Record every newly introduced temporary workaround in `WORKAROUNDS.md` in the same commit with a loud failure guard (`assert` or `--replace-fail`) where practical.
+    - After all Hydra CI checks pass on the PR, attach per-host `dix` closure diffs via `nix-config-dix-diff <PR#> --split-dir <tmpdir>` (posting any overflow comment files) and search upstream changelogs for notable items that did not surface automatically during builds/evals (including `nix-config-dix-diff <PR#> --mode notable`).
+    - On success (`pr_ready` or `up_to_date`), park `@` on `main@origin`, release the `agy-ws` lease, and archive this conversation via `agy-conversation-annotation --title "nix-config update (YYYY-MM-DD) — <outcome>" --archive`.
+    - On failure or `needs_human_input`, do NOT archive this conversation; title it without `--archive` so it remains open in Antigravity as the notification, and return concrete `blockers`.
+    - Never push to `main` and never merge the PR.
+    - Return structured JSON matching the provided schema.
+  '';
+
+  autoUpdateScript = pkgs.writeShellApplication {
+    name = "nix-config-auto-update";
+    runtimeInputs = [
+      pkgs.antigravity-cli
+      pkgs.coreutils
+      pkgs.jq
+      pkgs.util-linux
+      ghWrapped
+    ];
+    text = ''
+      lock_dir="/var/lib/antigravity/home/.cache"
+      lock_file="$lock_dir/nix-config-auto-update.lock"
+      mkdir -p "$lock_dir"
+      exec 9>"$lock_file"
+      if ! flock -n 9; then
+        echo "Another nix-config-auto-update run is already active; exiting."
+        exit 0
+      fi
+
+      branch=${lib.escapeShellArg cfg.autoUpdate.branchName}
+      open_prs="$(gh pr list --repo sebastianrasor/nix-config --state open --head "$branch" --json number,url)"
+      open_count="$(jq 'length' <<<"$open_prs")"
+      if [ "$open_count" -gt 0 ]; then
+        echo "Open PR already exists for $branch; skipping update run:"
+        jq -r '.[] | "  #\(.number) \(.url)"' <<<"$open_prs"
+        exit 0
+      fi
+
+      cd /var/lib/antigravity/home/workspace
+
+      out_file="$(mktemp)"
+      trap 'rm -f "$out_file"' EXIT
+
+      prompt="$(cat ${autoUpdatePromptFile})"
+      args=(
+        -p "$prompt"
+        --model ${lib.escapeShellArg cfg.autoUpdate.model}
+        --settings ${autoUpdateSettingsFile}
+        --output-format json
+        --json-schema ${autoUpdateOutcomeSchemaFile}
+        --print-timeout ${lib.escapeShellArg "${toString cfg.autoUpdate.timeoutSeconds}s"}
+      )
+      ${lib.optionalString (cfg.autoUpdate.agyProject != null) ''
+        args+=(--project ${lib.escapeShellArg cfg.autoUpdate.agyProject})
+      ''}
+
+      agy_rc=0
+      agy "''${args[@]}" >"$out_file" || agy_rc=$?
+      if [ "$agy_rc" -ne 0 ]; then
+        echo "agy exited with status $agy_rc; leaving conversation open for review." >&2
+        if [ -s "$out_file" ]; then
+          cat "$out_file" >&2
+        fi
+        exit 1
+      fi
+
+      if ! jq -e '.status == "SUCCESS" and (.structured_output | type == "object")' "$out_file" >/dev/null; then
+        echo "agy output did not report SUCCESS with structured_output; leaving conversation open." >&2
+        cat "$out_file" >&2
+        exit 1
+      fi
+
+      jq -r '{
+        conversation_id,
+        outcome: .structured_output
+      }' "$out_file"
+
+      outcome_status="$(jq -r '.structured_output.status' "$out_file")"
+      case "$outcome_status" in
+        pr_ready | up_to_date)
+          echo "nix-config-auto-update completed cleanly with status=$outcome_status."
+          exit 0
+          ;;
+        needs_human_input | failed)
+          echo "nix-config-auto-update requires attention (status=$outcome_status); conversation left open." >&2
+          exit 1
+          ;;
+        *)
+          echo "Unexpected structured outcome status: $outcome_status" >&2
+          exit 1
+          ;;
+      esac
+    '';
+  };
+
   haMonitorEnv = {
     HOME = "/var/lib/antigravity/home";
     HA_BASE_URL = cfg.haMonitor.haBaseUrl;
@@ -524,10 +693,10 @@ let
           + lib.optionalString (cfg.observability.hydraUrl != null) "`hydra-pr-status`, "
         else
           ""
-      }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-clean-all`, `sccache`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
+      }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-clean-all`, `sccache`, `dix`, `nix-config-dix-diff`, `agy-conversation-annotation`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
       - **Customization ownership:** `~/.gemini/config/hooks.json`,${
         lib.optionalString (cfg.mcpServers != { }) " `~/.gemini/config/mcp_config.json`,"
-      } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/rust-guidelines`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, `~/.cargo/config.toml`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
+      } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/{rust-guidelines,nix-config-update}`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, `~/.cargo/config.toml`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
         if cfg.mcpServers == { } then
           "`~/.gemini/config/mcp_config.json` and `~/.gemini/config/config.json` are local runtime state."
         else
@@ -881,6 +1050,46 @@ in
         description = "Optional local Antigravity project ID or name passed via --project for ha-monitor conversations (defaults to CLI Project when null).";
       };
     };
+
+    autoUpdate = {
+      enable = lib.mkEnableOption "scheduled autonomous nix-config updates inside the sandbox MicroVM";
+
+      calendar = lib.mkOption {
+        type = lib.types.str;
+        default = "Sun *-*-* 03:00:00";
+        description = "systemd OnCalendar schedule for autonomous nix-config updates.";
+      };
+
+      randomizedDelaySec = lib.mkOption {
+        type = lib.types.str;
+        default = "15m";
+        description = "Maximum random delay before starting the scheduled update run.";
+      };
+
+      model = lib.mkOption {
+        type = lib.types.str;
+        default = "gemini-pro-orchestrator-neon";
+        description = "Antigravity model slug used for scheduled autonomous nix-config updates.";
+      };
+
+      timeoutSeconds = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 5400;
+        description = "Print-mode timeout in seconds for scheduled autonomous nix-config updates.";
+      };
+
+      agyProject = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "workspace";
+        description = "Optional local Antigravity project ID or name passed via --project for update conversations.";
+      };
+
+      branchName = lib.mkOption {
+        type = lib.types.str;
+        default = "${cfg.githubApp.branchPrefix}update";
+        description = "Git branch / jj bookmark name used for autonomous update PRs.";
+      };
+    };
   };
 
   imports = [
@@ -913,6 +1122,15 @@ in
         {
           assertion = cfg.externalInterface != "";
           message = "sebastianrasor.antigravity-sandbox: externalInterface must be non-empty (set it explicitly or configure sebastianrasor.systemd-networkd.interfacesRequiredForOnline).";
+        }
+        {
+          assertion = !cfg.autoUpdate.enable || (cfg.nix.enable && cfg.githubApp.enable);
+          message = "sebastianrasor.antigravity-sandbox: autoUpdate.enable requires nix.enable = true and githubApp.enable = true.";
+        }
+        {
+          assertion =
+            !cfg.autoUpdate.enable || lib.hasPrefix cfg.githubApp.branchPrefix cfg.autoUpdate.branchName;
+          message = "sebastianrasor.antigravity-sandbox: autoUpdate.branchName must start with githubApp.branchPrefix.";
         }
       ];
 
@@ -1422,6 +1640,42 @@ in
                   ExecStart = "${lib.getExe pkgs.ha-monitor} review-notes";
                 };
               };
+
+              nix-config-auto-update = lib.mkIf cfg.autoUpdate.enable {
+                description = "Scheduled autonomous nix-config update via Antigravity CLI";
+                after = [ "network-online.target" ];
+                wants = [ "network-online.target" ];
+                unitConfig.RequiresMountsFor = [ "/var/lib/antigravity" ];
+                path = [
+                  "/var/lib/antigravity/home/.gemini/antigravity-cli"
+                  "/run/current-system/sw"
+                  "/run/wrappers"
+                ];
+                environment = {
+                  HOME = "/var/lib/antigravity/home";
+                  CARGO_INCREMENTAL = "0";
+                  NO_COLOR = "1";
+                  SCCACHE_CACHE_SIZE = "6G";
+                  SCCACHE_DIR = "/var/lib/antigravity/home/.cache/sccache";
+                  NIX_REMOTE = "daemon";
+                  DIRENV_CONFIG = "/etc/direnv";
+                  GH_STACK_NO_UPDATE_NOTIFIER = "1";
+                }
+                // lib.optionalAttrs (cfg.observability.deployLogsUrl != null) {
+                  DEPLOY_LOGS_URL = cfg.observability.deployLogsUrl;
+                }
+                // lib.optionalAttrs (cfg.observability.hydraUrl != null) {
+                  HYDRA_READONLY_URL = cfg.observability.hydraUrl;
+                };
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = "antigravity";
+                  Group = "antigravity";
+                  WorkingDirectory = "/var/lib/antigravity/home/workspace";
+                  TimeoutStartSec = cfg.autoUpdate.timeoutSeconds + 300;
+                  ExecStart = lib.getExe autoUpdateScript;
+                };
+              };
             };
 
             timers = {
@@ -1451,7 +1705,6 @@ in
                   Persistent = true;
                 };
               };
-
               cargo-clean-all = {
                 description = "Schedule daily cleanup of stale Cargo target artifacts";
                 wantedBy = [ "timers.target" ];
@@ -1466,6 +1719,16 @@ in
                 wantedBy = [ "timers.target" ];
                 timerConfig = {
                   OnCalendar = "daily";
+                  Persistent = true;
+                };
+              };
+
+              nix-config-auto-update = lib.mkIf cfg.autoUpdate.enable {
+                description = "Schedule weekly autonomous nix-config updates";
+                wantedBy = [ "timers.target" ];
+                timerConfig = {
+                  OnCalendar = cfg.autoUpdate.calendar;
+                  RandomizedDelaySec = cfg.autoUpdate.randomizedDelaySec;
                   Persistent = true;
                 };
               };
@@ -1527,6 +1790,7 @@ in
               "L+ /var/lib/antigravity/home/.gemini/config/rules/nix-config.md - - - - ${nixConfigRuleFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/rust-guidelines.md - - - - ${pkgs.antigravity-customizations}/rules/rust-guidelines.md"
               "L+ /var/lib/antigravity/home/.gemini/config/skills/rust-guidelines - - - - ${pkgs.antigravity-customizations}/skills/rust-guidelines"
+              "L+ /var/lib/antigravity/home/.gemini/config/skills/nix-config-update - - - - ${pkgs.antigravity-customizations}/skills/nix-config-update"
               "L+ /var/lib/antigravity/home/.gemini/config/plugins/egm - - - - ${pkgs.antigravity-customizations}/plugins/egm"
               "L+ /var/lib/antigravity/home/.gemini/config/plugins/jj-sensei - - - - ${pkgs.antigravity-customizations}/plugins/jj-sensei"
               "L+ /var/lib/antigravity/home/.gemini/config/plugins/rust-guidelines-guard - - - - ${pkgs.antigravity-customizations}/plugins/rust-guidelines-guard"
@@ -1679,6 +1943,7 @@ in
                 clippy
                 curl
                 deadnix
+                dix
                 fd
                 file
                 gcc

@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Generate per-host dix closure diffs and notable package lists for a nix-config PR."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+NOTABLE_PREFIXES = (
+    "actual",
+    "antigravity",
+    "authentik",
+    "cloud-hypervisor",
+    "cosmic",
+    "harmonia",
+    "headscale",
+    "homebox",
+    "hydra",
+    "immich",
+    "jellyfin",
+    "jujutsu",
+    "lanzaboote",
+    "linux",
+    "llama-cpp",
+    "microvm",
+    "nginx",
+    "nix",
+    "openssh",
+    "paperless",
+    "postgresql",
+    "radicale",
+    "solaar",
+    "sops",
+    "systemd",
+    "tailscale",
+    "tranquil",
+    "v86",
+    "vaultwarden",
+    "wyoming",
+)
+
+
+def fetch_json(url: str) -> Any:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code} fetching {url}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Failed fetching {url}: {exc.reason}") from exc
+
+
+def extract_host_builds(builds: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for build in builds:
+        job = build.get("job", "")
+        if not isinstance(job, str) or not job.startswith("nixosConfigurations."):
+            continue
+        host = job.split(".", 1)[1]
+        result[host] = build
+    return result
+
+
+def get_out_path(build: dict[str, Any]) -> str | None:
+    outputs = build.get("buildoutputs") or {}
+    out = outputs.get("out") or {}
+    path = out.get("path")
+    return path if isinstance(path, str) and path else None
+
+
+def deploy_logs_fallback(deploy_logs_url: str) -> dict[str, str]:
+    status = fetch_json(f"{deploy_logs_url.rstrip('/')}/status.json")
+    mapping: dict[str, str] = {}
+    for entry in status.get("hosts", []):
+        host = entry.get("host")
+        if not isinstance(host, str) or not host:
+            continue
+        path = entry.get("desired_store_path") or entry.get("current_system")
+        if isinstance(path, str) and path:
+            mapping[host] = path
+    return mapping
+
+
+def resolve_host_pairs(
+    pr_number: int | None,
+    hydra_url: str,
+    deploy_logs_url: str,
+    project: str,
+    host_paths_json: str | None,
+) -> dict[str, dict[str, str | None]]:
+    if host_paths_json:
+        data = json.loads(Path(host_paths_json).read_text(encoding="utf-8"))
+        return {
+            host: {"old": pair.get("old"), "new": pair.get("new")}
+            for host, pair in sorted(data.items())
+        }
+
+    if pr_number is None:
+        raise RuntimeError("pr_number is required unless --host-paths-json is specified")
+
+    base = hydra_url.rstrip("/")
+    main_eval = fetch_json(f"{base}/jobset/{project}/main/latest-eval")
+    pr_eval = fetch_json(f"{base}/jobset/{project}/pr-{pr_number}/latest-eval")
+    main_builds = extract_host_builds(fetch_json(f"{base}/eval/{main_eval['id']}/builds"))
+    pr_builds = extract_host_builds(fetch_json(f"{base}/eval/{pr_eval['id']}/builds"))
+
+    if not pr_builds:
+        raise RuntimeError(f"No nixosConfigurations.* builds found for pr-{pr_number}")
+
+    unfinished_or_failed = []
+    for host, build in sorted(pr_builds.items()):
+        if build.get("finished") != 1 or build.get("buildstatus") != 0:
+            unfinished_or_failed.append(
+                f"{host} (build #{build.get('id')}: finished={build.get('finished')}, buildstatus={build.get('buildstatus')})"
+            )
+    if unfinished_or_failed:
+        raise RuntimeError(
+            "PR host builds are not all finished and green: "
+            + ", ".join(unfinished_or_failed)
+        )
+
+    fallback_cache: dict[str, str] | None = None
+    pairs: dict[str, dict[str, str | None]] = {}
+    for host, pr_build in sorted(pr_builds.items()):
+        new_path = get_out_path(pr_build)
+        old_path = get_out_path(main_builds[host]) if host in main_builds else None
+        if not old_path or not os.path.exists(old_path):
+            if fallback_cache is None:
+                try:
+                    fallback_cache = deploy_logs_fallback(deploy_logs_url)
+                except Exception as exc:  # noqa: BLE001 - best-effort fallback
+                    print(
+                        f"warning: deploy-logs fallback failed: {exc}",
+                        file=sys.stderr,
+                    )
+                    fallback_cache = {}
+            fb_path = fallback_cache.get(host)
+            if fb_path and os.path.exists(fb_path):
+                old_path = fb_path
+        pairs[host] = {"old": old_path, "new": new_path}
+    return pairs
+
+
+def format_bytes(size: int, signed: bool = False) -> str:
+    sign = ""
+    val = float(size)
+    if signed:
+        sign = "+" if size >= 0 else "-"
+        val = abs(val)
+    elif size < 0:
+        sign = "-"
+        val = abs(val)
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    idx = 0
+    while val >= 1024.0 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{sign}{int(val)} {units[idx]}"
+    if val >= 100:
+        return f"{sign}{val:.0f} {units[idx]}"
+    if val >= 10:
+        return f"{sign}{val:.1f} {units[idx]}"
+    return f"{sign}{val:.2f} {units[idx]}"
+
+
+def run_dix(dix_bin: str, old_path: str, new_path: str, json_output: bool = False) -> str:
+    cmd = [dix_bin, "--color=never", "diff"]
+    if json_output:
+        cmd.append("--output=json")
+    cmd.extend([old_path, new_path])
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"dix failed (rc={proc.returncode}): {detail}")
+    return proc.stdout
+
+
+def summarize_json(diff_data: dict[str, Any]) -> dict[str, Any]:
+    diffs = diff_data.get("diffs", [])
+    changed = 0
+    added = 0
+    removed = 0
+    for entry in diffs:
+        if entry.get("kind") != "version":
+            continue
+        status = entry.get("status")
+        if status in {"Upgraded", "Downgraded", "Changed"}:
+            changed += 1
+        elif status == "Added":
+            added += 1
+        elif status == "Removed":
+            removed += 1
+    paths = diff_data.get("paths") or {}
+    size_old = int(diff_data.get("size_old", 0))
+    size_new = int(diff_data.get("size_new", 0))
+    delta = size_new - size_old
+    return {
+        "changed": changed,
+        "added": added,
+        "removed": removed,
+        "paths_str": f"{paths.get('old', 0)} -> {paths.get('new', 0)} (+{paths.get('added', 0)}, -{paths.get('removed', 0)})",
+        "size_str": f"{format_bytes(size_old)} -> {format_bytes(size_new)} ({format_bytes(delta, signed=True)})",
+    }
+
+
+def render_summary_table(rows: list[tuple[str, str, str, str, str, str]]) -> str:
+    lines = [
+        "| Host | Changed | Added | Removed | Paths | Size |",
+        "| --- | ---: | ---: | ---: | --- | --- |",
+    ]
+    for host, changed, added, removed, paths, size in rows:
+        lines.append(f"| `{host}` | {changed} | {added} | {removed} | {paths} | {size} |")
+    return "\n".join(lines)
+
+
+def truncate_text_block(text: str, max_bytes: int, note: str) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix = f"\n{note}\n".encode("utf-8")
+    budget = max(0, max_bytes - len(suffix))
+    clipped = encoded[:budget].decode("utf-8", errors="ignore").rstrip("\n")
+    # Drop any partial trailing line to keep formatting clean.
+    if "\n" in clipped:
+        clipped = clipped.rsplit("\n", 1)[0]
+    return f"{clipped}\n{note}\n"
+
+
+def render_details_block(
+    host: str, summary_label: str, human_diff: str, max_block_bytes: int | None = None
+) -> str:
+    header = f"<details>\n<summary><code>{host}</code> — {summary_label}</summary>\n\n```text\n"
+    footer = "```\n\n</details>"
+    body = human_diff if human_diff.endswith("\n") else human_diff + "\n"
+    if max_block_bytes is not None:
+        overhead = len(header.encode("utf-8")) + len(footer.encode("utf-8"))
+        body = truncate_text_block(
+            body,
+            max(128, max_block_bytes - overhead),
+            "... [truncated to stay within GitHub comment size limit]",
+        )
+    return f"{header}{body}{footer}"
+
+
+def pack_comments(blocks: list[str], max_comment_bytes: int) -> list[str]:
+    comments: list[str] = []
+    current: list[str] = []
+    current_bytes = 0
+    sep = "\n\n"
+    sep_bytes = len(sep.encode("utf-8"))
+
+    for block in blocks:
+        block_bytes = len(block.encode("utf-8"))
+        if not current:
+            current = [block]
+            current_bytes = block_bytes
+            continue
+        if current_bytes + sep_bytes + block_bytes <= max_comment_bytes:
+            current.append(block)
+            current_bytes += sep_bytes + block_bytes
+        else:
+            comments.append(sep.join(current))
+            current = [block]
+            current_bytes = block_bytes
+    if current:
+        comments.append(sep.join(current))
+    return comments
+
+
+def format_version_summary(entry: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for item in entry.get("versions") or []:
+        kind = item.get("kind")
+        if kind == "changed":
+            old_v = (item.get("old") or {}).get("name", "?")
+            new_v = (item.get("new") or {}).get("name", "?")
+            parts.append(f"`{old_v}` -> `{new_v}`")
+        elif kind == "added":
+            ver = (item.get("version") or {}).get("name", "?")
+            parts.append(f"`{ver}`")
+        elif kind == "removed":
+            ver = (item.get("version") or {}).get("name", "?")
+            parts.append(f"`{ver}`")
+    return ", ".join(parts) if parts else "*(version change)*"
+
+
+def is_notable(entry: dict[str, Any]) -> bool:
+    if entry.get("kind") != "version":
+        return False
+    if entry.get("selection") == "Selected":
+        return True
+    name = entry.get("name", "")
+    return any(name == prefix or name.startswith(prefix) for prefix in NOTABLE_PREFIXES)
+
+
+def render_notable(host_jsons: dict[str, dict[str, Any]]) -> str:
+    groups: dict[str, dict[tuple[str, str], set[str]]] = {
+        "Changed": {},
+        "Added": {},
+        "Removed": {},
+    }
+    for host, data in sorted(host_jsons.items()):
+        for entry in data.get("diffs", []):
+            if not is_notable(entry):
+                continue
+            status = entry.get("status")
+            if status in {"Upgraded", "Downgraded", "Changed"}:
+                bucket = "Changed"
+            elif status == "Added":
+                bucket = "Added"
+            elif status == "Removed":
+                bucket = "Removed"
+            else:
+                continue
+            key = (entry.get("name", ""), format_version_summary(entry))
+            groups[bucket].setdefault(key, set()).add(host)
+
+    sections: list[str] = []
+    for title in ("Changed", "Added", "Removed"):
+        entries = groups[title]
+        if not entries:
+            continue
+        lines = [f"### {title}"]
+        for (name, ver_summary), hosts in sorted(entries.items()):
+            host_list = ", ".join(sorted(hosts))
+            lines.append(f"- `{name}`: {ver_summary} (hosts: {host_list})")
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections) if sections else "No notable version changes detected."
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pr_number", nargs="?", type=int, help="GitHub PR number")
+    parser.add_argument(
+        "--mode",
+        choices=("markdown", "summary", "notable"),
+        default="markdown",
+        help="Output mode",
+    )
+    parser.add_argument(
+        "--split-dir",
+        help="Write body.md and overflow comment-N.md files into this directory",
+    )
+    parser.add_argument("--max-body-bytes", type=int, default=45000)
+    parser.add_argument("--max-comment-bytes", type=int, default=58000)
+    parser.add_argument(
+        "--hydra-url",
+        default=os.environ.get("HYDRA_READONLY_URL", "http://hydra.sandbox:9144"),
+    )
+    parser.add_argument(
+        "--deploy-logs-url",
+        default=os.environ.get("DEPLOY_LOGS_URL", "http://deploy-logs.sandbox:9143"),
+    )
+    parser.add_argument("--project", default="nix-config")
+    parser.add_argument("--dix-bin", default="dix")
+    parser.add_argument(
+        "--host-paths-json",
+        help="Optional JSON file mapping host -> {old, new} store paths (skips Hydra)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    pairs = resolve_host_pairs(
+        pr_number=args.pr_number,
+        hydra_url=args.hydra_url,
+        deploy_logs_url=args.deploy_logs_url,
+        project=args.project,
+        host_paths_json=args.host_paths_json,
+    )
+
+    summary_rows: list[tuple[str, str, str, str, str, str]] = []
+    details_blocks: list[str] = []
+    host_jsons: dict[str, dict[str, Any]] = {}
+
+    for host, paths in sorted(pairs.items()):
+        old_path = paths.get("old")
+        new_path = paths.get("new")
+        if not new_path or not os.path.exists(new_path):
+            note = f"PR store path unavailable on disk: `{new_path}`"
+            summary_rows.append((host, "—", "—", "—", "—", "missing PR path"))
+            details_blocks.append(render_details_block(host, "missing PR path", note))
+            continue
+        if not old_path or not os.path.exists(old_path):
+            note = f"Baseline store path unavailable on disk (neither Hydra main nor deploy-logs): `{old_path}`"
+            summary_rows.append((host, "—", "—", "—", "—", "missing baseline"))
+            details_blocks.append(render_details_block(host, "missing baseline", note))
+            continue
+        if old_path == new_path:
+            summary_rows.append((host, "0", "0", "0", "unchanged", "unchanged"))
+            details_blocks.append(
+                render_details_block(host, "no closure changes", "No closure changes.")
+            )
+            continue
+
+        json_raw = run_dix(args.dix_bin, old_path, new_path, json_output=True)
+        diff_data = json.loads(json_raw)
+        host_jsons[host] = diff_data
+        stats = summarize_json(diff_data)
+        summary_rows.append(
+            (
+                host,
+                str(stats["changed"]),
+                str(stats["added"]),
+                str(stats["removed"]),
+                stats["paths_str"],
+                stats["size_str"],
+            )
+        )
+        if args.mode != "notable" and (args.mode == "markdown" or args.split_dir):
+            human_raw = run_dix(args.dix_bin, old_path, new_path, json_output=False)
+            label = f"{stats['changed']} changed, {stats['added']} added, {stats['removed']} removed ({stats['size_str']})"
+            details_blocks.append(
+                render_details_block(
+                    host,
+                    label,
+                    human_raw,
+                    max_block_bytes=args.max_comment_bytes if args.split_dir else None,
+                )
+            )
+
+    if args.mode == "notable":
+        print(render_notable(host_jsons))
+        return 0
+
+    table = render_summary_table(summary_rows)
+    if args.split_dir:
+        out_dir = Path(args.split_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for stale in out_dir.glob("comment-*.md"):
+            stale.unlink()
+        full_md = table + ("\n\n" + "\n\n".join(details_blocks) if details_blocks else "")
+        if len(full_md.encode("utf-8")) <= args.max_body_bytes:
+            (out_dir / "body.md").write_text(full_md + "\n", encoding="utf-8")
+        else:
+            note = "Full per-host dix closure diffs exceed GitHub's PR body limit and are posted in the comment(s) below."
+            (out_dir / "body.md").write_text(f"{table}\n\n{note}\n", encoding="utf-8")
+            comments = pack_comments(details_blocks, args.max_comment_bytes)
+            for idx, content in enumerate(comments, start=1):
+                (out_dir / f"comment-{idx}.md").write_text(content + "\n", encoding="utf-8")
+        return 0
+
+    if args.mode == "summary":
+        print(table)
+    else:
+        full_md = table + ("\n\n" + "\n\n".join(details_blocks) if details_blocks else "")
+        print(full_md)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except RuntimeError as err:
+        print(f"error: {err}", file=sys.stderr)
+        raise SystemExit(1) from err
