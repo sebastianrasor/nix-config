@@ -1375,14 +1375,13 @@ fn registered_jj_workspaces(repo_dir: &Path) -> BTreeSet<String> {
         ],
         repo_dir,
     )
-    .map(|s| {
+    .map_or_default(|s| {
         s.lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(ToOwned::to_owned)
             .collect()
     })
-    .unwrap_or_default()
 }
 
 fn has_origin_remote(repo_dir: &Path) -> bool {

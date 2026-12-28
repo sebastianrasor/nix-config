@@ -370,9 +370,9 @@ let
     assert hasRulePrefix "R /var/lib/antigravity/home/.cache/cargo-target";
     assert !(hasRulePrefix "L+ /var/lib/antigravity/home/.gemini/antigravity-cli/settings.json");
     assert guestCfg.systemd.services ? antigravity-settings-sync;
-    assert guestCfg.systemd.services ? cargo-sweep;
+    assert guestCfg.systemd.services ? cargo-clean-all;
     assert guestCfg.systemd.services ? agy-conversations-clean;
-    assert guestCfg.systemd.timers ? cargo-sweep;
+    assert guestCfg.systemd.timers ? cargo-clean-all;
     assert guestCfg.systemd.timers ? agy-conversations-clean;
     assert guestCfg.systemd.user.services ? antigravity-cli-daemon;
     assert guestCfg.systemd.user.services.antigravity-cli-daemon.enableDefaultPath == false;

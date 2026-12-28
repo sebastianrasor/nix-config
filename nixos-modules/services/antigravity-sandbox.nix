@@ -517,14 +517,14 @@ let
     ''
     + ''
       - **Workspace layout (`/var/lib/antigravity/home/workspace`):** Contains canonical `jj` checkouts (`nix-config`, `esphome-configs`) and pooled worktrees under `.worktrees/<repo>/slot-N`. Use `agy-ws run <repo> -- <cmd...>` or `agy-ws path <repo>` to act inside your leased slot without repeating worktree paths; subagents automatically inherit their ancestor conversation's active lease. Untracked repo-local files (such as `esphome-configs/secrets.yaml`) are symlinked into claimed slots via `.worktreeinclude` and `~/.config/agy-ws/includes.json`.
-      - **Rust, ESPHome & direnv:** Cargo uses `sccache` (`~/.cache/sccache`, 6 GiB cap) with per-slot `target/` directories (avoiding cross-slot lock contention; swept daily by `cargo-sweep`), `mold` linking, and `debug = "line-tables-only"` via `~/.cargo/config.toml`; ESPHome/PlatformIO caches are shared at `~/.cache/esphome` and `~/.cache/platformio`. Baseline Rust tools (`rustc`, `cargo`, `clippy`, `rustfmt`, `gcc`, `mold`, `cargo-nextest`, `cargo-sweep`, `sccache`) are pre-installed. `direnv`/`nix-direnv` is pre-whitelisted for explicit `direnv exec <dir> <cmd>` (for crate-specific devShells like `ha-monitor`, `www-sebastianrasor-com`, or `esphome-configs`) rather than auto-loading on `cd`.
+      - **Rust, ESPHome & direnv:** Cargo uses `sccache` (`~/.cache/sccache`, 6 GiB cap) with per-slot `target/` directories (avoiding cross-slot lock contention; cleaned daily by `cargo-clean-all`), `mold` linking, and `debug = "line-tables-only"` via `~/.cargo/config.toml`; ESPHome/PlatformIO caches are shared at `~/.cache/esphome` and `~/.cache/platformio`. Baseline Rust tools (`rustc`, `cargo`, `clippy`, `rustfmt`, `gcc`, `mold`, `cargo-nextest`, `cargo-clean-all`, `sccache`) are pre-installed. `direnv`/`nix-direnv` is pre-whitelisted for explicit `direnv exec <dir> <cmd>` (for crate-specific devShells like `ha-monitor`, `www-sebastianrasor-com`, or `esphome-configs`) rather than auto-loading on `cd`.
       - **Pre-installed tools:** `agy-ws`, `rust-docs`, `jj`, `git`, ${
         if cfg.githubApp.enable then
           "`gh` (pre-wrapped with `github-app-token` scoped to `${cfg.githubApp.branchPrefix}*` branches), `gh-stack`, "
           + lib.optionalString (cfg.observability.hydraUrl != null) "`hydra-pr-status`, "
         else
           ""
-      }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-sweep`, `sccache`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
+      }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-clean-all`, `sccache`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
       - **Customization ownership:** `~/.gemini/config/hooks.json`,${
         lib.optionalString (cfg.mcpServers != { }) " `~/.gemini/config/mcp_config.json`,"
       } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/rust-guidelines`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, `~/.cargo/config.toml`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
@@ -1345,14 +1345,14 @@ in
                 };
               };
 
-              cargo-sweep = {
-                description = "Sweep stale Cargo target artifacts across workspace slots";
+              cargo-clean-all = {
+                description = "Clean stale Cargo target artifacts across workspace slots";
                 unitConfig.RequiresMountsFor = [ "/var/lib/antigravity" ];
                 serviceConfig = {
                   Type = "oneshot";
                   User = "antigravity";
                   Group = "antigravity";
-                  ExecStart = "${lib.getExe pkgs.cargo-sweep} sweep --recursive --hidden --maxsize 2GB /var/lib/antigravity/home/workspace";
+                  ExecStart = "${lib.getExe pkgs.cargo-clean-all} --yes --keep-size 2GB /var/lib/antigravity/home/workspace";
                 };
               };
 
@@ -1452,7 +1452,7 @@ in
                 };
               };
 
-              cargo-sweep = {
+              cargo-clean-all = {
                 description = "Schedule daily cleanup of stale Cargo target artifacts";
                 wantedBy = [ "timers.target" ];
                 timerConfig = {
@@ -1675,7 +1675,7 @@ in
                 binutils
                 cargo
                 cargo-nextest
-                cargo-sweep
+                cargo-clean-all
                 clippy
                 curl
                 deadnix

@@ -27,6 +27,7 @@ in
       settings = {
         disable_startup_analytics = true;
         avatars = "initials";
+        web.base_url = "https://authentik.${constants.domain}";
       };
     };
 

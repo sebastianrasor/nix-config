@@ -1,11 +1,11 @@
 {
   "libapps": {
     "url": "https://chromium.googlesource.com/apps/libapps",
-    "rev": "e59a834ba2af8c7030e2dac489b1cedffe34d8a8",
-    "hash": "sha256-kWgWb/Ue1N8a9EPQrGSd2h+Y9sFpJ92H6r3CZN7ltXs="
+    "rev": "89d52925598244727ff55899b5490ad19859868b",
+    "hash": "sha256-Z+vXI3kkzb1udwM4QfEq+JYJiHvY2Dq0wSQb6UTfvVA="
   },
   "v86": {
-    "url": "https://registry.npmjs.org/v86/-/v86-0.5.494.tgz",
-    "hash": "sha256-G8mbZb6/hBFdhCnRvn+qfuPH9AkWVFcRdp3mqti0gSE="
+    "url": "https://registry.npmjs.org/v86/-/v86-0.5.532.tgz",
+    "hash": "sha256-nBzAUH/VIzqn8SyCI0mnzn2tl8S4RI7BYpl2H+ulTC4="
   }
 }

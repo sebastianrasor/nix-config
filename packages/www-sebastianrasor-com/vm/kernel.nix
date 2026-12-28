@@ -170,6 +170,12 @@ stdenvNoCC.mkDerivation {
 
   postPatch = ''
     patchShebangs scripts/
+    # Workaround for upstream Linux 6.12.123 CONFIG_INET=n link failure:
+    # net/core/request_sock.c only defines reqsk_fastopen_remove() (TCP-only)
+    # and calls __reqsk_free() from net/ipv4. Drop once upstream 6.12 fixes it.
+    substituteInPlace net/core/Makefile \
+      --replace-fail 'sock.o request_sock.o ' 'sock.o '
+    echo 'obj-$(CONFIG_INET) += request_sock.o' >> net/core/Makefile
   '';
 
   configurePhase = ''
