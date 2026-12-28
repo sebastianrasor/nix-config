@@ -10,29 +10,15 @@
     actual.enable = true;
     antigravity-sandbox = {
       enable = true;
-      vcpu = 4;
-      mem = 8192;
-      stateVolumeSize = 32768;
-      nix = {
-        enable = true;
-        storeVolumeSize = 65536;
-        varVolumeSize = 2048;
-        substituters = [
-          "http://${config.sebastianrasor.antigravity-sandbox.hostAddress}:${toString config.sebastianrasor.harmonia.port}"
-        ];
-        trustedPublicKeys = [
-          constants.binaryCachePublicKey
-        ];
-      };
       allowedTargets = [
         {
           address = "100.64.0.6";
-          ports = [ 443 ];
           hostNames = [
             "fermium"
             "fermium.ts.${constants.domain}"
             "homeassistant.ts.${constants.domain}"
           ];
+          ports = [ 443 ];
           viaTailscale = true;
         }
         {
@@ -49,12 +35,26 @@
         haBaseUrl = "https://homeassistant.ts.${constants.domain}";
         llamaUrl = "http://${config.sebastianrasor.antigravity-sandbox.hostAddress}:${toString config.sebastianrasor.llama-cpp.port}";
       };
+      mem = 8192;
+      nix = {
+        enable = true;
+        storeVolumeSize = 65536;
+        substituters = [
+          "http://${config.sebastianrasor.antigravity-sandbox.hostAddress}:${toString config.sebastianrasor.harmonia.port}"
+        ];
+        trustedPublicKeys = [
+          constants.binaryCachePublicKey
+        ];
+        varVolumeSize = 2048;
+      };
+      stateVolumeSize = 32768;
+      vcpu = 4;
     };
     authentik.enable = true;
     cheaters-swear-jar.enable = true;
     deploy.iroh = {
-      serverEndpointId = "5fec9267e05d61a7d08e7cfaaf892a51d5d6a23714828bc92a138e8d5eb5c5d1";
       endpointId = "be5292dfbd30bfa2d2ccee2d4cdc41d32061dec759782d97191237258b02f120";
+      serverEndpointId = "5fec9267e05d61a7d08e7cfaaf892a51d5d6a23714828bc92a138e8d5eb5c5d1";
     };
     harmonia = {
       enable = true;
@@ -64,12 +64,12 @@
     homebox.enable = true;
     hydra = {
       enable = true;
+      autoMerge.enable = true;
       githubApp = {
         appId = "6418435";
         installationId = "198127537";
         privateKeyFile = config.sops.secrets."github/apps/merger/privateKey".path;
       };
-      autoMerge.enable = true;
     };
     immich.enable = true;
     intel-arc.enable = true;
