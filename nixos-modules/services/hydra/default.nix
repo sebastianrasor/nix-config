@@ -346,6 +346,7 @@ in
           stopIfChanged = false;
           unitConfig.RequiresMountsFor = [ "/var/lib/hydra" ];
         };
+        hydra-evaluator.environment.NIX_USER_CONF_FILES = config.sops.templates."hydra/nix.conf".path;
         hydra-builder = {
           after = [
             "hydra-init.service"
@@ -513,6 +514,14 @@ in
                 secret = ${config.sops.placeholder."github/webhookSecrets/hydra"}
               </github>
             </webhooks>
+          '';
+          owner = "hydra";
+          group = "hydra";
+          mode = "0440";
+        };
+        "hydra/nix.conf" = {
+          content = ''
+            extra-access-tokens = github.com=${config.sops.placeholder."github/personalAccessTokens/hydra"}
           '';
           owner = "hydra";
           group = "hydra";

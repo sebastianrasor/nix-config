@@ -11,6 +11,14 @@ let
     enableemail = false;
     emailoverride = "";
   };
+  prFlake =
+    num: pr:
+    let
+      repo = pr.head.repo or null;
+      sameRepo = repo != null && (repo.full_name or null) == "sebastianrasor/nix-config";
+      ref = if sameRepo && (pr.head.ref or null) != null then pr.head.ref else "pull/${num}/head";
+    in
+    "github:sebastianrasor/nix-config/${ref}";
 in
 {
   jobsets = derivation {
@@ -21,14 +29,12 @@ in
     allowSubstitutes = false;
     json = builtins.toJSON (
       {
-        main = mkFlakeJobset 3600 "main branch" "github:sebastianrasor/nix-config/main";
+        main = mkFlakeJobset 60 "main branch" "github:sebastianrasor/nix-config/main";
       }
       // builtins.listToAttrs (
         map (num: {
           name = "pr-${num}";
-          value =
-            mkFlakeJobset 60 "PR #${num}: ${prs.${num}.title}"
-              "github:sebastianrasor/nix-config/pull/${num}/head";
+          value = mkFlakeJobset 60 "PR #${num}: ${prs.${num}.title}" (prFlake num prs.${num});
         }) (builtins.attrNames prs)
       )
     );

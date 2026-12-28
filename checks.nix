@@ -134,7 +134,10 @@ let
             networking.hostName = hostName;
             sops = {
               secrets."oidc/clientSecrets/hydra".path = "/run/secrets/hydra-oidc";
-              templates."hydra/secrets.conf".path = "/run/secrets/hydra.conf";
+              templates = {
+                "hydra/secrets.conf".path = "/run/secrets/hydra.conf";
+                "hydra/nix.conf".path = "/run/secrets/hydra-nix.conf";
+              };
               placeholder = {
                 "github/personalAccessTokens/hydra" = "pat";
                 "github/webhookSecrets/hydra" = "wh";
@@ -224,6 +227,35 @@ let
       srvAgentKey = srvCfg.sops.secrets."deploy/irohKeys/srv";
       cliAgentKey = cliCfg.sops.secrets."deploy/irohKeys/cli";
       vpsAgentKey = vpsCfg.sops.secrets."deploy/irohKeys/vps";
+      hydraJobsetsJson =
+        builtins.fromJSON
+          (import ./nixos-modules/services/hydra/jobsets.nix {
+            pulls = builtins.toFile "synthetic-pulls.json" (
+              builtins.toJSON {
+                "1" = {
+                  title = "Same-repo branch with slash";
+                  head = {
+                    ref = "agy/test-branch";
+                    repo.full_name = "sebastianrasor/nix-config";
+                  };
+                };
+                "2" = {
+                  title = "Fork PR";
+                  head = {
+                    ref = "feature";
+                    repo.full_name = "contributor/nix-config";
+                  };
+                };
+                "3" = {
+                  title = "Deleted fork PR";
+                  head = {
+                    ref = "feature";
+                    repo = null;
+                  };
+                };
+              }
+            );
+          }).jobsets.json;
     in
     assert srvSvc ? deploy-server;
     assert !(srvSvc ? hydra-deploy-status);
@@ -280,6 +312,18 @@ let
     assert lib.any (lib.hasInfix "^/log/") (builtins.attrNames roHydra.locations);
     assert lib.any (lib.hasInfix "^/runcommandlog/") (builtins.attrNames roHydra.locations);
     assert lib.any (lib.hasInfix "/step/") (builtins.attrNames roHydra.locations);
+    assert srvSvc.hydra-evaluator.environment.NIX_USER_CONF_FILES == "/run/secrets/hydra-nix.conf";
+    assert lib.hasInfix "extra-access-tokens = github.com=pat"
+      srvCfg.sops.templates."hydra/nix.conf".content;
+    assert srvCfg.sops.templates."hydra/nix.conf".owner == "hydra";
+    assert srvCfg.sops.templates."hydra/nix.conf".group == "hydra";
+    assert srvCfg.sops.templates."hydra/nix.conf".mode == "0440";
+    assert hydraJobsetsJson.main.checkinterval == 60;
+    assert hydraJobsetsJson.main.flake == "github:sebastianrasor/nix-config/main";
+    assert hydraJobsetsJson.pr-1.flake == "github:sebastianrasor/nix-config/agy/test-branch";
+    assert hydraJobsetsJson.pr-1.checkinterval == 60;
+    assert hydraJobsetsJson.pr-2.flake == "github:sebastianrasor/nix-config/pull/2/head";
+    assert hydraJobsetsJson.pr-3.flake == "github:sebastianrasor/nix-config/pull/3/head";
     assert !(lib.hasInfix "--legacy-nats-url" srvSvc.deploy-server.serviceConfig.ExecStart);
     assert !(lib.elem "nats.service" srvSvc.deploy-server.after);
     assert lib.elem "harmonia.socket" srvCriticalUnits;
