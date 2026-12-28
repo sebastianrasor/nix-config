@@ -387,7 +387,7 @@ let
     - Fetch `origin` (`jj --no-pager git fetch --remote origin`) and base your work directly on `main@origin`. Tracking `${cfg.githubApp.branchPrefix}*` bookmarks lets `jj git fetch --remote origin` automatically delete merged local bookmarks once GitHub deletes the remote branches; forget any remaining stale local `${cfg.githubApp.branchPrefix}*` bookmarks whose PRs are already merged or closed.
     - Keep every pull request strictly **1 commit** with a bookmark prefixed with `${cfg.githubApp.branchPrefix}`:
       - **Single logical change:** create 1 commit atop `main@origin` on `${cfg.githubApp.branchPrefix}<short-topic>`, push it with `jj --no-pager git push --remote origin --bookmark <bookmark>`, and open a PR with `gh pr create --base main --head <bookmark> --title "..." --body "..."`.
-      - **Multi-step change that cleanly decomposes into independent commits:** stack single-commit bookmarks `${cfg.githubApp.branchPrefix}<step-1>`, `${cfg.githubApp.branchPrefix}<step-2>`, etc., push them together with `jj --no-pager git push --remote origin --bookmark <step-1> --bookmark <step-2> ...`, and open stacked PRs where the bottom PR targets `--base main` and each upper PR targets `--base ${cfg.githubApp.branchPrefix}<previous>`.
+      - **Multi-step change or multi-PR batch:** stack single-commit bookmarks `${cfg.githubApp.branchPrefix}<step-1>`, `${cfg.githubApp.branchPrefix}<step-2>`, etc., push them together with `jj --no-pager git push --remote origin --bookmark <step-1> --bookmark <step-2> ...`, and open stacked PRs where the bottom PR targets `--base main` and each upper PR targets `--base ${cfg.githubApp.branchPrefix}<previous>`. Then register the ordered PR numbers (bottom-to-top) as a native GitHub Stack via `gh stack link <bottom-pr> <next-pr> ... <top-pr>` (fallback if `gh stack` is unavailable: `jq -n --argjson prs '[<bottom>, ..., <top>]' '{pull_requests: $prs}' | gh api --method POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2026-03-10" repos/<owner>/<repo>/stacks --input -`). Never run local branch-mutating `gh stack` commands (`init`, `add`, `rebase`, `modify`, `sync`) because `jj` owns version control, and never use GitHub's server-side "Rebase stack" button — commits rebased on GitHub lack the user's YubiKey SSH signature required by `hydra-auto-merge`.
     - Poll Hydra CI with `gh pr checks <PR#>` or `gh api repos/<owner>/<repo>/commits/<sha>/status` until `ci/hydra:required` finishes on every layer. If any check fails, fix it in the owning commit, let `jj` rebase any upper commits in the stack, push the updated `${cfg.githubApp.branchPrefix}` bookmark(s), and re-check until green.
     - Never push to `main` and never merge pull requests — leave the green, single-commit PR (or stack) ready for the user to review and sign with their YubiKey.
     - Once the `${cfg.githubApp.branchPrefix}*` bookmark(s) are pushed, PR(s) are open, and CI is green, park `@` on `main@origin` (`jj --no-pager new main@origin`) rather than atop the unsigned `${cfg.githubApp.branchPrefix}*` commit so the next `jj git fetch --remote origin` automatically deletes the merged `${cfg.githubApp.branchPrefix}*` bookmarks and abandons the superseded unsigned commits cleanly.
@@ -1266,6 +1266,12 @@ in
               "d /var/lib/antigravity/home/.config/git 0755 antigravity antigravity -"
               "L+ /var/lib/antigravity/home/.config/git/config - - - - ${gitConfigFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/github-pr-workflow.md - - - - ${githubPrRuleFile}"
+              "d /var/lib/antigravity/home/.local 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.local/share 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.local/share/gh 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.local/share/gh/extensions 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.local/share/gh/extensions/gh-stack 0755 antigravity antigravity -"
+              "L+ /var/lib/antigravity/home/.local/share/gh/extensions/gh-stack/gh-stack - - - - ${lib.getExe pkgs.gh-stack}"
             ]
             ++ lib.optionals hasObservability [
               "L+ /var/lib/antigravity/home/.gemini/config/rules/deploy-and-hydra-logs.md - - - - ${observabilityRuleFile}"
@@ -1376,6 +1382,9 @@ in
             // lib.optionalAttrs (cfg.observability.hydraUrl != null) {
               HYDRA_READONLY_URL = cfg.observability.hydraUrl;
             }
+            // lib.optionalAttrs cfg.githubApp.enable {
+              GH_STACK_NO_UPDATE_NOTIFIER = "1";
+            }
             // lib.optionalAttrs cfg.nix.enable {
               BASH_ENV = "${direnvBashEnvFile}";
               DIRENV_CONFIG = "/etc/direnv";
@@ -1407,6 +1416,7 @@ in
               ]
               ++ lib.optionals cfg.githubApp.enable [
                 ghWrapped
+                pkgs.gh-stack
                 pkgs.github-app-token
               ]
               ++ lib.optional cfg.haMonitor.enable pkgs.ha-monitor
