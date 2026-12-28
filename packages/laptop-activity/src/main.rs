@@ -327,12 +327,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .context("--password-file is required unless --dry-run is set")?;
 
     let (wayland_tx, mut wayland_rx) = mpsc::channel(32);
-    let startup_rx = wayland::spawn(cli.idle_timeout_secs, wayland_tx);
-    if matches!(
-        await_wayland_startup(startup_rx).await?,
-        StartupOutcome::NoCompositor
-    ) {
-        return Ok(());
+    let (startup_rx, wayland_thread) = wayland::spawn(cli.idle_timeout_secs, wayland_tx);
+    match await_wayland_startup(startup_rx).await {
+        Ok(StartupOutcome::Ready) => {}
+        Ok(StartupOutcome::NoCompositor) => {
+            wayland::join_thread(wayland_thread);
+            return Ok(());
+        }
+        Err(err) => {
+            wayland::join_thread(wayland_thread);
+            return Err(err);
+        }
     }
 
     let (logind_tx, mut logind_rx) = mpsc::channel(16);
@@ -357,13 +362,22 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let mut sigint = signal(SignalKind::interrupt()).context("failed to listen for SIGINT")?;
     let mut wake_grace: Option<Pin<Box<Sleep>>> = None;
 
+    let mut wayland_thread = Some(wayland_thread);
     loop {
         let event = tokio::select! {
             wayland_ev = wayland_rx.recv() => match wayland_ev {
                 Some(WaylandEvent::Idled) => Event::WaylandIdled,
                 Some(WaylandEvent::Resumed) => Event::WaylandResumed,
-                Some(WaylandEvent::Disconnected) => Event::WaylandDisconnected,
+                Some(WaylandEvent::Disconnected) => {
+                    if let Some(handle) = wayland_thread.take() {
+                        wayland::join_thread(handle);
+                    }
+                    Event::WaylandDisconnected
+                }
                 None => {
+                    if let Some(handle) = wayland_thread.take() {
+                        wayland::join_thread(handle);
+                    }
                     mqtt.disconnect();
                     logind_task.abort();
                     anyhow::bail!("Wayland event thread exited unexpectedly");
@@ -416,12 +430,17 @@ async fn run_dry(
     println!("{discovery_payload}");
 
     let (wayland_tx, mut wayland_rx) = mpsc::channel(32);
-    let startup_rx = wayland::spawn(idle_timeout_secs, wayland_tx);
-    if matches!(
-        await_wayland_startup(startup_rx).await?,
-        StartupOutcome::NoCompositor
-    ) {
-        return Ok(());
+    let (startup_rx, wayland_thread) = wayland::spawn(idle_timeout_secs, wayland_tx);
+    match await_wayland_startup(startup_rx).await {
+        Ok(StartupOutcome::Ready) => {}
+        Ok(StartupOutcome::NoCompositor) => {
+            wayland::join_thread(wayland_thread);
+            return Ok(());
+        }
+        Err(err) => {
+            wayland::join_thread(wayland_thread);
+            return Err(err);
+        }
     }
 
     let mut sigterm = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
@@ -432,8 +451,14 @@ async fn run_dry(
             wayland_ev = wayland_rx.recv() => match wayland_ev {
                 Some(WaylandEvent::Idled) => println!("{} idled", format_utc_rfc3339()),
                 Some(WaylandEvent::Resumed) => println!("{} resumed", format_utc_rfc3339()),
-                Some(WaylandEvent::Disconnected) => return Ok(()),
-                None => anyhow::bail!("Wayland event thread exited unexpectedly"),
+                Some(WaylandEvent::Disconnected) => {
+                    wayland::join_thread(wayland_thread);
+                    return Ok(());
+                }
+                None => {
+                    wayland::join_thread(wayland_thread);
+                    anyhow::bail!("Wayland event thread exited unexpectedly");
+                }
             },
             _ = sigterm.recv() => return Ok(()),
             _ = sigint.recv() => return Ok(()),

@@ -27,7 +27,17 @@ const stateBufferPromise = stateUrl
       .catch(() => null)
   : Promise.resolve(null);
 const wasmModulePromise = stateUrl
-  ? WebAssembly.compileStreaming(fetch(wasmUrl))
+  ? fetch(wasmUrl)
+      .then((res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} fetching ${wasmUrl}`);
+        }
+        return WebAssembly.compileStreaming(res);
+      })
+      .catch((err) => {
+        console.error("Failed to load v86 WebAssembly module:", err);
+        return null;
+      })
   : Promise.resolve(null);
 
 function initialCommandForPath(pathname) {
@@ -415,13 +425,27 @@ class VmController {
       return;
     }
 
-    const instance = new V86({
-      ...BASE_V86_OPTIONS,
-      wasm_fn: async (env) =>
-        (await WebAssembly.instantiate(await wasmModulePromise, env)).exports,
-      initial_state: { buffer: this.stateBuffer },
-      filesystem: { baseurl: "/" },
-    });
+    const wasmModule = await wasmModulePromise;
+    if (!wasmModule) {
+      this.state = "failed";
+      io.print("\r\n\x1b[2mFailed to load Linux WebAssembly module.\x1b[0m");
+      return;
+    }
+
+    let instance;
+    try {
+      instance = new V86({
+        ...BASE_V86_OPTIONS,
+        wasm_fn: async (env) => (await WebAssembly.instantiate(wasmModule, env)).exports,
+        initial_state: { buffer: this.stateBuffer },
+        filesystem: { baseurl: "/" },
+      });
+    } catch (err) {
+      console.error("Failed to boot VM:", err);
+      this.state = "failed";
+      io.print("\r\n\x1b[2mFailed to boot Linux VM.\x1b[0m");
+      return;
+    }
     this.vm = instance;
 
     this.closeSerialRelay = attachSerialRelay(

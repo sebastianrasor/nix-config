@@ -9,7 +9,7 @@ use axum::{
         HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
         header::{
             CACHE_CONTROL, CONTENT_SECURITY_POLICY, ETAG, IF_NONE_MATCH, REFERRER_POLICY,
-            X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
         },
     },
     middleware,
@@ -28,11 +28,12 @@ const fn hdr(name: HeaderName, value: &'static str) -> (HeaderName, HeaderValue)
     (name, HeaderValue::from_static(value))
 }
 
-const SECURITY_HEADERS: [(HeaderName, HeaderValue); 8] = [
+const SECURITY_HEADERS: [(HeaderName, HeaderValue); 9] = [
     hdr(
         CONTENT_SECURITY_POLICY,
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     ),
+    hdr(STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
     hdr(X_CONTENT_TYPE_OPTIONS, "nosniff"),
     hdr(X_FRAME_OPTIONS, "DENY"),
     hdr(REFERRER_POLICY, "no-referrer"),
@@ -214,6 +215,7 @@ mod tests {
             let resp = server.get(route).await;
             resp.assert_status_ok();
             assert!(resp.headers().contains_key(CONTENT_SECURITY_POLICY));
+            resp.assert_header(STRICT_TRANSPORT_SECURITY, "max-age=31536000");
             resp.assert_header("cross-origin-opener-policy", "same-origin");
             resp.assert_header("cross-origin-embedder-policy", "require-corp");
             resp.assert_text_contains("<title>Sebastian Rasor</title>");

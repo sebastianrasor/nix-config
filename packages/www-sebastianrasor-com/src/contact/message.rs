@@ -15,6 +15,7 @@ use super::Error;
 const MAX_MESSAGE_BODY_BYTES: usize = 32 * 1024;
 const MAX_HEADER_CHARS: usize = 200;
 const DEFAULT_SUBJECT: &str = "Website Message";
+const FROM_DISPLAY_NAME: &str = "Website Contact";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum ParseError {
@@ -45,6 +46,33 @@ fn parse_header(raw: Option<&str>) -> Result<Option<&str>, ParseError> {
     Ok(Some(s))
 }
 
+const fn is_unsafe_display_char(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '<'
+            | '>'
+            | '\\'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    ) || (c != '\t' && c.is_control())
+}
+
+fn parse_display_name(raw: Option<&str>) -> Result<Option<String>, ParseError> {
+    let Some(header) = parse_header(raw)? else {
+        return Ok(None);
+    };
+    let cleaned: String = header
+        .chars()
+        .filter(|&c| !is_unsafe_display_char(c))
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .collect();
+    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok((!normalized.is_empty()).then_some(normalized))
+}
+
 fn parse_sender(raw: &str) -> Option<(Address, Name)> {
     let (user, raw_domain) = raw.rsplit_once('@')?;
     let domain = idna::domain_to_ascii_cow(raw_domain.as_bytes(), AsciiDenyList::STD3).ok()?;
@@ -72,7 +100,7 @@ pub(super) async fn verify_mx(fqdn: Name, resolver: &TokioResolver) -> Result<()
         Ok(_) => Err(ParseError::InvalidEmail.into()),
         Err(e) if e.is_no_records_found() => Err(ParseError::InvalidEmail.into()),
         Err(e) => {
-            tracing::warn!(error = %e, "sender domain DNS verification failed");
+            tracing::warn!(error = %super::format_error_chain(&e), "sender domain DNS verification failed");
             Err(Error::Dns(e))
         }
     }
@@ -103,7 +131,7 @@ impl Submission {
             return Err(ParseError::InvalidEmail);
         };
 
-        let name = parse_header(mb.name())?.map(str::to_owned);
+        let name = parse_display_name(mb.name())?;
         let (address, fqdn) = mb
             .address()
             .and_then(parse_sender)
@@ -134,7 +162,10 @@ impl Submission {
 
     pub(super) fn into_message(self, from_address: Address, to_mailbox: Mailbox) -> Message {
         Message::builder()
-            .from(Mailbox::new(self.reply_to.name.clone(), from_address))
+            .from(Mailbox::new(
+                Some(FROM_DISPLAY_NAME.to_owned()),
+                from_address,
+            ))
             .reply_to(self.reply_to)
             .to(to_mailbox)
             .subject(self.subject)
@@ -244,6 +275,40 @@ mod tests {
         assert_eq!(
             Submission::parse(long_body.as_bytes()).unwrap_err(),
             BodyTooLong
+        );
+    }
+
+    #[test]
+    fn uses_fixed_from_display_name_and_sanitizes_reply_to_display_name() {
+        let raw = "From: =?UTF-8?Q?=E2=80=AE=22Admin=22_=3Cspoof=40evil.com=3E=E2=81=A6?= <jane@google.com>\r\n\
+                   Subject: Spoof test\r\n\
+                   \r\n\
+                   Hello\r\n";
+        let parsed = Submission::parse(raw.as_bytes()).unwrap();
+        assert_eq!(
+            parsed.reply_to.name.as_deref(),
+            Some("Admin spoof@evil.com")
+        );
+
+        let email = parsed.into_message(
+            super::super::default_from_address(),
+            super::super::default_to_mailbox(),
+        );
+        let from = Mailboxes::from(email.headers().get::<header::From>().unwrap())
+            .into_single()
+            .unwrap();
+        assert_eq!(from.name.as_deref(), Some(FROM_DISPLAY_NAME));
+        assert_eq!(from.email, super::super::default_from_address());
+
+        let reply_to = Mailboxes::from(email.headers().get::<header::ReplyTo>().unwrap())
+            .into_single()
+            .unwrap();
+        assert_eq!(reply_to.name.as_deref(), Some("Admin spoof@evil.com"));
+        assert_eq!(reply_to.email.to_string(), "jane@google.com");
+
+        assert_eq!(
+            parse_display_name(Some("\u{202E}\u{200B}\"<>\t\\")).unwrap(),
+            None
         );
     }
 

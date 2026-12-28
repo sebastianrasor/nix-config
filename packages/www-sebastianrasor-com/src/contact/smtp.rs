@@ -8,7 +8,7 @@ use mailrs_smtp_proto::{
 };
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::{ClientIp, ContactState, Error, MailBackend, deliver};
+use super::{ClientIp, ContactState, Error, MailBackend, deliver, message::ParseError};
 
 const MAX_COMMAND_BYTES: usize = 1024;
 const MAX_BODY_LIMIT_BYTES: usize = 64 * 1024;
@@ -27,7 +27,11 @@ impl From<Error> for Response {
     fn from(err: Error) -> Self {
         let message = err.to_string();
         let (code, class, subject, detail) = match err {
-            Error::Invalid(_) => (554, 5, 7, 1),
+            Error::Invalid(ParseError::BodyTooLong | ParseError::HeaderTooLong) => (552, 5, 3, 4),
+            Error::Invalid(
+                ParseError::MissingFrom | ParseError::MissingBody | ParseError::InvalidHeader,
+            ) => (554, 5, 6, 0),
+            Error::Invalid(ParseError::InvalidEmail) => (554, 5, 7, 1),
             Error::RateLimited(_) => (451, 4, 7, 1),
             Error::Dns(_) => (451, 4, 4, 3),
             Error::Smtp(_) => (451, 4, 3, 0),
@@ -331,14 +335,14 @@ mod tests {
                 .await;
         assert_eq!(
             send(b"Date: Sun, 22 Nov 2026 12:00:00 +0000\r\n\r\n..Dot-stuffed line\r\n.\r\n").await,
-            "554 5.7.1 The From header is required.\r\n"
+            "554 5.6.0 The From header is required.\r\n"
         );
         let _ =
             send(b"MAIL FROM:<root@www>\r\nRCPT TO:<sebastian@www.sebastianrasor.com>\r\nDATA\r\n")
                 .await;
         assert_eq!(
             send(b".\r\n").await,
-            "554 5.7.1 The message body is required.\r\n"
+            "554 5.6.0 The message body is required.\r\n"
         );
         assert_eq!(send(b"QUIT\r\n").await, "221 2.0.0 Bye\r\n");
         ws.close().await;
@@ -394,8 +398,8 @@ mod tests {
 
         use super::serve_with_timeouts;
         use crate::contact::{
-            ClientIp, ContactState, ContactStateInner, Error, MailBackend, default_from_address,
-            default_to_mailbox,
+            ClientIp, ContactState, ContactStateInner, Error, GC_NEVER_RAN, MailBackend,
+            default_allowed_origins, default_from_address, default_to_mailbox,
         };
 
         #[derive(Clone)]
@@ -419,10 +423,11 @@ mod tests {
         let state = ContactState(Arc::new(ContactStateInner {
             from_address: default_from_address(),
             to_mailbox: default_to_mailbox(),
+            allowed_origins: default_allowed_origins(),
             backend: NoopBackend,
             limiter: RateLimiter::keyed(quota),
             started_at: StdInstant::now(),
-            last_gc_secs: AtomicU64::new(0),
+            last_gc_secs: AtomicU64::new(GC_NEVER_RAN),
             ws_slots: Arc::new(Semaphore::new(4)),
             active_ws_per_ip: Arc::new(Mutex::new(HashMap::new())),
             max_ws_per_ip: 4,
@@ -480,5 +485,26 @@ mod tests {
             panic!("expected 421 binary reply, got {ping_task:?}");
         };
         assert_eq!(reply.as_ref(), super::TIMEOUT_REPLY);
+    }
+
+    #[test]
+    fn maps_parse_errors_to_specific_rfc3463_codes() {
+        use super::{ParseError, Response};
+        use crate::contact::Error;
+
+        for (parse_err, expected_prefix) in [
+            (ParseError::BodyTooLong, "552 5.3.4 "),
+            (ParseError::HeaderTooLong, "552 5.3.4 "),
+            (ParseError::MissingFrom, "554 5.6.0 "),
+            (ParseError::MissingBody, "554 5.6.0 "),
+            (ParseError::InvalidHeader, "554 5.6.0 "),
+            (ParseError::InvalidEmail, "554 5.7.1 "),
+        ] {
+            let formatted = Response::from(Error::from(parse_err)).format();
+            assert!(
+                formatted.starts_with(expected_prefix),
+                "expected {expected_prefix}, got {formatted}"
+            );
+        }
     }
 }

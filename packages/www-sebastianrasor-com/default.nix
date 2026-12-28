@@ -227,8 +227,8 @@ let
         exit 1
       fi
 
-      libapps_url=$(jq -r '.libapps.url' "$sources_file")
-      v86_url=$(curl -fsSL https://registry.npmjs.org/v86/latest | jq -r '.dist.tarball')
+      libapps_url=$(jq -er '.libapps.url | strings | select(length > 0)' "$sources_file")
+      v86_url=$(curl -fsSL https://registry.npmjs.org/v86/latest | jq -er '.dist.tarball | strings | select(length > 0)')
 
       tmp=$(mktemp "$(dirname "$sources_file")/sources.json.XXXXXX")
       trap 'rm -f "$tmp"' EXIT

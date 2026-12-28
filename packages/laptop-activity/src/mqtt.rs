@@ -1,11 +1,12 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rumqttc::{
     AsyncClient, ConnectReturnCode, ConnectionError, Event, LastWill, MqttOptions, NetworkOptions,
     Packet, QoS,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -52,6 +53,87 @@ pub const fn backoff_secs(attempt: u32) -> u64 {
 
 const fn state_payload(is_active: bool) -> &'static str {
     if is_active { PAYLOAD_ON } else { PAYLOAD_OFF }
+}
+
+/// Coalesces pending MQTT commands so rapid bursts never drop availability/discovery or latest state.
+const fn coalesce_command(existing: Option<MqttCommand>, next: MqttCommand) -> MqttCommand {
+    match (existing, next) {
+        (
+            Some(MqttCommand::PublishConnectBurst { .. }),
+            MqttCommand::PublishState { is_active },
+        ) => MqttCommand::PublishConnectBurst { is_active },
+        (_, cmd) => cmd,
+    }
+}
+
+#[derive(Debug)]
+struct QueueState {
+    pending: Option<MqttCommand>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct CommandQueueInner {
+    state: Mutex<QueueState>,
+    notify: Notify,
+}
+
+#[derive(Debug)]
+struct CommandSender(Arc<CommandQueueInner>);
+
+impl CommandSender {
+    fn send(&self, cmd: MqttCommand) {
+        let mut state = self.0.state.lock().expect("MQTT command mutex poisoned");
+        state.pending = Some(coalesce_command(state.pending, cmd));
+        drop(state);
+        self.0.notify.notify_one();
+    }
+}
+
+impl Drop for CommandSender {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.closed = true;
+            drop(state);
+            self.0.notify.notify_one();
+        }
+    }
+}
+
+struct CommandReceiver(Arc<CommandQueueInner>);
+
+impl CommandReceiver {
+    fn clear(&self) {
+        let mut state = self.0.state.lock().expect("MQTT command mutex poisoned");
+        state.pending = None;
+    }
+
+    async fn recv(&self) -> Option<MqttCommand> {
+        loop {
+            let notified = self.0.notify.notified();
+            {
+                let mut state = self.0.state.lock().expect("MQTT command mutex poisoned");
+                if let Some(cmd) = state.pending.take() {
+                    return Some(cmd);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+fn command_channel() -> (CommandSender, CommandReceiver) {
+    let inner = Arc::new(CommandQueueInner {
+        state: Mutex::new(QueueState {
+            pending: None,
+            closed: false,
+        }),
+        notify: Notify::new(),
+    });
+    (CommandSender(Arc::clone(&inner)), CommandReceiver(inner))
 }
 
 struct ErrorRateLimiter {
@@ -109,7 +191,7 @@ impl ErrorRateLimiter {
 pub struct MqttRunner {
     config: MqttConfig,
     event_tx: mpsc::Sender<MqttEvent>,
-    cmd_tx: Option<mpsc::Sender<MqttCommand>>,
+    cmd_tx: Option<CommandSender>,
     task: Option<JoinHandle<()>>,
     generation: u64,
 }
@@ -131,7 +213,7 @@ impl MqttRunner {
 
     pub fn connect(&mut self) {
         self.disconnect();
-        let (cmd_tx, cmd_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (cmd_tx, cmd_rx) = command_channel();
         let session = SessionLoop {
             generation: self.generation,
             config: self.config.clone(),
@@ -154,7 +236,7 @@ impl MqttRunner {
 
     pub fn send(&self, cmd: MqttCommand) {
         if let Some(tx) = &self.cmd_tx {
-            let _ = tx.try_send(cmd);
+            tx.send(cmd);
         }
     }
 }
@@ -182,7 +264,7 @@ struct SessionLoop {
     generation: u64,
     config: MqttConfig,
     event_tx: mpsc::Sender<MqttEvent>,
-    cmd_rx: mpsc::Receiver<MqttCommand>,
+    cmd_rx: CommandReceiver,
     attempt: u32,
     error_limiter: ErrorRateLimiter,
 }
@@ -282,7 +364,7 @@ impl SessionLoop {
                     }
                     self.attempt = 0;
                     self.error_limiter.reset();
-                    while self.cmd_rx.try_recv().is_ok() {}
+                    self.cmd_rx.clear();
                     if self
                         .event_tx
                         .send(MqttEvent {
@@ -434,5 +516,62 @@ mod tests {
         limiter.reset();
         assert!(!limiter.had_error());
         assert_eq!(limiter.should_log(t0 + Duration::from_secs(61)), Some(0));
+    }
+
+    #[test]
+    fn coalesce_command_preserves_connect_burst_and_latest_state() {
+        assert_eq!(
+            coalesce_command(None, MqttCommand::PublishState { is_active: false }),
+            MqttCommand::PublishState { is_active: false }
+        );
+        assert_eq!(
+            coalesce_command(
+                Some(MqttCommand::PublishState { is_active: true }),
+                MqttCommand::PublishConnectBurst { is_active: false },
+            ),
+            MqttCommand::PublishConnectBurst { is_active: false }
+        );
+        assert_eq!(
+            coalesce_command(
+                Some(MqttCommand::PublishConnectBurst { is_active: true }),
+                MqttCommand::PublishState { is_active: false },
+            ),
+            MqttCommand::PublishConnectBurst { is_active: false }
+        );
+        assert_eq!(
+            coalesce_command(
+                Some(MqttCommand::PublishState { is_active: true }),
+                MqttCommand::PublishState { is_active: false },
+            ),
+            MqttCommand::PublishState { is_active: false }
+        );
+    }
+
+    #[tokio::test]
+    async fn command_channel_coalesces_bursts_clears_and_closes() {
+        let (tx, rx) = command_channel();
+
+        // More than CHANNEL_CAPACITY rapid commands must never drop the connect burst or latest state.
+        tx.send(MqttCommand::PublishConnectBurst { is_active: true });
+        for i in 0..64 {
+            tx.send(MqttCommand::PublishState {
+                is_active: i % 2 == 0,
+            });
+        }
+        assert_eq!(
+            rx.recv().await,
+            Some(MqttCommand::PublishConnectBurst { is_active: false })
+        );
+
+        tx.send(MqttCommand::PublishState { is_active: true });
+        rx.clear();
+        tx.send(MqttCommand::PublishState { is_active: false });
+        assert_eq!(
+            rx.recv().await,
+            Some(MqttCommand::PublishState { is_active: false })
+        );
+
+        drop(tx);
+        assert_eq!(rx.recv().await, None);
     }
 }

@@ -3,6 +3,7 @@ mod smtp;
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     future::{Future, ready},
     net::{IpAddr, Ipv6Addr, SocketAddr},
     num::{NonZeroU32, NonZeroU64},
@@ -16,7 +17,7 @@ use std::{
 use axum::{
     Router,
     extract::{ConnectInfo, FromRequestParts, State, WebSocketUpgrade},
-    http::{StatusCode, request::Parts},
+    http::{HeaderMap, StatusCode, header::ORIGIN, request::Parts},
     response::{IntoResponse, Response},
     routing::any,
 };
@@ -36,6 +37,11 @@ use tokio::sync::Semaphore;
 use self::message::{ParseError, Submission};
 
 const DEFAULT_FROM_ADDRESS: &str = "noreply@www.sebastianrasor.com";
+#[cfg(not(any(debug_assertions, test)))]
+const DEFAULT_ALLOWED_ORIGINS: &str = "https://www.sebastianrasor.com";
+#[cfg(any(debug_assertions, test))]
+const DEFAULT_ALLOWED_ORIGINS: &str =
+    "https://www.sebastianrasor.com,http://localhost:2002,http://127.0.0.1:2002";
 #[cfg(any(debug_assertions, test))]
 const DEFAULT_SMTP_URL: &str = "smtp://noreply:password1@localhost:1025";
 #[cfg(any(debug_assertions, test))]
@@ -47,8 +53,64 @@ const MAX_CONCURRENT_WS: usize = 32;
 const MAX_CONCURRENT_WS_PER_IP: usize = 4;
 const RATE_LIMIT_GC_THRESHOLD: usize = 1024;
 const RATE_LIMIT_GC_INTERVAL_SECS: u64 = 60;
+const GC_NEVER_RAN: u64 = u64::MAX;
 
 type SmtpSender = AsyncSmtpTransport<Tokio1Executor>;
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let _ = write!(out, ": {cause}");
+        source = cause.source();
+    }
+    out
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("allowed origins must not be empty")]
+struct EmptyAllowedOrigins;
+
+#[derive(Debug, Clone)]
+struct AllowedOrigins(Vec<String>);
+
+impl std::str::FromStr for AllowedOrigins {
+    type Err = EmptyAllowedOrigins;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let origins: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if origins.is_empty() {
+            return Err(EmptyAllowedOrigins);
+        }
+        Ok(Self(origins))
+    }
+}
+
+impl AllowedOrigins {
+    fn allows(&self, headers: &HeaderMap) -> bool {
+        let mut origins = headers.get_all(ORIGIN).iter();
+        match (origins.next(), origins.next()) {
+            (None, _) => true,
+            (Some(value), None) => value.to_str().is_ok_and(|origin| {
+                self.0
+                    .iter()
+                    .any(|allowed| origin.eq_ignore_ascii_case(allowed))
+            }),
+            (Some(_), Some(_)) => false,
+        }
+    }
+}
+
+fn default_allowed_origins() -> AllowedOrigins {
+    DEFAULT_ALLOWED_ORIGINS
+        .parse()
+        .expect("static allowed origins are valid")
+}
 
 fn default_from_address() -> Address {
     DEFAULT_FROM_ADDRESS
@@ -75,6 +137,8 @@ fn parse_smtp_url(url: &str) -> Result<SmtpSender, lettre::transport::smtp::Erro
 pub struct Config {
     #[conf(from_file, default = default_from_address())]
     from_address: Address,
+    #[conf(default = default_allowed_origins())]
+    allowed_origins: AllowedOrigins,
     #[conf(
         name = "SMTP_CONNECTION_URL",
         from_file,
@@ -92,6 +156,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             from_address: default_from_address(),
+            allowed_origins: default_allowed_origins(),
             sender: default_sender(),
             to_mailbox: default_to_mailbox(),
         }
@@ -167,9 +232,9 @@ impl MailBackend for LiveBackend {
     }
 
     async fn send(&self, message: Message) -> Result<(), Error> {
-        self.sender.send(message).await.inspect_err(
-            |err| tracing::error!(error = %err, "failed to process mail submission"),
-        )?;
+        self.sender.send(message).await.inspect_err(|err| {
+            tracing::error!(error = %format_error_chain(err), "failed to process mail submission");
+        })?;
         Ok(())
     }
 }
@@ -185,9 +250,7 @@ impl PerIpPermit {
         ip: ClientIp,
         max: usize,
     ) -> Option<Self> {
-        let mut guard = counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = counts.lock().expect("per-IP permit mutex poisoned");
         let count = guard.entry(ip).or_insert(0);
         if *count >= max {
             return None;
@@ -203,11 +266,9 @@ impl PerIpPermit {
 
 impl Drop for PerIpPermit {
     fn drop(&mut self) {
-        let mut guard = self
-            .counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = guard.get_mut(&self.ip) {
+        if let Ok(mut guard) = self.counts.lock()
+            && let Some(count) = guard.get_mut(&self.ip)
+        {
             *count -= 1;
             if *count == 0 {
                 guard.remove(&self.ip);
@@ -219,6 +280,7 @@ impl Drop for PerIpPermit {
 struct ContactStateInner<B> {
     from_address: Address,
     to_mailbox: Mailbox,
+    allowed_origins: AllowedOrigins,
     backend: B,
     limiter: DefaultKeyedRateLimiter<ClientIp>,
     started_at: Instant,
@@ -241,7 +303,7 @@ pub fn app(config: Config) -> Result<Router, NetError> {
         Ok(builder) => builder,
         Err(err) => {
             tracing::warn!(
-                error = %err,
+                error = %format_error_chain(&err),
                 "failed to load system DNS config; falling back to Google DNS"
             );
             TokioResolver::builder_with_config(
@@ -261,6 +323,7 @@ pub fn app(config: Config) -> Result<Router, NetError> {
     Ok(app_with_backend(
         config.from_address,
         config.to_mailbox,
+        config.allowed_origins,
         backend,
         MAX_CONCURRENT_WS,
         MAX_CONCURRENT_WS_PER_IP,
@@ -270,6 +333,7 @@ pub fn app(config: Config) -> Result<Router, NetError> {
 fn app_with_backend<B: MailBackend>(
     from_address: Address,
     to_mailbox: Mailbox,
+    allowed_origins: AllowedOrigins,
     backend: B,
     max_concurrent_ws: usize,
     max_ws_per_ip: usize,
@@ -279,10 +343,11 @@ fn app_with_backend<B: MailBackend>(
     let state = ContactState(Arc::new(ContactStateInner {
         from_address,
         to_mailbox,
+        allowed_origins,
         backend,
         limiter: RateLimiter::keyed(quota),
         started_at: Instant::now(),
-        last_gc_secs: AtomicU64::new(0),
+        last_gc_secs: AtomicU64::new(GC_NEVER_RAN),
         ws_slots: Arc::new(Semaphore::new(max_concurrent_ws)),
         active_ws_per_ip: Arc::new(Mutex::new(HashMap::new())),
         max_ws_per_ip,
@@ -295,9 +360,13 @@ fn app_with_backend<B: MailBackend>(
 
 async fn ws_contact<B: MailBackend>(
     State(state): State<ContactState<B>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     client_ip: ClientIp,
 ) -> Response {
+    if !state.0.allowed_origins.allows(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(ip_permit) =
         PerIpPermit::try_acquire(&state.0.active_ws_per_ip, client_ip, state.0.max_ws_per_ip)
     else {
@@ -322,7 +391,8 @@ fn maybe_gc_limiter<B>(state: &ContactStateInner<B>) {
     }
     let now_secs = state.started_at.elapsed().as_secs();
     let last = state.last_gc_secs.load(Ordering::Relaxed);
-    if now_secs.saturating_sub(last) >= RATE_LIMIT_GC_INTERVAL_SECS
+    let due = last == GC_NEVER_RAN || now_secs.saturating_sub(last) >= RATE_LIMIT_GC_INTERVAL_SECS;
+    if due
         && state
             .last_gc_secs
             .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
@@ -501,6 +571,7 @@ mod tests {
         let router = app_with_backend(
             default_from_address(),
             default_to_mailbox(),
+            default_allowed_origins(),
             backend.clone(),
             MAX_CONCURRENT_WS,
             MAX_CONCURRENT_WS_PER_IP,
@@ -525,11 +596,12 @@ mod tests {
         let from = Mailboxes::from(msg.headers().get::<header::From>().unwrap())
             .into_single()
             .unwrap();
-        assert_eq!(from.name.as_deref(), Some("Jane"));
+        assert_eq!(from.name.as_deref(), Some("Website Contact"));
         assert_eq!(from.email, default_from_address());
         let reply_to = Mailboxes::from(msg.headers().get::<header::ReplyTo>().unwrap())
             .into_single()
             .unwrap();
+        assert_eq!(reply_to.name.as_deref(), Some("Jane"));
         assert_eq!(reply_to.email.to_string(), "jane@google.com");
         let to = Mailboxes::from(msg.headers().get::<header::To>().unwrap())
             .into_single()
@@ -575,6 +647,7 @@ mod tests {
             let router = app_with_backend(
                 default_from_address(),
                 default_to_mailbox(),
+                default_allowed_origins(),
                 backend,
                 MAX_CONCURRENT_WS,
                 MAX_CONCURRENT_WS_PER_IP,
@@ -594,6 +667,7 @@ mod tests {
         let router = app_with_backend(
             default_from_address(),
             default_to_mailbox(),
+            default_allowed_origins(),
             FakeBackend::default(),
             1,
             MAX_CONCURRENT_WS_PER_IP,
@@ -641,6 +715,7 @@ mod tests {
         let router = app_with_backend(
             default_from_address(),
             default_to_mailbox(),
+            default_allowed_origins(),
             FakeBackend::default(),
             MAX_CONCURRENT_WS,
             1,
@@ -690,5 +765,97 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(acquired, "per-IP permit was not released after close");
+    }
+
+    #[tokio::test]
+    async fn validates_websocket_origin_header() {
+        let router = app_with_backend(
+            default_from_address(),
+            default_to_mailbox(),
+            "https://www.sebastianrasor.com".parse().unwrap(),
+            FakeBackend::default(),
+            MAX_CONCURRENT_WS,
+            MAX_CONCURRENT_WS_PER_IP,
+        );
+        let server = TestServer::new(router.into_make_service_with_connect_info::<SocketAddr>());
+
+        let allowed = server
+            .get_websocket("/contact")
+            .add_header("x-real-ip", "203.0.113.20")
+            .add_header("origin", "https://www.sebastianrasor.com")
+            .await;
+        assert_eq!(allowed.status_code(), StatusCode::SWITCHING_PROTOCOLS);
+        allowed.into_websocket().await.close().await;
+
+        for bad_origin in [
+            "https://evil.example",
+            "null",
+            "https://www.sebastianrasor.com.evil.example",
+        ] {
+            server
+                .get_websocket("/contact")
+                .add_header("x-real-ip", "203.0.113.21")
+                .add_header("origin", bad_origin)
+                .await
+                .assert_status(StatusCode::FORBIDDEN);
+        }
+
+        server
+            .get_websocket("/contact")
+            .add_header("x-real-ip", "203.0.113.22")
+            .add_header("origin", "https://www.sebastianrasor.com")
+            .add_header("origin", "https://evil.example")
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn gc_runs_within_first_minute_and_throttles_repeat_runs() {
+        let quota = Quota::per_hour(const { NonZeroU32::new(12).unwrap() });
+        let state = ContactStateInner {
+            from_address: default_from_address(),
+            to_mailbox: default_to_mailbox(),
+            allowed_origins: default_allowed_origins(),
+            backend: FakeBackend::default(),
+            limiter: RateLimiter::keyed(quota),
+            started_at: Instant::now(),
+            last_gc_secs: AtomicU64::new(GC_NEVER_RAN),
+            ws_slots: Arc::new(Semaphore::new(4)),
+            active_ws_per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_ws_per_ip: 4,
+        };
+        for idx in 0..=RATE_LIMIT_GC_THRESHOLD {
+            let ip = IpAddr::from([
+                10,
+                0,
+                u8::try_from(idx / 256).unwrap(),
+                u8::try_from(idx % 256).unwrap(),
+            ]);
+            let _ = state.limiter.check_key(&ClientIp(ip));
+        }
+        assert!(state.limiter.len() > RATE_LIMIT_GC_THRESHOLD);
+
+        maybe_gc_limiter(&state);
+        assert_ne!(state.last_gc_secs.load(Ordering::Relaxed), GC_NEVER_RAN);
+
+        // Storing a recent timestamp confirms throttling blocks back-to-back runs.
+        let recent = state.started_at.elapsed().as_secs().saturating_add(10);
+        state.last_gc_secs.store(recent, Ordering::Relaxed);
+        maybe_gc_limiter(&state);
+        assert_eq!(state.last_gc_secs.load(Ordering::Relaxed), recent);
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_sources() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("outer failure")]
+        struct Outer(#[source] Inner);
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("inner failure")]
+        struct Inner;
+
+        let err = Outer(Inner);
+        assert_eq!(format_error_chain(&err), "outer failure: inner failure");
     }
 }

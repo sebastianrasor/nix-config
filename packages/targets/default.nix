@@ -16,18 +16,21 @@ let
     ];
 
     text = ''
+      temp_dir="$(mktemp -d)"
+      trap 'rm -rf "$temp_dir"' EXIT
+      temp_pdf="$temp_dir/page.pdf"
+
       for svg
       do
-        temp_pdf="$(mktemp --suffix=.pdf)"
         chromium --headless --print-to-pdf="$temp_pdf" --no-pdf-header-footer "$svg"
         qpdf --empty --pages "$temp_pdf" 1-z -- --deterministic-id "''${svg%.svg}.pdf"
-        rm "$temp_pdf"
+        rm -f "$temp_pdf"
       done
     '';
   };
 
 in
-stdenvNoCC.mkDerivation (finalAttrs: {
+stdenvNoCC.mkDerivation {
   pname = "targets";
   version = "1.0.0";
 
@@ -60,6 +63,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   '';
 
   meta = {
+    description = "Printable shooting targets rendered from SVG templates";
     platforms = [ "x86_64-linux" ];
   };
-})
+}

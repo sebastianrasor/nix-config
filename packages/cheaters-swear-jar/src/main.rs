@@ -4,10 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, ensure};
-use serenity::all::{EditMember, EmojiId, GuildId, Timestamp, UserId};
+use serenity::all::{
+    ChannelId, CreateMessage, EditMember, EmojiId, GuildId, MessageId, MessageUpdateEvent,
+    ReactionType, Timestamp, UserId,
+};
 use serenity::async_trait;
 use serenity::model::channel::Message;
 use serenity::model::gateway::Ready;
@@ -101,75 +104,129 @@ fn parse_intra_threads() -> Result<usize> {
     Ok(value)
 }
 
+#[derive(Debug, Default)]
+struct UserSwearState {
+    count: u8,
+    timeout_in_flight: bool,
+}
+
+#[derive(Debug)]
+struct TimeoutPermit<'a> {
+    tracker: &'a SwearTracker,
+    key: (GuildId, UserId),
+    committed: bool,
+}
+
+impl TimeoutPermit<'_> {
+    /// Marks the Discord timeout as applied and resets the user's swear count.
+    fn commit(mut self) {
+        let mut states = self
+            .tracker
+            .states
+            .lock()
+            .expect("swear tracker mutex poisoned");
+        states.remove(&self.key);
+        drop(states);
+        self.committed = true;
+    }
+}
+
+impl Drop for TimeoutPermit<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // Preserve the accumulated count when edit_member fails or the task is cancelled.
+        if let Ok(mut states) = self.tracker.states.lock()
+            && let Some(state) = states.get_mut(&self.key)
+        {
+            state.timeout_in_flight = false;
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SwearOutcome<'a> {
+    Counted,
+    TimeoutInFlight,
+    TimeoutDue(TimeoutPermit<'a>),
+}
+
+#[derive(Debug)]
 struct SwearTracker {
-    counts: Mutex<HashMap<(GuildId, UserId), u8>>,
+    states: Mutex<HashMap<(GuildId, UserId), UserSwearState>>,
 }
 
 impl SwearTracker {
     fn new() -> Self {
         Self {
-            counts: Mutex::new(HashMap::new()),
+            states: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Records a swear for `(guild_id, user_id)` and returns `true` when the user hits `SWEAR_LIMIT`.
-    fn record_swear(&self, guild_id: GuildId, user_id: UserId) -> bool {
-        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = counts.entry((guild_id, user_id)).or_insert(0);
-        *entry += 1;
-        let triggered = *entry >= SWEAR_LIMIT;
-        if triggered {
-            *entry = 0;
+    /// Records a swear for `(guild_id, user_id)`.
+    ///
+    /// Returns a `TimeoutPermit` once the user reaches `SWEAR_LIMIT`; the count is only reset
+    /// when `TimeoutPermit::commit` is called after Discord accepts the timeout.
+    fn record_swear(&self, guild_id: GuildId, user_id: UserId) -> SwearOutcome<'_> {
+        let key = (guild_id, user_id);
+        let mut states = self.states.lock().expect("swear tracker mutex poisoned");
+        let state = states.entry(key).or_default();
+        state.count = state.count.saturating_add(1);
+        if state.count < SWEAR_LIMIT {
+            return SwearOutcome::Counted;
         }
-        drop(counts);
-        triggered
+        if state.timeout_in_flight {
+            return SwearOutcome::TimeoutInFlight;
+        }
+        state.timeout_in_flight = true;
+        drop(states);
+        SwearOutcome::TimeoutDue(TimeoutPermit {
+            tracker: self,
+            key,
+            committed: false,
+        })
     }
 }
 
+struct IncomingMessage<'a> {
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    message_id: MessageId,
+    author_id: UserId,
+    content: &'a str,
+}
+
 struct Bot {
-    classifier: Arc<LayaClassifier>,
+    classifier: LayaClassifier,
     gifs: HashSet<&'static str>,
     tracked_users: HashSet<UserId>,
     swear_tracker: SwearTracker,
     profanity_threshold: f32,
 }
 
-#[async_trait]
-impl EventHandler for Bot {
-    async fn ready(&self, _ctx: Context, ready: Ready) {
-        info!(
-            bot_user = %ready.user.name,
-            guild_count = ready.guilds.len(),
-            "Bot is ready."
-        );
-    }
-
-    #[instrument(skip_all, fields(author_id = %msg.author.id, author_name = %msg.author.name, guild_id = ?msg.guild_id))]
-    async fn message(&self, ctx: Context, msg: Message) {
-        if msg.author.bot {
-            return;
-        }
-        let Some(guild_id) = msg.guild_id else {
-            debug!("Message not from guild.");
-            return;
-        };
-        let content = msg.content.trim();
-        if content.is_empty() {
-            return;
-        }
-
-        if guild_id == SGA_GUILD_ID && self.gifs.contains(content) {
-            match msg.react(&ctx, ANTI_SGA_EMOJI_ID).await {
-                Ok(_) => debug!("Reacted to message with anti-SGA emoji."),
+impl Bot {
+    async fn check_message(&self, ctx: &Context, msg: IncomingMessage<'_>) {
+        if msg.guild_id == SGA_GUILD_ID && self.gifs.contains(msg.content) {
+            match msg
+                .channel_id
+                .create_reaction(ctx, msg.message_id, ReactionType::from(ANTI_SGA_EMOJI_ID))
+                .await
+            {
+                Ok(()) => debug!("Reacted to message with anti-SGA emoji."),
                 Err(error) => error!(?error, "Failed to react to GIF message."),
             }
         }
 
-        if !self.tracked_users.contains(&msg.author.id) {
+        if !self.tracked_users.contains(&msg.author_id) {
             return;
         }
 
-        let score = match self.classifier.score_profanity(content.to_owned()).await {
+        let score = match self
+            .classifier
+            .score_profanity(msg.content.to_owned())
+            .await
+        {
             Ok(score) => score,
             Err(error) => {
                 error!(?error, "Laya profanity analysis failed.");
@@ -182,25 +239,23 @@ impl EventHandler for Bot {
             return;
         }
 
-        match msg.react(&ctx, '‼').await {
-            Ok(_) => debug!(
+        match msg
+            .channel_id
+            .create_reaction(ctx, msg.message_id, ReactionType::from('‼'))
+            .await
+        {
+            Ok(()) => debug!(
                 profanity_score = score,
                 "Reacted to message with profanity."
             ),
             Err(error) => error!(?error, "Failed to react to profane message."),
         }
 
-        if !self.swear_tracker.record_swear(guild_id, msg.author.id) {
+        let SwearOutcome::TimeoutDue(permit) =
+            self.swear_tracker.record_swear(msg.guild_id, msg.author_id)
+        else {
             return;
-        }
-
-        match msg
-            .reply(&ctx, "Stop swearing. You need a 5-minute timeout.")
-            .await
-        {
-            Ok(_) => debug!("Replied to 3rd profane message."),
-            Err(error) => error!(?error, "Failed to reply to profane message."),
-        }
+        };
 
         let timeout_end = Timestamp::now().unix_timestamp() + TIMEOUT_DURATION_SECS;
         let timeout_end_time = match Timestamp::from_unix_timestamp(timeout_end) {
@@ -215,10 +270,107 @@ impl EventHandler for Bot {
         };
 
         let edit = EditMember::new().disable_communication_until_datetime(timeout_end_time);
-        match guild_id.edit_member(&ctx, msg.author.id, edit).await {
-            Ok(_) => debug!("Timed out member for swearing too many times."),
-            Err(error) => error!(?error, "Failed to timeout member."),
+        match msg.guild_id.edit_member(ctx, msg.author_id, edit).await {
+            Ok(_) => {
+                permit.commit();
+                debug!("Timed out member for swearing too many times.");
+            }
+            Err(error) => {
+                error!(?error, "Failed to timeout member.");
+                return;
+            }
         }
+
+        let reply = CreateMessage::new()
+            .content("Stop swearing. You need a 5-minute timeout.")
+            .reference_message((msg.channel_id, msg.message_id));
+        match msg.channel_id.send_message(ctx, reply).await {
+            Ok(_) => debug!("Replied to timed-out profane message."),
+            Err(error) => error!(?error, "Failed to reply to profane message."),
+        }
+    }
+}
+
+#[async_trait]
+impl EventHandler for Bot {
+    async fn ready(&self, _ctx: Context, ready: Ready) {
+        info!(
+            bot_user = %ready.user.name,
+            guild_count = ready.guilds.len(),
+            "Bot is ready."
+        );
+    }
+
+    #[instrument(skip_all, fields(author_id = %msg.author.id, guild_id = ?msg.guild_id))]
+    async fn message(&self, ctx: Context, msg: Message) {
+        if msg.author.bot {
+            return;
+        }
+        let Some(guild_id) = msg.guild_id else {
+            debug!("Message not from guild.");
+            return;
+        };
+        let content = msg.content.trim();
+        if content.is_empty() {
+            return;
+        }
+
+        self.check_message(
+            &ctx,
+            IncomingMessage {
+                guild_id,
+                channel_id: msg.channel_id,
+                message_id: msg.id,
+                author_id: msg.author.id,
+                content,
+            },
+        )
+        .await;
+    }
+
+    #[instrument(skip_all, fields(message_id = %event.id, guild_id = ?event.guild_id))]
+    async fn message_update(
+        &self,
+        ctx: Context,
+        old_if_available: Option<Message>,
+        new: Option<Message>,
+        event: MessageUpdateEvent,
+    ) {
+        let Some(guild_id) = event.guild_id else {
+            return;
+        };
+        let Some(author) = event
+            .author
+            .as_ref()
+            .or_else(|| new.as_ref().map(|m| &m.author))
+            .or_else(|| old_if_available.as_ref().map(|m| &m.author))
+        else {
+            return;
+        };
+        if author.bot {
+            return;
+        }
+        let Some(content) = event
+            .content
+            .as_deref()
+            .or_else(|| new.as_ref().map(|m| m.content.as_str()))
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        else {
+            return;
+        };
+
+        self.check_message(
+            &ctx,
+            IncomingMessage {
+                guild_id,
+                channel_id: event.channel_id,
+                message_id: event.id,
+                author_id: author.id,
+                content,
+            },
+        )
+        .await;
     }
 }
 
@@ -273,7 +425,7 @@ async fn main() -> Result<()> {
             .context("Laya model loader task panicked")??;
 
     let bot = Bot {
-        classifier: Arc::new(classifier),
+        classifier,
         gifs,
         tracked_users,
         swear_tracker: SwearTracker::new(),
@@ -335,20 +487,51 @@ mod tests {
     }
 
     #[test]
-    fn swear_tracker_counts_resets_and_scopes_by_guild_and_user() {
+    fn swear_tracker_counts_preserves_on_failure_and_resets_on_commit() {
         let tracker = SwearTracker::new();
         let guild_a = GuildId::new(1);
         let guild_b = GuildId::new(2);
         let user_1 = UserId::new(10);
         let user_2 = UserId::new(20);
 
-        assert!(!tracker.record_swear(guild_a, user_1));
-        assert!(!tracker.record_swear(guild_a, user_1));
+        assert!(matches!(
+            tracker.record_swear(guild_a, user_1),
+            SwearOutcome::Counted
+        ));
+        assert!(matches!(
+            tracker.record_swear(guild_a, user_1),
+            SwearOutcome::Counted
+        ));
         // Different guild and user are tracked independently.
-        assert!(!tracker.record_swear(guild_b, user_1));
-        assert!(!tracker.record_swear(guild_a, user_2));
-        // Third swear in guild_a triggers timeout and resets to 0.
-        assert!(tracker.record_swear(guild_a, user_1));
-        assert!(!tracker.record_swear(guild_a, user_1));
+        assert!(matches!(
+            tracker.record_swear(guild_b, user_1),
+            SwearOutcome::Counted
+        ));
+        assert!(matches!(
+            tracker.record_swear(guild_a, user_2),
+            SwearOutcome::Counted
+        ));
+
+        // Third swear returns a permit; concurrent swear does not double-trigger.
+        let SwearOutcome::TimeoutDue(failed_permit) = tracker.record_swear(guild_a, user_1) else {
+            panic!("expected timeout permit on 3rd swear");
+        };
+        assert!(matches!(
+            tracker.record_swear(guild_a, user_1),
+            SwearOutcome::TimeoutInFlight
+        ));
+
+        // Dropping the permit without commit (e.g. edit_member failure) keeps count at SWEAR_LIMIT.
+        drop(failed_permit);
+        let SwearOutcome::TimeoutDue(retry_permit) = tracker.record_swear(guild_a, user_1) else {
+            panic!("expected retry timeout permit after failed timeout");
+        };
+
+        // Only committing after edit_member succeeds resets the count.
+        retry_permit.commit();
+        assert!(matches!(
+            tracker.record_swear(guild_a, user_1),
+            SwearOutcome::Counted
+        ));
     }
 }
