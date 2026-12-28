@@ -7,7 +7,13 @@ _:
 }:
 let
   cfg = config.sebastianrasor.llama-cpp;
-  proxyHost = if cfg.host == "0.0.0.0" || cfg.host == "::" then "127.0.0.1" else cfg.host;
+  proxyHost =
+    if cfg.host == "0.0.0.0" || cfg.host == "::" then
+      "127.0.0.1"
+    else if lib.hasInfix ":" cfg.host && !(lib.hasPrefix "[" cfg.host) then
+      "[${cfg.host}]"
+    else
+      cfg.host;
 in
 {
   options.sebastianrasor.llama-cpp = {
@@ -78,9 +84,18 @@ in
       timeout = "300s";
     };
 
-    boot.kernel.sysctl."net.ipv4.ip_nonlocal_bind" = lib.mkIf (
-      cfg.host != "127.0.0.1" && cfg.host != "0.0.0.0"
-    ) (lib.mkDefault true);
+    boot.kernel.sysctl =
+      let
+        isIPv6 = lib.hasInfix ":" cfg.host;
+      in
+      {
+        "net.ipv4.ip_nonlocal_bind" = lib.mkIf (
+          !isIPv6 && cfg.host != "127.0.0.1" && cfg.host != "0.0.0.0"
+        ) (lib.mkDefault true);
+        "net.ipv6.ip_nonlocal_bind" = lib.mkIf (isIPv6 && cfg.host != "::1" && cfg.host != "::") (
+          lib.mkDefault true
+        );
+      };
 
     systemd.services.llama-cpp = {
       after = [ "network-online.target" ];

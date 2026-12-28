@@ -82,8 +82,8 @@ let
     }
   '';
 
-  readOnlyHydraLocation = {
-    proxyPass = hydraApi;
+  mkReadOnlyLocation = proxyPass: extraDirectives: {
+    inherit proxyPass;
     recommendedProxySettings = false;
     extraConfig = ''
       limit_except GET HEAD {
@@ -99,9 +99,11 @@ let
       proxy_set_header Cookie "";
       proxy_set_header Authorization "";
       proxy_buffering off;
-      proxy_read_timeout 60s;
+      ${extraDirectives}
     '';
   };
+
+  readOnlyHydraLocation = mkReadOnlyLocation hydraApi "proxy_read_timeout 60s;";
 in
 {
   options.sebastianrasor.hydra = {
@@ -294,17 +296,7 @@ in
             allow ${cfg.readOnlyProxy.allowedClient};
             deny all;
           '';
-          locations."/" = {
-            proxyPass = "http://127.0.0.1:${toString cfg.deploy.logServerPort}";
-            extraConfig = ''
-              limit_except GET HEAD {
-                deny all;
-              }
-              proxy_set_header Cookie "";
-              proxy_set_header Authorization "";
-              proxy_buffering off;
-            '';
-          };
+          locations."/" = mkReadOnlyLocation "http://127.0.0.1:${toString cfg.deploy.logServerPort}" "";
         };
 
         "hydra-readonly" = lib.mkIf cfg.readOnlyProxy.enable {
@@ -383,6 +375,7 @@ in
             RestartSec = "5s";
             RuntimeDirectory = "hydra-deploy";
             RuntimeDirectoryMode = "0750";
+            Environment = [ "XDG_RUNTIME_DIR=/run/hydra-deploy" ];
             StateDirectory = "hydra-deploy";
             StateDirectoryMode = "0750";
             NoNewPrivileges = true;
@@ -454,6 +447,24 @@ in
             Group = "hydra";
             Restart = "always";
             RestartSec = "10s";
+            RuntimeDirectory = "hydra-auto-merge";
+            RuntimeDirectoryMode = "0700";
+            Environment = [ "XDG_RUNTIME_DIR=/run/hydra-auto-merge" ];
+            PrivateTmp = true;
+            NoNewPrivileges = true;
+            CapabilityBoundingSet = "";
+            AmbientCapabilities = "";
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateDevices = true;
+            ProtectKernelTunables = true;
+            ProtectKernelModules = true;
+            ProtectControlGroups = true;
+            RestrictNamespaces = true;
+            RestrictRealtime = true;
+            LockPersonality = true;
+            SystemCallArchitectures = "native";
+            UMask = "0077";
             ExecStart = lib.escapeShellArgs (
               [
                 (lib.getExe pkgs.hydra-auto-merge)
@@ -487,8 +498,10 @@ in
 
       reverse-proxy.proxies = {
         "hydra" = hydraApi;
-        "deploy-logs" = "http://127.0.0.1:${toString cfg.deploy.logServerPort}";
         "hydra-webhook.${constants.domain}".public = true;
+      }
+      // lib.optionalAttrs irohServerActive {
+        "deploy-logs" = "http://127.0.0.1:${toString cfg.deploy.logServerPort}";
       };
     };
 
@@ -499,7 +512,7 @@ in
         "github/apps/merger/privateKey" = {
           owner = "hydra";
           group = "hydra";
-          mode = "0440";
+          mode = "0400";
         };
         "oidc/clientSecrets/hydra".owner = "hydra-www";
       };

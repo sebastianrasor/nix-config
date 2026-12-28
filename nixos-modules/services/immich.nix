@@ -38,11 +38,13 @@ in
         device = "/media/immich/backups";
         fsType = "none";
         options = [ "bind" ];
+        depends = [ "/media/immich" ];
       };
       "/srv/immich/upload" = {
         device = "/media/immich/upload";
         fsType = "none";
         options = [ "bind" ];
+        depends = [ "/media/immich" ];
       };
     };
 
@@ -72,7 +74,7 @@ in
       "/srv/immich/thumbs"
     ];
 
-    systemd.services.immich.unitConfig.RequiresMountsFor = [
+    systemd.services.immich-server.unitConfig.RequiresMountsFor = [
       "/srv/immich/backups"
       "/srv/immich/encoded-video"
       "/srv/immich/library"

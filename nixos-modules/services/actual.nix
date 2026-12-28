@@ -16,6 +16,7 @@ in
     services.actual = {
       enable = true;
       settings = {
+        hostname = "127.0.0.1";
         loginMethod = "openid";
         allowedLoginMethods = [ "openid" ];
         port = 5006;

@@ -6,7 +6,13 @@ _:
 }:
 let
   cfg = config.sebastianrasor.harmonia;
-  proxyHost = if cfg.host == "0.0.0.0" || cfg.host == "::" then "127.0.0.1" else cfg.host;
+  proxyHost =
+    if cfg.host == "0.0.0.0" || cfg.host == "::" then
+      "127.0.0.1"
+    else if lib.hasInfix ":" cfg.host && !(lib.hasPrefix "[" cfg.host) then
+      "[${cfg.host}]"
+    else
+      cfg.host;
 in
 {
   options.sebastianrasor.harmonia = {

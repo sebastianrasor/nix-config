@@ -18,6 +18,17 @@ in
       database.createLocally = true;
     };
 
-    sebastianrasor.reverse-proxy.proxies."homebox" = "http://127.0.0.1:7745";
+    sebastianrasor = {
+      persistence.directories = [
+        {
+          directory = "/var/lib/homebox";
+          user = "homebox";
+          group = "homebox";
+          mode = "0750";
+        }
+      ];
+
+      reverse-proxy.proxies."homebox" = "http://127.0.0.1:7745";
+    };
   };
 }

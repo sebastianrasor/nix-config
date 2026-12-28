@@ -30,6 +30,8 @@ in
     };
 
     systemd.services.jellyfin.unitConfig.RequiresMountsFor = [
+      "${config.services.jellyfin.dataDir}/data/backups"
+      "${config.services.jellyfin.cacheDir}/transcodes"
       "/media/movies"
       "/media/music"
       "/media/shows"

@@ -39,6 +39,9 @@ in
           server = {
             hostname = "tranquil.${constants.domain}";
             port = 3002;
+            # Required for loopback hairpin fetches to authentik.${constants.domain} (OIDC discovery)
+            # and ${constants.domain} (did:web), which wireguard.domains maps to 127.0.0.1/::1.
+            # Systemd IPAddressDeny cannot filter loopback by port without also breaking nginx -> :3002.
             allow_private_fetch = true;
             invite_code_required = true;
             disable_account_verification_gate = true;
@@ -54,7 +57,10 @@ in
     };
 
     systemd.services.tranquil-pds = {
-      after = [ "authentik.service" ];
+      after = [
+        "authentik.service"
+        "nginx.service"
+      ];
       unitConfig.RequiresMountsFor = [ config.services.tranquil-pds.dataDir ];
       serviceConfig = {
         StateDirectory = lib.mkForce [

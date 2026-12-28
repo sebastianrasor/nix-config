@@ -14,6 +14,28 @@ let
   cfg = config.sebastianrasor.antigravity-sandbox;
   tapInterface = "vm-agy";
   guestMac = "02:00:00:00:00:01";
+  guestSshHostKey = "/var/lib/antigravity/ssh/ssh_host_ed25519_key";
+  ipv4BlockedRanges = [
+    "0.0.0.0/8"
+    "10.0.0.0/8"
+    "172.16.0.0/12"
+    "192.168.0.0/16"
+    "100.64.0.0/10"
+    "169.254.0.0/16"
+    "127.0.0.0/8"
+    "198.18.0.0/15"
+    "224.0.0.0/4"
+    "240.0.0.0/4"
+    "255.255.255.255/32"
+  ];
+  ipv6BlockedRanges = [
+    "::/128"
+    "::1/128"
+    "64:ff9b::/96"
+    "fc00::/7"
+    "fe80::/10"
+    "ff00::/8"
+  ];
   tailscaleInterface = config.services.tailscale.interfaceName;
   tailscaleTargets = builtins.filter (target: target.viaTailscale) cfg.allowedTargets;
   hostTargets = builtins.filter (target: target.address == cfg.hostAddress) cfg.allowedTargets;
@@ -87,8 +109,10 @@ let
         ++ map (tool: "mcp(ha-mcp/${tool})") haMonitorReadonlyTools;
         deny = [
           "command(*)"
+          "edit_file(*)"
           "write_file(*)"
           "read_file(${haMonitorDir}/secrets)"
+          "read_file(${cfg.githubApp.configDir})"
         ];
       };
     }
@@ -520,9 +544,11 @@ in
 
     externalInterface = lib.mkOption {
       type = lib.types.str;
-      default = lib.head (
-        builtins.attrNames config.sebastianrasor.systemd-networkd.interfacesRequiredForOnline
-      );
+      default =
+        let
+          ifaces = builtins.attrNames config.sebastianrasor.systemd-networkd.interfacesRequiredForOnline;
+        in
+        if ifaces != [ ] then lib.head ifaces else "";
     };
 
     allowedTargets = lib.mkOption {
@@ -707,6 +733,10 @@ in
           assertion = !cfg.nix.enable || config.nix.enable;
           message = "sebastianrasor.antigravity-sandbox: nix.enable requires host config.nix.enable = true.";
         }
+        {
+          assertion = cfg.externalInterface != "";
+          message = "sebastianrasor.antigravity-sandbox: externalInterface must be non-empty (set it explicitly or configure sebastianrasor.systemd-networkd.interfacesRequiredForOnline).";
+        }
       ];
 
       users = lib.mkIf cfg.nix.enable {
@@ -848,91 +878,123 @@ in
         firewall = {
           interfaces.${tapInterface}.allowedTCPPorts = lib.concatMap (target: target.ports) hostTargets;
 
-          extraCommands = ''
-            iptables -w -t mangle -N agy-sandbox-in 2>/dev/null || iptables -w -t mangle -F agy-sandbox-in
-            iptables -w -t mangle -A agy-sandbox-in -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-            ${lib.concatMapStringsSep "\n" (
-              target:
-              lib.concatMapStringsSep "\n" (port: ''
-                iptables -w -t mangle -A agy-sandbox-in -d ${target.address} -p tcp --dport ${toString port} -j ACCEPT
-              '') target.ports
-            ) cfg.allowedTargets}
-            iptables -w -t mangle -A agy-sandbox-in -d 10.0.0.0/8 -j DROP
-            iptables -w -t mangle -A agy-sandbox-in -d 172.16.0.0/12 -j DROP
-            iptables -w -t mangle -A agy-sandbox-in -d 192.168.0.0/16 -j DROP
-            iptables -w -t mangle -A agy-sandbox-in -d 100.64.0.0/10 -j DROP
-            iptables -w -t mangle -A agy-sandbox-in -d 169.254.0.0/16 -j DROP
-            iptables -w -t mangle -A agy-sandbox-in -d 127.0.0.0/8 -j DROP
-            iptables -w -t mangle -A agy-sandbox-in -d 224.0.0.0/4 -j DROP
-            iptables -w -t mangle -A agy-sandbox-in -j ACCEPT
-
-            iptables -w -t mangle -D PREROUTING -i ${tapInterface} -j agy-sandbox-in 2>/dev/null || true
-            iptables -w -t mangle -I PREROUTING 1 -i ${tapInterface} -j agy-sandbox-in
-
-            ip6tables -w -t mangle -D PREROUTING -i ${tapInterface} -j DROP 2>/dev/null || true
-            ip6tables -w -t mangle -I PREROUTING 1 -i ${tapInterface} -j DROP
-
-            ${lib.optionalString (tailscaleTargets != [ ]) ''
-              # Prevent unsolicited inbound connections from tailnet peers into the MicroVM,
-              # and clamp TCP MSS to Tailscale's 1280-byte MTU to avoid stalled TLS handshakes.
-              iptables -w -t mangle -N agy-sandbox-ts-mangle 2>/dev/null || iptables -w -t mangle -F agy-sandbox-ts-mangle
-              iptables -w -t mangle -A agy-sandbox-ts-mangle -i ${tailscaleInterface} -o ${tapInterface} -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
-              iptables -w -t mangle -A agy-sandbox-ts-mangle -i ${tapInterface} -o ${tailscaleInterface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-              iptables -w -t mangle -D FORWARD -j agy-sandbox-ts-mangle 2>/dev/null || true
-              iptables -w -t mangle -I FORWARD 1 -j agy-sandbox-ts-mangle
-
-              # Explicitly permit forwarding and Tailscale-IP masquerading only for allowlisted Tailscale targets/ports.
-              iptables -w -N agy-sandbox-ts-fwd 2>/dev/null || iptables -w -F agy-sandbox-ts-fwd
-              iptables -w -A agy-sandbox-ts-fwd -i ${tailscaleInterface} -o ${tapInterface} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-              ${lib.concatMapStringsSep "\n" (
+          extraCommands =
+            let
+              hasTailscaleTargets = tailscaleTargets != [ ];
+              blockNixbld = cfg.nix.enable && cfg.nix.blockNixbldPrivateEgress;
+              mangleRules = [
+                "*mangle"
+                ":agy-sandbox-in - [0:0]"
+                "-A agy-sandbox-in ! -s ${cfg.guestAddress}/32 -j DROP"
+                "-A agy-sandbox-in -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+              ]
+              ++ lib.concatMap (
                 target:
-                lib.concatMapStringsSep "\n" (port: ''
-                  iptables -w -A agy-sandbox-ts-fwd -i ${tapInterface} -o ${tailscaleInterface} -d ${target.address} -p tcp --dport ${toString port} -j ACCEPT
-                '') target.ports
-              ) tailscaleTargets}
-              iptables -w -D FORWARD -j agy-sandbox-ts-fwd 2>/dev/null || true
-              iptables -w -A FORWARD -j agy-sandbox-ts-fwd
+                map (
+                  port: "-A agy-sandbox-in -d ${target.address} -p tcp --dport ${toString port} -j ACCEPT"
+                ) target.ports
+              ) cfg.allowedTargets
+              ++ map (cidr: "-A agy-sandbox-in -d ${cidr} -j DROP") ipv4BlockedRanges
+              ++ [ "-A agy-sandbox-in -j ACCEPT" ]
+              ++ lib.optionals hasTailscaleTargets [
+                ":agy-sandbox-ts-mangle - [0:0]"
+                "-A agy-sandbox-ts-mangle -i ${tailscaleInterface} -o ${tapInterface} -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP"
+                "-A agy-sandbox-ts-mangle -i ${tapInterface} -o ${tailscaleInterface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+              ]
+              ++ [ "COMMIT" ];
+              filterRules =
+                lib.optionals (hasTailscaleTargets || blockNixbld) [ "*filter" ]
+                ++ lib.optionals hasTailscaleTargets (
+                  [
+                    ":agy-sandbox-ts-fwd - [0:0]"
+                    "-A agy-sandbox-ts-fwd -i ${tailscaleInterface} -o ${tapInterface} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+                  ]
+                  ++ lib.concatMap (
+                    target:
+                    map (
+                      port:
+                      "-A agy-sandbox-ts-fwd -i ${tapInterface} -o ${tailscaleInterface} -s ${cfg.guestAddress}/32 -d ${target.address} -p tcp --dport ${toString port} -j ACCEPT"
+                    ) target.ports
+                  ) tailscaleTargets
+                )
+                ++ lib.optionals blockNixbld (
+                  [
+                    ":agy-sandbox-nixbld-out - [0:0]"
+                    "-A agy-sandbox-nixbld-out -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+                    "-A agy-sandbox-nixbld-out -d 127.0.0.53/32 -p udp --dport 53 -j ACCEPT"
+                    "-A agy-sandbox-nixbld-out -d 127.0.0.53/32 -p tcp --dport 53 -j ACCEPT"
+                  ]
+                  ++ map (cidr: "-A agy-sandbox-nixbld-out -d ${cidr} -j REJECT") ipv4BlockedRanges
+                  ++ [ "-A agy-sandbox-nixbld-out -j RETURN" ]
+                )
+                ++ lib.optionals (hasTailscaleTargets || blockNixbld) [ "COMMIT" ];
+              natRules = lib.optionals hasTailscaleTargets (
+                [
+                  "*nat"
+                  ":agy-sandbox-ts-nat - [0:0]"
+                ]
+                ++ lib.concatMap (
+                  target:
+                  map (
+                    port:
+                    "-A agy-sandbox-ts-nat -s ${cfg.guestAddress}/32 -d ${target.address} -p tcp --dport ${toString port} -o ${tailscaleInterface} -j MASQUERADE"
+                  ) target.ports
+                ) tailscaleTargets
+                ++ [ "COMMIT" ]
+              );
+              v4Restore = lib.concatStringsSep "\n" (mangleRules ++ filterRules ++ natRules);
+              v6FilterRestore = lib.concatStringsSep "\n" (
+                [
+                  "*filter"
+                  ":agy-sandbox-nixbld-out - [0:0]"
+                  "-A agy-sandbox-nixbld-out -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+                ]
+                ++ map (cidr: "-A agy-sandbox-nixbld-out -d ${cidr} -j REJECT") ipv6BlockedRanges
+                ++ [
+                  "-A agy-sandbox-nixbld-out -j RETURN"
+                  "COMMIT"
+                ]
+              );
+            in
+            ''
+              # Atomically replace user-defined chains via --noflush to avoid live -F fail-open windows.
+              iptables-restore -w --noflush <<'EOF'
+              ${v4Restore}
+              EOF
 
-              iptables -w -t nat -N agy-sandbox-ts-nat 2>/dev/null || iptables -w -t nat -F agy-sandbox-ts-nat
-              ${lib.concatMapStringsSep "\n" (
-                target:
-                lib.concatMapStringsSep "\n" (port: ''
-                  iptables -w -t nat -A agy-sandbox-ts-nat -s ${cfg.guestAddress}/32 -d ${target.address} -p tcp --dport ${toString port} -o ${tailscaleInterface} -j MASQUERADE
-                '') target.ports
-              ) tailscaleTargets}
-              iptables -w -t nat -D POSTROUTING -j agy-sandbox-ts-nat 2>/dev/null || true
-              iptables -w -t nat -A POSTROUTING -j agy-sandbox-ts-nat
-            ''}
+              iptables -w -t mangle -C PREROUTING -i ${tapInterface} -j agy-sandbox-in 2>/dev/null \
+                || iptables -w -t mangle -I PREROUTING 1 -i ${tapInterface} -j agy-sandbox-in
 
-            ${lib.optionalString (cfg.nix.enable && cfg.nix.blockNixbldPrivateEgress) ''
-              # Block host nixbld Fixed-Output Derivations from reaching localhost, LAN, or tailnet
-              # services (allowing systemd-resolved DNS on 127.0.0.53:53).
-              iptables -w -N agy-sandbox-nixbld-out 2>/dev/null || iptables -w -F agy-sandbox-nixbld-out
-              iptables -w -A agy-sandbox-nixbld-out -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-              iptables -w -A agy-sandbox-nixbld-out -d 127.0.0.53/32 -p udp --dport 53 -j ACCEPT
-              iptables -w -A agy-sandbox-nixbld-out -d 127.0.0.53/32 -p tcp --dport 53 -j ACCEPT
-              iptables -w -A agy-sandbox-nixbld-out -d 10.0.0.0/8 -j REJECT
-              iptables -w -A agy-sandbox-nixbld-out -d 172.16.0.0/12 -j REJECT
-              iptables -w -A agy-sandbox-nixbld-out -d 192.168.0.0/16 -j REJECT
-              iptables -w -A agy-sandbox-nixbld-out -d 100.64.0.0/10 -j REJECT
-              iptables -w -A agy-sandbox-nixbld-out -d 169.254.0.0/16 -j REJECT
-              iptables -w -A agy-sandbox-nixbld-out -d 127.0.0.0/8 -j REJECT
-              iptables -w -A agy-sandbox-nixbld-out -d 224.0.0.0/4 -j REJECT
-              iptables -w -A agy-sandbox-nixbld-out -j RETURN
-              iptables -w -D OUTPUT -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out 2>/dev/null || true
-              iptables -w -I OUTPUT 1 -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out
+              ip6tables -w -t mangle -C PREROUTING -i ${tapInterface} -j DROP 2>/dev/null \
+                || ip6tables -w -t mangle -I PREROUTING 1 -i ${tapInterface} -j DROP
 
-              ip6tables -w -N agy-sandbox-nixbld-out 2>/dev/null || ip6tables -w -F agy-sandbox-nixbld-out
-              ip6tables -w -A agy-sandbox-nixbld-out -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-              ip6tables -w -A agy-sandbox-nixbld-out -d ::1/128 -j REJECT
-              ip6tables -w -A agy-sandbox-nixbld-out -d fc00::/7 -j REJECT
-              ip6tables -w -A agy-sandbox-nixbld-out -d fe80::/10 -j REJECT
-              ip6tables -w -A agy-sandbox-nixbld-out -d ff00::/8 -j REJECT
-              ip6tables -w -A agy-sandbox-nixbld-out -j RETURN
-              ip6tables -w -D OUTPUT -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out 2>/dev/null || true
-              ip6tables -w -I OUTPUT 1 -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out
-            ''}
-          '';
+              ${lib.optionalString hasTailscaleTargets ''
+                # Prevent unsolicited inbound connections from tailnet peers into the MicroVM,
+                # and clamp TCP MSS to Tailscale's 1280-byte MTU to avoid stalled TLS handshakes.
+                iptables -w -t mangle -C FORWARD -j agy-sandbox-ts-mangle 2>/dev/null \
+                  || iptables -w -t mangle -I FORWARD 1 -j agy-sandbox-ts-mangle
+
+                # Explicitly permit forwarding and Tailscale-IP masquerading only for allowlisted Tailscale targets/ports.
+                iptables -w -C FORWARD -j agy-sandbox-ts-fwd 2>/dev/null \
+                  || iptables -w -A FORWARD -j agy-sandbox-ts-fwd
+
+                iptables -w -t nat -C POSTROUTING -j agy-sandbox-ts-nat 2>/dev/null \
+                  || iptables -w -t nat -A POSTROUTING -j agy-sandbox-ts-nat
+              ''}
+
+              ${lib.optionalString blockNixbld ''
+                # Block host nixbld Fixed-Output Derivations from reaching localhost, LAN, or tailnet
+                # services (allowing systemd-resolved DNS on 127.0.0.53:53).
+                iptables -w -C OUTPUT -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out 2>/dev/null \
+                  || iptables -w -I OUTPUT 1 -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out
+
+                ip6tables-restore -w --noflush <<'EOF'
+                ${v6FilterRestore}
+                EOF
+                ip6tables -w -C OUTPUT -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out 2>/dev/null \
+                  || ip6tables -w -I OUTPUT 1 -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out
+              ''}
+            '';
 
           extraStopCommands = ''
             iptables -w -t mangle -D PREROUTING -i ${tapInterface} -j agy-sandbox-in 2>/dev/null || true
@@ -1040,6 +1102,21 @@ in
               sshd.unitConfig.RequiresMountsFor = [
                 "/var/lib/antigravity"
               ];
+
+              # Override nixpkgs' chmod 0755 to match the 0700 tmpfiles rule and wait for state mount.
+              sshd-keygen = {
+                unitConfig.RequiresMountsFor = [ "/var/lib/antigravity" ];
+                script = lib.mkForce ''
+                  if ! [ -s ${lib.escapeShellArg guestSshHostKey} ]; then
+                    if ! [ -h ${lib.escapeShellArg guestSshHostKey} ]; then
+                      rm -f ${lib.escapeShellArg guestSshHostKey}
+                    fi
+                    mkdir -p "$(dirname ${lib.escapeShellArg guestSshHostKey})"
+                    chmod 0700 "$(dirname ${lib.escapeShellArg guestSshHostKey})"
+                    ssh-keygen -t ed25519 -f ${lib.escapeShellArg guestSshHostKey} -N ""
+                  fi
+                '';
+              };
 
               "nix-daemon-vsock-proxy@" = lib.mkIf cfg.nix.enable {
                 description = "Per-connection AF_VSOCK bridge to host nix-daemon";
@@ -1221,7 +1298,7 @@ in
             };
             hostKeys = [
               {
-                path = "/var/lib/antigravity/ssh/ssh_host_ed25519_key";
+                path = guestSshHostKey;
                 type = "ed25519";
               }
             ];
@@ -1282,7 +1359,10 @@ in
             silent = true;
             nix-direnv.enable = true;
             settings.whitelist.prefix = [
-              "/var/lib/antigravity/home/workspace"
+              "/var/lib/antigravity/home/workspace/nix-config"
+              "/var/lib/antigravity/home/workspace/esphome-configs"
+              "/var/lib/antigravity/home/workspace/.worktrees/nix-config"
+              "/var/lib/antigravity/home/workspace/.worktrees/esphome-configs"
             ];
           };
 

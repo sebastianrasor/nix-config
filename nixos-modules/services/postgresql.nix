@@ -26,6 +26,10 @@ in
     (lib.mkIf cfg.backup.enable {
       services.postgresqlBackup.enable = true;
 
+      systemd.services.postgresqlBackup.unitConfig.RequiresMountsFor = [
+        config.services.postgresqlBackup.location
+      ];
+
       sebastianrasor.unas.mounts."PostgreSQL" = config.services.postgresqlBackup.location;
     })
   ];

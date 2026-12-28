@@ -10,20 +10,41 @@
 let
   cfg = config.sebastianrasor.headscale;
   localWgIp = lib.head (lib.splitString "/" config.sebastianrasor.wireguard.address);
-  carbonProxyDomains = lib.filter (lib.hasSuffix ".ts.${constants.domain}") (
-    map (p: p.domain) (builtins.attrValues config.sebastianrasor.reverse-proxy.proxies)
-  );
+  carbonProxyDomains = lib.pipe config.sebastianrasor.reverse-proxy.proxies [
+    builtins.attrValues
+    (lib.concatMap (p: [ p.domain ] ++ p.aliases))
+    (lib.filter (lib.hasSuffix ".ts.${constants.domain}"))
+    lib.unique
+  ];
 in
 {
   options.sebastianrasor.headscale = {
     enable = lib.mkEnableOption "Headscale";
+
+    proxyAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "100.64.0.3";
+      description = "Tailnet IPv4 address for reverse-proxy extra DNS records.";
+    };
+
+    homeAssistantAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "100.64.0.6";
+      description = "Tailnet IPv4 address for the homeassistant extra DNS record.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.sebastianrasor.wireguard.enable;
+        message = "sebastianrasor.headscale requires sebastianrasor.wireguard.enable = true.";
+      }
+    ];
+
     sops.secrets."oidc/clientSecrets/headscale" = lib.mkIf config.sebastianrasor.secrets.enable {
       owner = config.systemd.services.headscale.serviceConfig.User;
     };
-    networking.firewall.allowedUDPPorts = [ 3478 ];
     systemd.services.headscale.after = [
       "authentik.service"
       "nginx.service"
@@ -58,13 +79,13 @@ in
             map (name: {
               inherit name;
               type = "A";
-              value = "100.64.0.3";
+              value = cfg.proxyAddress;
             }) carbonProxyDomains
             ++ [
               {
                 name = "homeassistant.ts.${constants.domain}";
                 type = "A";
-                value = "100.64.0.6";
+                value = cfg.homeAssistantAddress;
               }
             ];
         };

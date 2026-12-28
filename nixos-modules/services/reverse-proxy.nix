@@ -19,6 +19,20 @@ let
   ];
   hasPublicProxies = publicDomains != [ ];
 
+  isWildcardSubdomain =
+    domain:
+    lib.hasSuffix ".${cfg.baseDomainName}" domain
+    && !(lib.hasInfix "." (lib.removeSuffix ".${cfg.baseDomainName}" domain));
+  proxyUsesWildcard =
+    proxy: !proxy.public && lib.all isWildcardSubdomain ([ proxy.domain ] ++ proxy.aliases);
+  hasWildcardProxies = builtins.any proxyUsesWildcard (builtins.attrValues cfg.proxies);
+  publicCertDomains = lib.pipe cfg.proxies [
+    builtins.attrValues
+    (lib.filter (p: !(proxyUsesWildcard p)))
+    (lib.concatMap (proxy: [ proxy.domain ] ++ proxy.aliases))
+    lib.unique
+  ];
+
   proxySubmodule = lib.types.submodule (
     { name, ... }:
     {
@@ -77,54 +91,64 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.sebastianrasor.wireguard.enable;
+        message = "sebastianrasor.reverse-proxy requires sebastianrasor.wireguard.enable = true.";
+      }
+    ];
+
     services.nginx = {
       enable = true;
       proxyResolveWhileRunning = true;
       recommendedProxySettings = true;
       recommendedTlsSettings = true;
       resolver.addresses = [ "127.0.0.53:53" ];
-      virtualHosts =
-        lib.optionalAttrs hasPublicProxies {
-          "_" = {
-            default = true;
-            rejectSSL = true;
-            listenAddresses = [
+      virtualHosts = {
+        "_" = {
+          default = true;
+          rejectSSL = true;
+          listenAddresses =
+            config.services.nginx.defaultListenAddresses
+            ++ lib.optionals hasPublicProxies [
               localWgIp
               localWgIp6
             ];
-            locations."/".return = "444";
+          locations."/".return = "444";
+        };
+      }
+      // lib.mapAttrs' (
+        _: proxy:
+        lib.nameValuePair proxy.domain {
+          forceSSL = lib.mkForce acmeEnabled;
+          useACMEHost = lib.mkIf acmeEnabled (
+            lib.mkForce (if proxyUsesWildcard proxy then cfg.baseDomainName else acmeBaseDomain)
+          );
+          serverAliases = proxy.aliases;
+          listenAddresses = lib.mkIf proxy.public (
+            config.services.nginx.defaultListenAddresses
+            ++ [
+              localWgIp
+              localWgIp6
+            ]
+          );
+          locations = lib.mkIf (proxy.target != null) {
+            "/" = {
+              proxyPass = lib.mkForce proxy.target;
+              proxyWebsockets = lib.mkForce true;
+              extraConfig = lib.mkForce ''
+                client_max_body_size ${proxy.maxBodySize};
+                proxy_buffering ${if proxy.proxyBuffering then "on" else "off"};
+                proxy_pass_header Authorization;
+                proxy_read_timeout ${proxy.timeout};
+                proxy_send_timeout ${proxy.timeout};
+                proxy_ssl_server_name on;
+                send_timeout ${proxy.timeout};
+              '';
+            };
           };
         }
-        // lib.mapAttrs' (
-          _: proxy:
-          lib.nameValuePair proxy.domain {
-            forceSSL = lib.mkForce acmeEnabled;
-            useACMEHost = lib.mkIf acmeEnabled (lib.mkForce acmeBaseDomain);
-            serverAliases = proxy.aliases;
-            listenAddresses = lib.mkIf proxy.public (
-              config.services.nginx.defaultListenAddresses
-              ++ [
-                localWgIp
-                localWgIp6
-              ]
-            );
-            locations = lib.mkIf (proxy.target != null) {
-              "/" = {
-                proxyPass = lib.mkForce proxy.target;
-                proxyWebsockets = lib.mkForce true;
-                extraConfig = lib.mkForce ''
-                  client_max_body_size ${proxy.maxBodySize};
-                  proxy_buffering ${if proxy.proxyBuffering then "on" else "off"};
-                  proxy_pass_header Authorization;
-                  proxy_read_timeout ${proxy.timeout};
-                  proxy_send_timeout ${proxy.timeout};
-                  proxy_ssl_server_name on;
-                  send_timeout ${proxy.timeout};
-                '';
-              };
-            };
-          }
-        ) cfg.proxies;
+      ) cfg.proxies;
     };
 
     networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [
@@ -135,9 +159,10 @@ in
     sebastianrasor = {
       acme = {
         inherit (config.services.nginx) group;
-        extraDomainNames = lib.concatMap (proxy: [ proxy.domain ] ++ proxy.aliases) (
-          builtins.attrValues cfg.proxies
-        );
+        extraDomainNames = publicCertDomains;
+        extraCerts = lib.mkIf hasWildcardProxies {
+          ${cfg.baseDomainName}.domain = "*.${cfg.baseDomainName}";
+        };
       };
 
       wireguard = lib.mkIf hasPublicProxies {
