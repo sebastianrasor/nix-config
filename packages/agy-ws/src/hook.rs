@@ -4,7 +4,7 @@ mod shell;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use fs_err::{self as fs, File};
@@ -61,14 +61,20 @@ struct HookPayload {
         deserialize_with = "deserialize_opt_hook_event"
     )]
     hook_event_name: Option<HookEvent>,
+    #[serde(alias = "conversation_id")]
     conversation_id: Option<String>,
     cwd: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "workspace_paths")]
     workspace_paths: Vec<String>,
+    #[serde(alias = "transcript_path")]
     transcript_path: Option<String>,
+    #[serde(alias = "invocation_num")]
     invocation_num: Option<u64>,
+    #[serde(alias = "fully_idle")]
     fully_idle: Option<bool>,
+    #[serde(alias = "termination_reason")]
     termination_reason: Option<String>,
+    #[serde(alias = "tool_call")]
     tool_call: Option<ToolCall>,
 }
 
@@ -156,18 +162,6 @@ const fn infer_event(payload: &HookPayload) -> HookEvent {
     }
 }
 
-fn inside_jj_workspace(path: &Path, stop_at: &Path) -> bool {
-    let mut cur = normalize_path(path);
-    loop {
-        if cur.join(".jj").exists() {
-            return true;
-        }
-        if cur == stop_at || !cur.pop() {
-            return false;
-        }
-    }
-}
-
 fn non_empty(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.is_empty())
 }
@@ -177,19 +171,15 @@ fn is_umbrella_session(payload: &HookPayload, pool: &WorkspacePool) -> bool {
     if root.join(".jj").exists() {
         return false;
     }
-    let ws_paths: Vec<PathBuf> = payload
+    let has_root = payload
         .workspace_paths
         .iter()
         .filter(|s| !s.is_empty())
-        .map(|s| normalize_path(Path::new(s)))
-        .collect();
-    let has_root = ws_paths.iter().any(|p| p == root);
-
-    if let Some(cwd_str) = non_empty(payload.cwd.as_deref()) {
-        let cwd = normalize_path(Path::new(cwd_str));
-        return cwd == root || (has_root && !inside_jj_workspace(&cwd, root));
+        .any(|s| normalize_path(Path::new(s)) == root);
+    if has_root {
+        return true;
     }
-    has_root && ws_paths.iter().all(|p| !inside_jj_workspace(p, root))
+    non_empty(payload.cwd.as_deref()).is_some_and(|cwd| normalize_path(Path::new(cwd)) == root)
 }
 
 fn classify_target_path(path: &Path, pool: &WorkspacePool) -> Option<TargetClass> {
@@ -336,17 +326,18 @@ fn build_orientation_message(conv_id: &ConversationId, pool: &WorkspacePool) -> 
     lines.join("\n")
 }
 
-/// Count compaction `"CHECKPOINT"` steps in `transcript_path` reusing a single line buffer.
+/// Count compaction `"CHECKPOINT"` steps in `transcript_path` reusing a single byte buffer
+/// so invalid UTF-8 bytes on an earlier line do not abort scanning later checkpoints.
 fn count_transcript_checkpoints(transcript_path: Option<&str>) -> usize {
     let Some(file) = non_empty(transcript_path).and_then(|p| File::open(p).ok()) else {
         return 0;
     };
     let mut reader = BufReader::new(file);
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut count = 0;
-    while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
-        if line.contains("\"CHECKPOINT\"")
-            && serde_json::from_str::<TranscriptStep<'_>>(&line)
+    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        if line.windows(12).any(|w| w == b"\"CHECKPOINT\"")
+            && serde_json::from_slice::<TranscriptStep<'_>>(&line)
                 .is_ok_and(|s| s.kind == Some("CHECKPOINT"))
         {
             count += 1;

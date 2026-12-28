@@ -174,14 +174,21 @@ fn print_status(report: &PoolStatusReport, as_json: bool) -> anyhow::Result<()> 
                 .as_ref()
                 .map_or("unleased", ConversationId::as_str);
             let stale = if s.stale { " [stale]" } else { "" };
+            let lease_err = s
+                .lease_error
+                .as_deref()
+                .map_or_else(String::new, |e| format!(" error={e:?}"));
             println!(
-                "  slot-{} ({}): state={} owner={owner}{stale} path={}",
+                "  slot-{} ({}): state={} owner={owner}{stale} path={}{lease_err}",
                 s.slot,
                 s.workspace_name,
                 s.state,
                 s.path.display()
             );
         }
+    }
+    for err in &report.errors {
+        println!("error: {err}");
     }
     Ok(())
 }
@@ -196,12 +203,14 @@ fn run(command: Command, pool: &WorkspacePool) -> anyhow::Result<()> {
             repo,
             conv,
             no_fetch,
-        } => println!(
-            "{}",
-            pool.claim_with(&repo, &conv, fetch_policy(no_fetch), SystemTime::now())?
-                .path
-                .display()
-        ),
+        } => {
+            let (lease, warnings) =
+                pool.claim_with_warnings(&repo, &conv, fetch_policy(no_fetch), SystemTime::now())?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            println!("{}", lease.path.display());
+        }
         Command::Release { repo, conv, force } => {
             let mode = if force {
                 ReleaseMode::Force

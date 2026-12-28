@@ -29,10 +29,7 @@ const U64_UPPER_BOUND_F64: f64 = 18_446_744_073_709_551_616.0_f64;
 pub enum PoolError {
     #[error("not a canonical jj repository: {}", .0.display())]
     NotCanonicalRepo(PathBuf),
-    #[error(
-        "refusing to release dirty workspace {} (state={state}); park @ on main@origin (`jj --no-pager new main@origin`) first or pass --force",
-        path.display()
-    )]
+    #[error("{}", format_release_refusal(.path, *.state))]
     DirtyWorkspace {
         path: PathBuf,
         state: WorkspaceState,
@@ -47,6 +44,19 @@ pub enum PoolError {
     Io(#[from] io::Error),
     #[error("json serialization error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+fn format_release_refusal(path: &Path, state: WorkspaceState) -> String {
+    match state {
+        WorkspaceState::Broken => format!(
+            "refusing to release broken workspace {} (state=broken; run `jj workspace update-stale` if stale, or pass --force)",
+            path.display()
+        ),
+        WorkspaceState::Clean | WorkspaceState::Dirty => format!(
+            "refusing to release dirty workspace {} (state={state}); park @ on main@origin (`jj --no-pager new main@origin`) first or pass --force",
+            path.display()
+        ),
+    }
 }
 
 /// Error returned when parsing an invalid [`RepoName`] or [`ConversationId`].
@@ -239,6 +249,8 @@ pub struct SlotStatus {
     pub conversation_id: Option<ConversationId>,
     pub claimed_at: Option<u64>,
     pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -251,6 +263,21 @@ pub struct RepoStatus {
 pub struct PoolStatusReport {
     pub root: PathBuf,
     pub repos: BTreeMap<RepoName, RepoStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+struct CorruptLease {
+    repo: RepoName,
+    slot: NonZeroU32,
+    error: String,
+}
+
+#[derive(Default)]
+struct LeaseScan {
+    valid: Vec<Lease>,
+    corrupt: Vec<CorruptLease>,
+    unindexed_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,39 +396,24 @@ impl WorkspacePool {
         repos
     }
 
-    /// List active lease files, optionally scoped to a single repository.
+    fn scan_leases(&self, repo: Option<&RepoName>) -> LeaseScan {
+        let mut scan = LeaseScan::default();
+        let leases_root = self.config.state_dir.join("leases");
+        let mut repo_dirs: Vec<PathBuf> = match repo {
+            Some(r) => vec![leases_root.join(r)],
+            None => list_lease_repo_dirs(&leases_root, &mut scan.unindexed_errors),
+        };
+        repo_dirs.sort();
+        for dir in repo_dirs {
+            scan_repo_leases_dir(&dir, &mut scan);
+        }
+        scan
+    }
+
+    /// List active readable lease files, optionally scoped to a single repository.
     #[must_use]
     pub fn leases(&self, repo: Option<&RepoName>) -> Vec<Lease> {
-        let leases_root = self.config.state_dir.join("leases");
-        let mut repo_dirs: Vec<PathBuf> = repo.map_or_else(
-            || {
-                dir_entries(&leases_root)
-                    .map(|e| e.path())
-                    .filter(|p| p.is_dir())
-                    .collect()
-            },
-            |r| vec![leases_root.join(r)],
-        );
-        repo_dirs.sort();
-
-        repo_dirs
-            .into_iter()
-            .flat_map(|dir| {
-                let mut paths: Vec<PathBuf> = dir_entries(&dir)
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(OsStr::to_str)
-                            .is_some_and(|n| n.starts_with("slot-"))
-                            && p.extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                    })
-                    .collect();
-                paths.sort();
-                paths
-            })
-            .filter_map(|p| serde_json::from_str(&fs::read_to_string(p).ok()?).ok())
-            .collect()
+        self.scan_leases(repo).valid
     }
 
     /// List all leases currently owned by `conv_id`.
@@ -440,8 +452,7 @@ impl WorkspacePool {
     /// without fetching or modifying the active slot or canonical checkout.
     ///
     /// # Errors
-    /// Returns an error if `repo` is not canonical, locking/I/O fails, or `jj` commands fail
-    /// (fetch failures are downgraded to a stderr warning so offline claims proceed).
+    /// Returns an error if `repo` is not canonical, locking/I/O fails, or `jj` commands fail.
     pub fn claim_with(
         &self,
         repo: &RepoName,
@@ -449,6 +460,21 @@ impl WorkspacePool {
         fetch: FetchPolicy,
         now: SystemTime,
     ) -> Result<Lease, PoolError> {
+        self.claim_with_warnings(repo, conv_id, fetch, now)
+            .map(|(lease, _warnings)| lease)
+    }
+
+    /// Variant of [`Self::claim_with`] that returns non-fatal warnings instead of printing to stderr.
+    ///
+    /// # Errors
+    /// Returns an error if `repo` is not canonical, locking/I/O fails, or `jj` commands fail.
+    pub fn claim_with_warnings(
+        &self,
+        repo: &RepoName,
+        conv_id: &ConversationId,
+        fetch: FetchPolicy,
+        now: SystemTime,
+    ) -> Result<(Lease, Vec<String>), PoolError> {
         let now_secs = unix_secs(now);
         let repo_dir = self.config.repo_dir(repo);
         if !is_canonical_jj_repo(&repo_dir) {
@@ -457,7 +483,8 @@ impl WorkspacePool {
 
         let lock = acquire_repo_lock(&self.config, repo)?;
         let existing_slots = list_existing_slots(&self.config, repo);
-        let mut leases = self.load_and_gc_leases(repo, &lock);
+        let (mut leases, corrupt_slots) = self.load_and_gc_leases(repo, &lock)?;
+        let mut warnings = Vec::new();
 
         if let Some(slot) = leases
             .iter()
@@ -466,22 +493,23 @@ impl WorkspacePool {
         {
             lease.claimed_at = now_secs;
             atomic_write_json(&self.config.lease_file(repo, slot), &lease)?;
-            return Ok(lease);
+            return Ok((lease, warnings));
         }
 
         if let Err(err) = fetch_origin(&repo_dir, fetch) {
-            eprintln!(
-                "warning: failed to fetch origin for {}: {err}",
+            warnings.push(format!(
+                "failed to fetch origin for {}: {err}",
                 repo_dir.display()
-            );
+            ));
         }
         let sync_base = resolve_sync_base(&repo_dir);
         sync_canonical(&repo_dir, sync_base.as_ref())?;
 
         for (slot, path) in &existing_slots {
-            if leases
-                .get(slot)
-                .is_some_and(|l| !self.is_stale(l, now_secs))
+            if corrupt_slots.contains(slot)
+                || leases
+                    .get(slot)
+                    .is_some_and(|l| !self.is_stale(l, now_secs))
                 || workspace_state(path, StalePolicy::UpdateStale) != WorkspaceState::Clean
             {
                 continue;
@@ -489,16 +517,23 @@ impl WorkspacePool {
             if let Some(base) = &sync_base {
                 advance_to_base(path, base)?;
             }
-            remove_result_symlinks(path);
-            return self.write_lease(repo, *slot, path.clone(), conv_id, now_secs);
+            warnings.extend(remove_result_symlinks(path));
+            let lease = self.write_lease(repo, *slot, path.clone(), conv_id, now_secs)?;
+            return Ok((lease, warnings));
         }
 
         let used: BTreeSet<NonZeroU32> = existing_slots
             .iter()
             .map(|(n, _)| *n)
             .chain(leases.keys().copied())
+            .chain(corrupt_slots.iter().copied())
             .collect();
-        self.create_new_slot(repo, conv_id, now_secs, &repo_dir, &used, &lock)
+        let base_rev = sync_base
+            .as_ref()
+            .map_or_else(|| resolve_base_revset(&repo_dir), |b| b.rev);
+        let lease =
+            self.create_new_slot(repo, conv_id, now_secs, &repo_dir, &used, base_rev, &lock)?;
+        Ok((lease, warnings))
     }
 
     /// Fetch from `origin` (per `fetch`) and fast-forward clean canonical checkouts.
@@ -544,8 +579,8 @@ impl WorkspacePool {
     /// Release the lease held by `(repo, conv_id)` according to `mode`.
     ///
     /// # Errors
-    /// Returns [`PoolError::DirtyWorkspace`] when `mode == ReleaseMode::IfClean` and dirty,
-    /// or [`PoolError::Io`] on lock failure.
+    /// Returns [`PoolError::DirtyWorkspace`] when `mode == ReleaseMode::IfClean` and dirty/broken,
+    /// or [`PoolError::Io`] on lock/unlink failure.
     pub fn release(
         &self,
         repo: &RepoName,
@@ -573,7 +608,11 @@ impl WorkspacePool {
                     ReleaseMode::IfParked | ReleaseMode::Force => {}
                 }
             }
-            let _ = fs::remove_file(self.config.lease_file(repo, lease.slot));
+            if let Err(err) = fs::remove_file(self.config.lease_file(repo, lease.slot))
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
             released = true;
         }
         Ok(released)
@@ -602,31 +641,78 @@ impl WorkspacePool {
     pub fn status_at(&self, now: SystemTime) -> PoolStatusReport {
         let now_secs = unix_secs(now);
         let mut all_repos: BTreeSet<RepoName> = self.discover_repos().into_iter().collect();
+        let scan = self.scan_leases(None);
         let mut leases_by_repo: BTreeMap<RepoName, BTreeMap<NonZeroU32, Lease>> = BTreeMap::new();
-        for lease in self.leases(None) {
+        for lease in scan.valid {
             all_repos.insert(lease.repo.clone());
             leases_by_repo
                 .entry(lease.repo.clone())
                 .or_default()
                 .insert(lease.slot, lease);
         }
+        let mut corrupt_by_repo: BTreeMap<RepoName, BTreeMap<NonZeroU32, CorruptLease>> =
+            BTreeMap::new();
+        for bad in scan.corrupt {
+            all_repos.insert(bad.repo.clone());
+            corrupt_by_repo
+                .entry(bad.repo.clone())
+                .or_default()
+                .insert(bad.slot, bad);
+        }
 
         let repos = all_repos
             .into_iter()
             .map(|repo| {
                 let repo_leases = leases_by_repo.remove(&repo).unwrap_or_default();
-                let slots = list_existing_slots(&self.config, &repo)
+                let repo_corrupt = corrupt_by_repo.remove(&repo).unwrap_or_default();
+                let existing: BTreeMap<NonZeroU32, PathBuf> =
+                    list_existing_slots(&self.config, &repo)
+                        .into_iter()
+                        .collect();
+                let slot_nums: BTreeSet<NonZeroU32> = existing
+                    .keys()
+                    .chain(repo_leases.keys())
+                    .chain(repo_corrupt.keys())
+                    .copied()
+                    .collect();
+                let slots = slot_nums
                     .into_iter()
-                    .map(|(slot, path)| {
+                    .map(|slot| {
                         let lease = repo_leases.get(&slot);
+                        let bad = repo_corrupt.get(&slot);
+                        let default_path = self
+                            .config
+                            .worktrees_dir()
+                            .join(&repo)
+                            .join(format!("slot-{slot}"));
+                        let (path, state, lease_error) = if let Some(corrupt) = bad {
+                            (
+                                existing.get(&slot).cloned().unwrap_or(default_path),
+                                WorkspaceState::Broken,
+                                Some(corrupt.error.clone()),
+                            )
+                        } else if let Some(path) = existing.get(&slot) {
+                            (
+                                path.clone(),
+                                workspace_state(path, StalePolicy::ReadOnly),
+                                None,
+                            )
+                        } else {
+                            (
+                                lease.map_or(default_path, |l| l.path.clone()),
+                                WorkspaceState::Broken,
+                                Some("slot directory missing".to_owned()),
+                            )
+                        };
                         SlotStatus {
                             slot,
                             workspace_name: PoolConfig::workspace_name(&repo, slot),
-                            state: workspace_state(&path, StalePolicy::ReadOnly),
                             path,
+                            state,
                             conversation_id: lease.map(|l| l.conversation_id.clone()),
                             claimed_at: lease.map(|l| l.claimed_at),
                             stale: lease.is_some_and(|l| self.is_stale(l, now_secs)),
+                            lease_error,
                         }
                     })
                     .collect();
@@ -644,13 +730,16 @@ impl WorkspacePool {
         PoolStatusReport {
             root: self.config.root().to_path_buf(),
             repos,
+            errors: scan.unindexed_errors,
         }
     }
 
-    /// Forget and remove excess clean, unleased (or stale) slots beyond `keep` per repo.
+    /// Forget and remove excess clean, unleased (or stale) slots beyond `keep` per repo,
+    /// as well as unleased broken slot directories missing `.jj`.
     ///
     /// # Errors
-    /// Returns [`PoolError::Io`] if locking or deleting a slot/lease fails.
+    /// Returns [`PoolError::NotCanonicalRepo`] for an invalid explicit `repo`,
+    /// or propagates lock, `jj workspace forget`, and filesystem errors.
     pub fn prune(&self, repo: Option<&RepoName>, keep: usize) -> Result<Vec<PathBuf>, PoolError> {
         self.prune_at(repo, keep, SystemTime::now())
     }
@@ -658,7 +747,8 @@ impl WorkspacePool {
     /// Deterministic variant of [`Self::prune`] accepting an explicit timestamp.
     ///
     /// # Errors
-    /// Returns [`PoolError::Io`] if locking or deleting a slot/lease fails.
+    /// Returns [`PoolError::NotCanonicalRepo`] for an invalid explicit `repo`,
+    /// or propagates lock, `jj workspace forget`, and filesystem errors.
     pub fn prune_at(
         &self,
         repo: Option<&RepoName>,
@@ -666,8 +756,17 @@ impl WorkspacePool {
         now: SystemTime,
     ) -> Result<Vec<PathBuf>, PoolError> {
         let now_secs = unix_secs(now);
-        let repos = repo.map_or_else(|| self.discover_repos(), |r| vec![r.clone()]);
+        let repos = if let Some(r) = repo {
+            let repo_dir = self.config.repo_dir(r);
+            if !is_canonical_jj_repo(&repo_dir) {
+                return Err(PoolError::NotCanonicalRepo(repo_dir));
+            }
+            vec![r.clone()]
+        } else {
+            self.discover_repos()
+        };
         let mut removed = Vec::new();
+        let mut first_err: Option<PoolError> = None;
 
         for rname in repos {
             let repo_dir = self.config.repo_dir(&rname);
@@ -675,51 +774,87 @@ impl WorkspacePool {
                 continue;
             }
             let lock = acquire_repo_lock(&self.config, &rname)?;
-            let leases = self.load_and_gc_leases(&rname, &lock);
-            let reclaimable = list_existing_slots(&self.config, &rname)
-                .into_iter()
-                .filter(|(slot, path)| {
-                    leases.get(slot).is_none_or(|l| self.is_stale(l, now_secs))
-                        && workspace_state(path, StalePolicy::ReadOnly) == WorkspaceState::Clean
-                });
-            for (slot, path) in reclaimable.skip(keep) {
-                let _ = run_jj(
-                    [
-                        "workspace",
-                        "forget",
-                        &PoolConfig::workspace_name(&rname, slot),
-                    ],
-                    &repo_dir,
-                );
-                if let Err(err) = fs::remove_file(self.config.lease_file(&rname, slot))
-                    && err.kind() != io::ErrorKind::NotFound
+            let (leases, corrupt_slots) = self.load_and_gc_leases(&rname, &lock)?;
+            let registered = registered_jj_workspaces(&repo_dir);
+            let existing = list_existing_slots(&self.config, &rname);
+            let mut targets = Vec::new();
+            let mut clean_candidates = Vec::new();
+            for (slot, path) in existing {
+                if corrupt_slots.contains(&slot) {
+                    continue;
+                }
+                if !path.join(".jj").exists() && !leases.contains_key(&slot) {
+                    targets.push((slot, path));
+                } else if leases.get(&slot).is_none_or(|l| self.is_stale(l, now_secs))
+                    && workspace_state(&path, StalePolicy::ReadOnly) == WorkspaceState::Clean
                 {
-                    return Err(err.into());
+                    clean_candidates.push((slot, path));
+                }
+            }
+            targets.extend(clean_candidates.into_iter().skip(keep));
+
+            for (slot, path) in targets {
+                let ws_name = PoolConfig::workspace_name(&rname, slot);
+                if registered.contains(&ws_name)
+                    && let Err(err) = run_jj_checked(&["workspace", "forget", &ws_name], &repo_dir)
+                {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
                 }
                 match fs::remove_dir_all(&path) {
                     Ok(()) => removed.push(path),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.into());
+                        }
+                        continue;
+                    }
+                }
+                if let Err(err) = fs::remove_file(self.config.lease_file(&rname, slot))
+                    && err.kind() != io::ErrorKind::NotFound
+                    && first_err.is_none()
+                {
+                    first_err = Some(err.into());
                 }
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(removed)
     }
 
-    fn load_and_gc_leases(&self, repo: &RepoName, _lock: &RepoLock) -> BTreeMap<NonZeroU32, Lease> {
+    fn load_and_gc_leases(
+        &self,
+        repo: &RepoName,
+        _lock: &RepoLock,
+    ) -> Result<(BTreeMap<NonZeroU32, Lease>, BTreeSet<NonZeroU32>), PoolError> {
+        let scan = self.scan_leases(Some(repo));
+        if let Some(msg) = scan.unindexed_errors.into_iter().next() {
+            return Err(io::Error::other(msg).into());
+        }
+        let corrupt_slots: BTreeSet<NonZeroU32> =
+            scan.corrupt.into_iter().map(|c| c.slot).collect();
         let mut map = BTreeMap::new();
-        for lease in self.leases(Some(repo)) {
+        for lease in scan.valid {
             if is_valid_slot_dir(&lease.path) {
                 map.insert(lease.slot, lease);
             } else {
                 let _ = fs::remove_file(self.config.lease_file(repo, lease.slot));
             }
         }
-        map
+        Ok((map, corrupt_slots))
     }
 
-    /// Check both configured `brain_dir` (`antigravity-cli/brain`) and sibling `antigravity/brain`
-    /// (Antigravity IDE) so active IDE sessions are not reclaimed as stale.
+    /// Check `brain_dir` (`antigravity-cli/brain`) and — only when `brain_dir` matches that
+    /// layout — sibling `antigravity/brain` (Antigravity IDE) so active IDE sessions are not
+    /// reclaimed as stale.
+    ///
+    /// Staleness is derived purely from `claimed_at` and transcript `mtime`, so a clean slot
+    /// idle longer than `stale_timeout` without transcript updates may be reclaimed.
     fn is_stale(&self, lease: &Lease, now_secs: u64) -> bool {
         let rel = ".system_generated/logs/transcript.jsonl";
         let conv = lease.conversation_id.as_str();
@@ -727,9 +862,15 @@ impl WorkspacePool {
         let sibling = self
             .config
             .brain_dir
-            .parent()
-            .and_then(Path::parent)
-            .map(|g| g.join("antigravity/brain").join(conv).join(rel));
+            .ends_with("antigravity-cli/brain")
+            .then(|| {
+                self.config
+                    .brain_dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|g| g.join("antigravity/brain").join(conv).join(rel))
+            })
+            .flatten();
         let latest = [primary, sibling]
             .into_iter()
             .flatten()
@@ -759,6 +900,10 @@ impl WorkspacePool {
         Ok(lease)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private internal helper with distinct typed parameters"
+    )]
     fn create_new_slot(
         &self,
         repo: &RepoName,
@@ -766,6 +911,7 @@ impl WorkspacePool {
         now_secs: u64,
         repo_dir: &Path,
         used: &BTreeSet<NonZeroU32>,
+        base_rev: &str,
         _lock: &RepoLock,
     ) -> Result<Lease, PoolError> {
         let registered = registered_jj_workspaces(repo_dir);
@@ -785,7 +931,6 @@ impl WorkspacePool {
             fs::create_dir_all(parent)?;
         }
 
-        let base = resolve_base_revset(repo_dir);
         run_jj_checked(
             &[
                 OsStr::new("workspace"),
@@ -794,7 +939,7 @@ impl WorkspacePool {
                 OsStr::new("--name"),
                 OsStr::new(&ws_name),
                 OsStr::new("-r"),
-                OsStr::new(base),
+                OsStr::new(base_rev),
             ],
             repo_dir,
         )?;
@@ -837,6 +982,129 @@ pub(crate) fn parse_slot_dir_name(name: &str) -> Option<NonZeroU32> {
     let rest = name.strip_prefix("slot-")?;
     (!rest.starts_with(['0', '+']))
         .then(|| rest.parse().ok())
+        .flatten()
+}
+
+fn list_lease_repo_dirs(leases_root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(leases_root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            errors.push(format!(
+                "failed to read leases dir {}: {err}",
+                leases_root.display()
+            ));
+            return Vec::new();
+        }
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) if e.path().is_dir() => dirs.push(e.path()),
+            Ok(_) => {}
+            Err(err) => errors.push(format!(
+                "failed to read leases entry under {}: {err}",
+                leases_root.display()
+            )),
+        }
+    }
+    dirs
+}
+
+fn parse_lease_file(
+    p: &Path,
+    dir_repo: Option<&RepoName>,
+    file_slot: Option<NonZeroU32>,
+) -> Result<Lease, String> {
+    let raw =
+        fs::read_to_string(p).map_err(|err| format!("unreadable lease {}: {err}", p.display()))?;
+    let lease: Lease = serde_json::from_str(&raw)
+        .map_err(|err| format!("corrupt lease {}: {err}", p.display()))?;
+    if let Some(expected_slot) = file_slot
+        && lease.slot != expected_slot
+    {
+        return Err(format!(
+            "lease {} slot mismatch: file={expected_slot} json={}",
+            p.display(),
+            lease.slot
+        ));
+    }
+    if let Some(expected_repo) = dir_repo
+        && &lease.repo != expected_repo
+    {
+        return Err(format!(
+            "lease {} repo mismatch: dir={expected_repo} json={}",
+            p.display(),
+            lease.repo
+        ));
+    }
+    Ok(lease)
+}
+
+fn scan_repo_leases_dir(dir: &Path, scan: &mut LeaseScan) {
+    let dir_repo = dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|s| RepoName::try_new(s).ok());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => {
+            scan.unindexed_errors.push(format!(
+                "failed to read repo leases dir {}: {err}",
+                dir.display()
+            ));
+            return;
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => {
+                let p = e.path();
+                if p.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|n| n.starts_with("slot-"))
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                {
+                    paths.push(p);
+                }
+            }
+            Err(err) => scan.unindexed_errors.push(format!(
+                "failed to read lease entry in {}: {err}",
+                dir.display()
+            )),
+        }
+    }
+    paths.sort();
+
+    for p in paths {
+        let file_slot = p
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(parse_lease_filename);
+        match parse_lease_file(&p, dir_repo.as_ref(), file_slot) {
+            Ok(lease) => scan.valid.push(lease),
+            Err(error) => {
+                if let (Some(r), Some(slot)) = (dir_repo.clone(), file_slot) {
+                    scan.corrupt.push(CorruptLease {
+                        repo: r,
+                        slot,
+                        error,
+                    });
+                } else {
+                    scan.unindexed_errors.push(error);
+                }
+            }
+        }
+    }
+}
+
+fn parse_lease_filename(name: &str) -> Option<NonZeroU32> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    ext.eq_ignore_ascii_case("json")
+        .then(|| parse_slot_dir_name(stem))
         .flatten()
 }
 
@@ -903,6 +1171,7 @@ pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<
         writer.write_all(b"\n")?;
         writer.flush()?;
     }
+    tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| {
         io::Error::new(
             e.error.kind(),
@@ -1085,11 +1354,9 @@ fn resolve_base_revset(repo_dir: &Path) -> &'static str {
 
 /// Resolve the base revision to sync onto, ignoring `trunk()` when it falls back to `root()`.
 fn resolve_sync_base(repo_dir: &Path) -> Option<SyncBase> {
-    let rev = resolve_base_revset(repo_dir);
-    if rev == "@" {
-        return None;
-    }
-    let commit_id = commit_id_for(repo_dir, rev)?;
+    let (rev, commit_id) = ["main@origin", "trunk()"]
+        .into_iter()
+        .find_map(|rev| commit_id_for(repo_dir, rev).map(|id| (rev, id)))?;
     let root_id = commit_id_for(repo_dir, "root()");
     (root_id.as_deref() != Some(commit_id.as_str())).then_some(SyncBase { rev, commit_id })
 }
@@ -1121,7 +1388,8 @@ fn sync_canonical(
     }
 }
 
-fn remove_result_symlinks(slot_path: &Path) {
+fn remove_result_symlinks(slot_path: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
     for entry in dir_entries(slot_path) {
         let name = entry.file_name();
         let is_result_name = name
@@ -1135,12 +1403,13 @@ fn remove_result_symlinks(slot_path: &Path) {
             && let Err(err) = fs::remove_file(&path)
             && err.kind() != io::ErrorKind::NotFound
         {
-            eprintln!(
-                "warning: failed to remove stale symlink {}: {err}",
+            warnings.push(format!(
+                "failed to remove stale symlink {}: {err}",
                 path.display()
-            );
+            ));
         }
     }
+    warnings
 }
 
 #[cfg(test)]
@@ -1258,7 +1527,7 @@ mod tests {
         symlink(&target_file, tmp.path().join("result-dev")).expect("symlink file");
         symlink(&target_file, tmp.path().join("other")).expect("symlink other");
 
-        remove_result_symlinks(tmp.path());
+        assert_eq!(remove_result_symlinks(tmp.path()), [] as [String; 0]);
 
         for removed in ["result", "result-1", "result-dev"] {
             assert!(
@@ -1274,7 +1543,10 @@ mod tests {
 
         let tmp_regular = TempDir::new().expect("tempdir regular");
         fs::write(tmp_regular.path().join("result"), "not a symlink").expect("write result");
-        remove_result_symlinks(tmp_regular.path());
+        assert_eq!(
+            remove_result_symlinks(tmp_regular.path()),
+            [] as [String; 0]
+        );
         assert!(tmp_regular.path().join("result").is_file());
     }
 }

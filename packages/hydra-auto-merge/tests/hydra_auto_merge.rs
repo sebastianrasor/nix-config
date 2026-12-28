@@ -799,4 +799,305 @@ fn repo_parsing_secret_redaction_and_short_sha() {
     assert!(!format!("{:?}", SecretString::from("ghs_super_secret")).contains("ghs_super_secret"));
     assert_eq!(short_sha("0123456789abcdef"), "0123456789ab");
     assert_eq!(short_sha("short"), "short");
+
+    for invalid in [
+        "owner:pass/repo",
+        "owner@host/repo",
+        "owner/repo?x=1",
+        "owner/repo#frag",
+        "owner/re\0po",
+    ] {
+        assert!(
+            invalid.parse::<Repo>().is_err(),
+            "expected err for {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn list_open_pulls_paginates_and_clears_etag_when_multipage() {
+    let mut gh = MockGitHub::new();
+    let (client, token) = (gh.client(), test_token());
+    let (sha1, sha2) = ("1".repeat(40), "2".repeat(40));
+    let p1 = gh
+        .server
+        .mock("GET", "/repos/owner/repo/pulls")
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("state".into(), "open".into()),
+            Matcher::UrlEncoded("base".into(), "main".into()),
+            Matcher::UrlEncoded("per_page".into(), "100".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_header("ETag", "\"page1-etag\"")
+        .with_header(
+            "Link",
+            "<https://api.github.com/repos/owner/repo/pulls?page=2>; title=\"a, b\"; rel=\"next\"",
+        )
+        .with_body(json!([pr_json(1, &sha1, false, 1)]).to_string())
+        .expect(1)
+        .create();
+    let p2 = gh
+        .server
+        .mock("GET", "/repos/owner/repo/pulls")
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("state".into(), "open".into()),
+            Matcher::UrlEncoded("base".into(), "main".into()),
+            Matcher::UrlEncoded("per_page".into(), "100".into()),
+            Matcher::UrlEncoded("page".into(), "2".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(json!([pr_json(2, &sha2, false, 1)]).to_string())
+        .expect(1)
+        .create();
+
+    let res = client
+        .list_open_pulls(&token, "main", None)
+        .expect("paginated pulls");
+    match res {
+        PullsPage::Modified { pulls, etag } => {
+            assert_eq!(pulls.len(), 2);
+            assert_eq!(etag, None, "multi-page list must not cache page-1 ETag");
+        }
+        PullsPage::NotModified => panic!("expected Modified"),
+    }
+    p1.assert();
+    p2.assert();
+}
+
+#[test]
+fn per_pr_error_does_not_starve_other_prs_and_panic_keeps_cache() {
+    let fx = GitRepoFixture::new();
+    let bad_sha = "e".repeat(40);
+    let good_sha = fx.commit("g.txt", "good\n", "good", Some(&fx.good_key));
+    fx.push_pr_ref(31, &good_sha);
+
+    let mut gh = MockGitHub::new();
+    let (pr_bad, pr_good) = (
+        pr_json(30, &bad_sha, false, 1),
+        pr_json(31, &good_sha, false, 1),
+    );
+    gh.mock_pulls("main", &json!([pr_bad, pr_good]), Some("\"etag-iso\""));
+    gh.server
+        .mock(
+            "GET",
+            format!("/repos/owner/repo/commits/{bad_sha}/status").as_str(),
+        )
+        .with_status(500)
+        .with_body("server error")
+        .create();
+    gh.mock_status(&good_sha, "success");
+    gh.mock_pull(31, &pr_good);
+    gh.mock_head_sha("main", &fx.base_sha);
+    let patch = gh.mock_patch(
+        &good_sha,
+        200,
+        &json!({ "object": { "sha": good_sha } }).to_string(),
+    );
+
+    let mut merger = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh.client(),
+        |req| fx.verify(req),
+    );
+    assert_eq!(
+        merger
+            .run_once(&test_token())
+            .expect("run_once isolates errors"),
+        1
+    );
+    patch.assert();
+
+    // Panic inside verifier must not drop `cached_pulls` while `pulls_etag` stays set.
+    fx.push_pr_ref(40, &good_sha);
+    let mut gh2 = MockGitHub::new();
+    let pr_panic = pr_json(40, &good_sha, false, 1);
+    let pulls_200 = gh2
+        .mock_pulls_builder("main", &json!([pr_panic]), Some("\"etag-panic\""))
+        .expect(1)
+        .create();
+    gh2.mock_status(&good_sha, "success");
+    gh2.mock_pull(40, &pr_panic);
+    gh2.mock_head_sha("main", &fx.base_sha);
+    let mut panic_once = true;
+    let mut merger2 = AutoMerger::new(
+        test_config(fx.tmp.path().to_path_buf()),
+        gh2.client(),
+        |req| {
+            if panic_once {
+                panic_once = false;
+                panic!("simulated verifier panic");
+            }
+            fx.verify(req)
+        },
+    );
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        merger2.run_once(&test_token())
+    }));
+    assert!(panicked.is_err());
+    pulls_200.assert();
+
+    gh2.reset();
+    let m304 = gh2
+        .server
+        .mock("GET", "/repos/owner/repo/pulls")
+        .match_query(Matcher::Any)
+        .match_header("if-none-match", "\"etag-panic\"")
+        .with_status(304)
+        .expect(1)
+        .create();
+    gh2.mock_status(&good_sha, "success");
+    gh2.mock_pull(40, &pr_panic);
+    gh2.mock_head_sha("main", &fx.base_sha);
+    let patch2 = gh2.mock_patch(
+        &good_sha,
+        200,
+        &json!({ "object": { "sha": good_sha } }).to_string(),
+    );
+    assert_eq!(
+        merger2
+            .run_once(&test_token())
+            .expect("recover after panic"),
+        1
+    );
+    m304.assert();
+    patch2.assert();
+}
+
+#[test]
+fn verifies_sha_format_and_truncates_error_body() {
+    let fx = GitRepoFixture::new();
+    let repo: Repo = "owner/repo".parse().expect("repo");
+    let token = test_token();
+    let bad_req = VerifyRequest {
+        repo: &repo,
+        pr_num: 1,
+        head_sha: "--not-a-sha",
+        main_sha: &fx.base_sha,
+        token: &token,
+    };
+    assert!(
+        verify_pr_commit(
+            &bad_req,
+            &fx.allowed_signers,
+            GitRemote::Url("file:///unused")
+        )
+        .is_err()
+    );
+
+    let mut gh = MockGitHub::new();
+    let client = gh.client();
+    let sha = "a".repeat(40);
+    let huge = "x".repeat(2048);
+    let m502 = gh
+        .server
+        .mock(
+            "GET",
+            format!("/repos/owner/repo/commits/{sha}/status").as_str(),
+        )
+        .match_query(Matcher::Any)
+        .with_status(502)
+        .with_body(&huge)
+        .expect(1)
+        .create();
+    let err = format!(
+        "{:#}",
+        client.commit_statuses(&token, &sha).expect_err("502")
+    );
+    assert!(err.contains("truncated"), "{err}");
+    assert!(err.len() < 1200, "body not capped: {}", err.len());
+    m502.assert();
+}
+
+#[test]
+fn handles_rate_limit_backoff_and_status_etag() {
+    let tmp = TempDir::new().expect("tempdir");
+    let token = test_token();
+    let sha = "a".repeat(40);
+    let mut gh = MockGitHub::new();
+    let m429 = gh
+        .server
+        .mock("GET", "/repos/owner/repo/pulls")
+        .match_query(Matcher::Any)
+        .with_status(429)
+        .with_header("Retry-After", "45")
+        .with_body("slow down")
+        .expect(1)
+        .create();
+    let mut cfg = test_config(tmp.path().to_path_buf());
+    cfg.once = false;
+    let mut merger = AutoMerger::new(cfg, gh.client(), noop_verify);
+    let mut slept = None;
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        merger.run_loop(
+            || Ok(Some(test_token())),
+            |d| {
+                slept = Some(d);
+                panic!("stop loop");
+            },
+        )
+    }));
+    assert!(stopped.is_err());
+    assert_eq!(slept, Some(Duration::from_secs(45)));
+    m429.assert();
+
+    // Verify /status ETag 304 caching avoids re-downloading unchanged statuses.
+    gh.reset();
+    let pr = pr_json(50, &sha, false, 1);
+    gh.mock_pulls("main", &json!([pr]), Some("\"pulls-etag\""));
+    let s200 = gh
+        .server
+        .mock(
+            "GET",
+            format!("/repos/owner/repo/commits/{sha}/status").as_str(),
+        )
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("per_page".into(), "100".into()),
+            Matcher::UrlEncoded("page".into(), "1".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_header("ETag", "\"status-etag-1\"")
+        .with_body(
+            json!({
+                "total_count": 1,
+                "statuses": [{ "context": "ci/hydra:required", "state": "pending" }],
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let mut merger3 = AutoMerger::new(
+        test_config(tmp.path().to_path_buf()),
+        gh.client(),
+        noop_verify,
+    );
+    assert_eq!(merger3.run_once(&token).expect("poll 1"), 0);
+    s200.assert();
+
+    gh.reset();
+    gh.server
+        .mock("GET", "/repos/owner/repo/pulls")
+        .match_query(Matcher::Any)
+        .match_header("if-none-match", "\"pulls-etag\"")
+        .with_status(304)
+        .expect(1)
+        .create();
+    let s304 = gh
+        .server
+        .mock(
+            "GET",
+            format!("/repos/owner/repo/commits/{sha}/status").as_str(),
+        )
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("per_page".into(), "100".into()),
+            Matcher::UrlEncoded("page".into(), "1".into()),
+        ]))
+        .match_header("if-none-match", "\"status-etag-1\"")
+        .with_status(304)
+        .expect(1)
+        .create();
+    assert_eq!(merger3.run_once(&token).expect("poll 2 uses 304"), 0);
+    s304.assert();
 }

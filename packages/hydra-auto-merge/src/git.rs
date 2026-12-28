@@ -2,8 +2,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
@@ -12,6 +15,10 @@ use clap::Args;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::github::Repo;
+
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// CLI configuration for fetching GitHub App installation tokens via `github-app-token`.
 #[derive(Debug, Clone, Args)]
@@ -51,7 +58,7 @@ impl GitHubAppConfig {
                 cmd.arg(flag).arg(v);
             }
         }
-        let stdout = run_checked(&mut cmd, "github-app-token")?;
+        let stdout = run_checked(&mut cmd, "github-app-token", SUBPROCESS_TIMEOUT)?;
         let token = stdout.trim();
         Ok((!token.is_empty()).then(|| SecretString::from(token)))
     }
@@ -98,10 +105,17 @@ pub fn short_sha(sha: &str) -> &str {
     &sha[..end]
 }
 
+/// Validate a Git object ID (40-char SHA-1 or 64-char SHA-256 hex).
+fn is_valid_git_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn git_cmd(repo_dir: Option<&Path>) -> Command {
     let mut cmd = Command::new("git");
     cmd.stdin(Stdio::null())
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     if let Some(dir) = repo_dir {
         cmd.arg("-C").arg(dir);
@@ -109,10 +123,50 @@ fn git_cmd(repo_dir: Option<&Path>) -> Command {
     cmd
 }
 
-fn run_checked(cmd: &mut Command, label: &str) -> Result<String> {
-    let output = cmd
-        .output()
+fn read_pipe_thread(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+fn run_with_timeout(cmd: &mut Command, label: &str, timeout: Duration) -> Result<Output> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("failed to spawn {label}"))?;
+    let stdout_handle = read_pipe_thread(child.stdout.take());
+    let stderr_handle = read_pipe_thread(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("failed waiting on {label}"))?
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{label} timed out after {}s", timeout.as_secs());
+        }
+        thread::sleep(WAIT_POLL_INTERVAL);
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_checked(cmd: &mut Command, label: &str, timeout: Duration) -> Result<String> {
+    let output = run_with_timeout(cmd, label, timeout)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -148,7 +202,7 @@ fn fetch_pr_head(repo_dir: &Path, req: &VerifyRequest<'_>, remote: GitRemote<'_>
         &remote_url,
         &format!("refs/pull/{}/head", req.pr_num),
     ]);
-    run_checked(&mut cmd, "git fetch")?;
+    run_checked(&mut cmd, "git fetch", FETCH_TIMEOUT)?;
     Ok(())
 }
 
@@ -174,6 +228,16 @@ pub fn verify_pr_commit(
     allowed_signers: impl AsRef<Path>,
     remote: GitRemote<'_>,
 ) -> Result<Option<SkipReason>> {
+    ensure!(
+        is_valid_git_sha(req.head_sha),
+        "invalid PR head SHA {:?}",
+        req.head_sha
+    );
+    ensure!(
+        is_valid_git_sha(req.main_sha),
+        "invalid base branch SHA {:?}",
+        req.main_sha
+    );
     let allowed_signers = allowed_signers.as_ref();
     let meta = fs::metadata(allowed_signers).with_context(|| {
         format!(
@@ -195,12 +259,14 @@ pub fn verify_pr_commit(
     run_checked(
         git_cmd(None).args(["init", "--bare", "-q"]).arg(&repo_dir),
         "git init",
+        SUBPROCESS_TIMEOUT,
     )?;
     fetch_pr_head(&repo_dir, req, remote)?;
 
     let fetched_sha = run_checked(
         git_cmd(Some(&repo_dir)).args(["rev-parse", "FETCH_HEAD"]),
         "git rev-parse",
+        SUBPROCESS_TIMEOUT,
     )?;
     if fetched_sha.trim() != req.head_sha {
         return Ok(Some(SkipReason::ShaMismatch));
@@ -211,6 +277,7 @@ pub fn verify_pr_commit(
     let raw_commit = run_checked(
         git_cmd(Some(&repo_dir)).args(["cat-file", "-p", req.head_sha]),
         "git cat-file",
+        SUBPROCESS_TIMEOUT,
     )?;
     match parse_commit_parents(&raw_commit).as_slice() {
         [parent] if *parent == req.main_sha => {}
@@ -220,12 +287,12 @@ pub fn verify_pr_commit(
 
     let mut signers_cfg = OsString::from("gpg.ssh.allowedSignersFile=");
     signers_cfg.push(allowed_signers);
-    let verify = git_cmd(Some(&repo_dir))
+    let mut verify_cmd = git_cmd(Some(&repo_dir));
+    verify_cmd
         .args(["-c", "gpg.format=ssh", "-c"])
         .arg(&signers_cfg)
-        .args(["verify-commit", req.head_sha])
-        .output()
-        .context("failed to spawn git verify-commit")?;
+        .args(["verify-commit", req.head_sha]);
+    let verify = run_with_timeout(&mut verify_cmd, "git verify-commit", SUBPROCESS_TIMEOUT)?;
     if !verify.status.success() {
         let stderr = String::from_utf8_lossy(&verify.stderr);
         tracing::debug!(

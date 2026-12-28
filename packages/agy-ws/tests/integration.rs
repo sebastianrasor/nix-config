@@ -868,3 +868,206 @@ fn cli_conv_env_default_override_no_fetch_and_sync() {
         "{skip_stdout}"
     );
 }
+
+#[test]
+fn corrupt_lease_blocks_double_lease_and_prune_and_shows_in_status() {
+    let fx = TestFixture::new();
+    let (r, now) = (repo("nix-config"), 1_700_000_000);
+    let l1 = fx
+        .pool
+        .claim_at(&r, &conv("conv-1"), at(now))
+        .expect("claim 1");
+    let lease_file = fx.pool.config().lease_file(&r, l1.slot);
+    fs::write(&lease_file, "{corrupt json").expect("corrupt lease file");
+
+    let status = fx.pool.status_at(at(now + 10));
+    let slot1 = &status
+        .repos
+        .get("nix-config")
+        .expect("nix-config repo in status")
+        .slots[0];
+    assert_eq!(slot1.state, agy_ws::pool::WorkspaceState::Broken);
+    assert!(slot1.lease_error.is_some());
+
+    let l2 = fx
+        .pool
+        .claim_at(&r, &conv("conv-2"), at(now + 10_000))
+        .expect("claim 2");
+    assert_eq!(
+        l2.slot.get(),
+        2,
+        "must never double-lease slot with corrupt lease"
+    );
+    assert!(lease_file.exists(), "corrupt lease file must not be GC'd");
+
+    fx.pool
+        .release(&r, &conv("conv-2"), ReleaseMode::IfClean)
+        .expect("release 2");
+    let pruned = fx
+        .pool
+        .prune_at(Some(&r), 0, at(now + 10_005))
+        .expect("prune");
+    assert_eq!(pruned, vec![l2.path]);
+    assert!(
+        l1.path.is_dir(),
+        "slot with corrupt lease must not be pruned"
+    );
+}
+
+#[test]
+fn prune_rejects_invalid_explicit_repo_and_removes_broken_slot_without_jj() {
+    let fx = TestFixture::new();
+    let bad = repo("esphome-configs");
+    let err = fx
+        .pool
+        .prune_at(Some(&bad), 0, at(1_700_000_000))
+        .expect_err("non-canonical explicit repo must error");
+    assert!(matches!(err, PoolError::NotCanonicalRepo(_)));
+
+    let r = repo("nix-config");
+    let broken_dir = fx.pool.config().worktrees_dir().join(&r).join("slot-1");
+    fs::create_dir_all(&broken_dir).expect("create broken slot dir without .jj");
+    let removed = fx
+        .pool
+        .prune_at(Some(&r), 2, at(1_700_000_000))
+        .expect("prune broken dir");
+    assert_eq!(removed, vec![broken_dir.clone()]);
+    assert!(!broken_dir.exists());
+}
+
+#[test]
+fn status_shows_orphan_lease_and_umbrella_session_stays_active_inside_slot() {
+    let fx = TestFixture::new();
+    let (r, now) = (repo("nix-config"), 1_700_000_000);
+    let l1 = fx
+        .pool
+        .claim_at(&r, &conv("conv-1"), at(now))
+        .expect("claim 1");
+
+    // Umbrella session with cwd inside a pooled slot must still guard canonical repo and auto-release on Stop.
+    let deny = fx.hook(&json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-1",
+        "cwd": l1.path,
+        "workspacePaths": [fx.root],
+        "toolCall": { "name": "edit_file", "args": { "Path": fx.repo_dir.join("README.md") } }
+    }));
+    assert!(matches!(deny, HookOutput::Deny { .. }));
+
+    // Delete slot dir without removing lease -> status surfaces orphan lease as Broken.
+    fs::remove_dir_all(&l1.path).expect("remove slot dir");
+    let status = fx.pool.status_at(at(now + 5));
+    let slot1 = &status
+        .repos
+        .get("nix-config")
+        .expect("nix-config repo in status")
+        .slots[0];
+    assert_eq!(slot1.state, agy_ws::pool::WorkspaceState::Broken);
+    assert_eq!(slot1.conversation_id, Some(conv("conv-1")));
+    assert!(slot1.lease_error.is_some());
+}
+
+#[test]
+fn hook_counts_checkpoints_past_invalid_utf8_and_accepts_snake_case_fields() {
+    let fx = TestFixture::new();
+    let transcript = fx.home.join("mixed.jsonl");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"{\"type\":\"USER_MESSAGE\",\"bad\":\"");
+    bytes.extend_from_slice(&[0xff, 0xfe]);
+    bytes.extend_from_slice(b"\"}\n{\"type\":\"CHECKPOINT\"}\n");
+    fs::write(&transcript, bytes).expect("write mixed transcript");
+
+    let event = json!({
+        "hook_event_name": "SessionStart",
+        "conversation_id": "conv-snake",
+        "invocation_num": 0,
+        "cwd": fx.root,
+        "workspace_paths": [fx.root],
+        "transcript_path": transcript,
+    });
+    assert!(matches!(
+        fx.hook(&event),
+        HookOutput::InjectSystemMessage(_)
+    ));
+    let pre = json!({
+        "hook_event_name": "PreInvocation",
+        "conversation_id": "conv-snake",
+        "invocation_num": 0,
+        "cwd": fx.root,
+        "workspace_paths": [fx.root],
+        "transcript_path": transcript,
+    });
+    assert_eq!(fx.hook(&pre), HookOutput::Empty);
+
+    let mut bytes2 = fs::read(&transcript).expect("read mixed");
+    bytes2.extend_from_slice(b"{\"type\":\"CHECKPOINT\"}\n");
+    fs::write(&transcript, bytes2).expect("append checkpoint");
+    assert!(matches!(fx.hook(&pre), HookOutput::InjectSystemMessage(_)));
+}
+
+#[test]
+fn release_propagates_non_not_found_unlink_error_and_broken_error_mentions_broken() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = TestFixture::new();
+    let (r, now) = (repo("nix-config"), 1_700_000_000);
+    let l1 = fx
+        .pool
+        .claim_at(&r, &conv("conv-1"), at(now))
+        .expect("claim 1");
+
+    // Corrupt `.jj/repo` while keeping `.jj` present so `is_valid_slot_dir` is true
+    // and `workspace_state` returns `WorkspaceState::Broken`.
+    let jj_repo = l1.path.join(".jj/repo");
+    let orig_repo = fs::read(&jj_repo).expect("read .jj/repo");
+    fs::write(&jj_repo, "/nonexistent/jj-repo").expect("corrupt .jj/repo");
+    let broken_err = fx
+        .pool
+        .release(&r, &conv("conv-1"), ReleaseMode::IfClean)
+        .expect_err("broken workspace must refuse IfClean release");
+    fs::write(&jj_repo, orig_repo).expect("restore .jj/repo");
+    assert!(
+        matches!(
+            broken_err,
+            PoolError::DirtyWorkspace {
+                state: agy_ws::pool::WorkspaceState::Broken,
+                ..
+            }
+        ),
+        "expected DirtyWorkspace(Broken), got {broken_err:?}"
+    );
+    let broken_msg = broken_err.to_string();
+    assert!(
+        broken_msg.contains("broken") && broken_msg.contains("update-stale"),
+        "unexpected broken error message: {broken_msg}"
+    );
+
+    // Making the repo lease directory read-only forces `remove_file` to fail with EACCES
+    // when running unprivileged (root bypasses directory write bits).
+    let lease_file = fx.pool.config().lease_file(&r, l1.slot);
+    let orig_json = fs::read(&lease_file).expect("read lease");
+    let repo_lease_dir = lease_file.parent().expect("parent");
+    let saved_mode = fs::metadata(repo_lease_dir).expect("meta").permissions();
+    fs::set_permissions(repo_lease_dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+    let release_res = fx.pool.release(&r, &conv("conv-1"), ReleaseMode::IfClean);
+    fs::set_permissions(repo_lease_dir, saved_mode).expect("restore perms");
+    assert_eq!(
+        fs::read(&lease_file).expect("lease still readable"),
+        orig_json
+    );
+    if is_non_root() {
+        assert!(
+            matches!(release_res, Err(PoolError::Io(_))),
+            "got {release_res:?}"
+        );
+    }
+}
+
+fn is_non_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.trim() != "0")
+}

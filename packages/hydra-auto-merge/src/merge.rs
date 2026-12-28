@@ -5,11 +5,20 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 use secrecy::SecretString;
 
 use crate::git::{SkipReason, VerifyRequest, short_sha};
-use crate::github::{CommitStatus, FastForwardOutcome, GitHubClient, PullSummary, PullsPage};
+use crate::github::{
+    CommitStatus, FastForwardOutcome, GitHubClient, MAX_BACKOFF, PullSummary, PullsPage,
+    RateLimited, StatusesPage,
+};
+
+struct CachedStatus {
+    sha: String,
+    etag: String,
+    statuses: Vec<CommitStatus>,
+}
 
 /// Current credential/watch phase used to log state transitions once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -30,25 +39,31 @@ pub struct MergeConfig {
     pub once: bool,
 }
 
-/// Stateful poll loop orchestrator for fast-forwarding signed single-commit PRs.
-pub struct AutoMerger<V> {
+struct MergerState<V> {
     config: MergeConfig,
     client: GitHubClient,
     verifier: V,
-    cached_pulls: Vec<PullSummary>,
     pulls_etag: Option<String>,
     skipped: BTreeMap<u64, (String, SkipReason)>,
+    status_cache: BTreeMap<u64, CachedStatus>,
     phase: WatchPhase,
+    consecutive_failures: u32,
+}
+
+/// Stateful poll loop orchestrator for fast-forwarding signed single-commit PRs.
+pub struct AutoMerger<V> {
+    cached_pulls: Vec<PullSummary>,
+    state: MergerState<V>,
 }
 
 impl<V> fmt::Debug for AutoMerger<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AutoMerger")
-            .field("config", &self.config)
-            .field("client", &self.client)
-            .field("pulls_etag", &self.pulls_etag)
-            .field("skipped", &self.skipped)
-            .field("phase", &self.phase)
+            .field("config", &self.state.config)
+            .field("client", &self.state.client)
+            .field("pulls_etag", &self.state.pulls_etag)
+            .field("skipped", &self.state.skipped)
+            .field("phase", &self.state.phase)
             .finish_non_exhaustive()
     }
 }
@@ -60,60 +75,212 @@ where
     #[must_use]
     pub const fn new(config: MergeConfig, client: GitHubClient, verifier: V) -> Self {
         Self {
-            config,
-            client,
-            verifier,
             cached_pulls: Vec::new(),
-            pulls_etag: None,
-            skipped: BTreeMap::new(),
-            phase: WatchPhase::Initial,
+            state: MergerState {
+                config,
+                client,
+                verifier,
+                pulls_etag: None,
+                skipped: BTreeMap::new(),
+                status_cache: BTreeMap::new(),
+                phase: WatchPhase::Initial,
+                consecutive_failures: 0,
+            },
         }
     }
 
     #[must_use]
     pub fn pulls_etag(&self) -> Option<&str> {
-        self.pulls_etag.as_deref()
+        self.state.pulls_etag.as_deref()
     }
 
     #[must_use]
     pub fn skip_reason(&self, pr_num: u64) -> Option<(&str, &SkipReason)> {
-        self.skipped
+        self.state
+            .skipped
             .get(&pr_num)
             .map(|(sha, reason)| (sha.as_str(), reason))
     }
 
     #[must_use]
     pub const fn phase(&self) -> WatchPhase {
-        self.phase
+        self.state.phase
     }
 
     /// Execute one poll cycle. Returns the number of PRs fast-forwarded.
     ///
+    /// Individual PR processing errors are logged and isolated so one failing PR
+    /// does not block the remaining open PRs.
+    ///
     /// # Errors
-    /// Returns an error on GitHub API failures (other than HTTP 422 on PATCH) or verifier errors.
+    /// Returns an error if listing open pull requests fails.
     pub fn run_once(&mut self, token: &SecretString) -> Result<usize> {
-        if let PullsPage::Modified { pulls, etag } =
-            self.client
-                .list_open_pulls(token, &self.config.base, self.pulls_etag.as_deref())?
-        {
-            let open_nums: BTreeSet<u64> = pulls.iter().map(|pr| pr.number).collect();
-            self.cached_pulls = pulls;
-            self.pulls_etag = etag;
-            self.skipped.retain(|num, _| open_nums.contains(num));
-        }
-
-        let pulls = std::mem::take(&mut self.cached_pulls);
-        let res = pulls.iter().try_fold(0usize, |merged, pr| {
-            Ok(merged + usize::from(self.process_pull(token, pr)?))
-        });
-        self.cached_pulls = pulls;
-        res
+        let (merged, _) = self.run_once_inner(token)?;
+        Ok(merged)
     }
 
+    fn run_once_inner(&mut self, token: &SecretString) -> Result<(usize, Option<Error>)> {
+        if let PullsPage::Modified { pulls, etag } = self.state.client.list_open_pulls(
+            token,
+            &self.state.config.base,
+            self.state.pulls_etag.as_deref(),
+        )? {
+            let open_nums: BTreeSet<u64> = pulls.iter().map(|pr| pr.number).collect();
+            self.cached_pulls = pulls;
+            self.state.pulls_etag = etag;
+            self.state.skipped.retain(|num, _| open_nums.contains(num));
+            self.state
+                .status_cache
+                .retain(|num, _| open_nums.contains(num));
+        }
+
+        let mut merged = 0usize;
+        let mut first_err: Option<Error> = None;
+        for pr in &self.cached_pulls {
+            match self.state.process_pull(token, pr) {
+                Ok(did_merge) => merged += usize::from(did_merge),
+                Err(err) => {
+                    let rate_limited = err.downcast_ref::<RateLimited>().is_some();
+                    tracing::error!(
+                        pr = pr.number,
+                        sha = short_sha(&pr.head.sha),
+                        error = %format_args!("{err:#}"),
+                        "failed to process PR"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    if rate_limited {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((merged, first_err))
+    }
+
+    fn poll_step(
+        &mut self,
+        fetch_token: impl FnOnce() -> Result<Option<SecretString>>,
+    ) -> (Result<()>, Option<Error>) {
+        let token = match fetch_token() {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                if self.state.phase != WatchPhase::WaitingForCreds {
+                    tracing::info!(
+                        dir = %self.state.config.github_app_dir.display(),
+                        "waiting for GitHub App credentials"
+                    );
+                    self.state.phase = WatchPhase::WaitingForCreds;
+                }
+                return (Ok(()), None);
+            }
+            Err(err) => return (Err(err), None),
+        };
+        if self.state.phase != WatchPhase::Watching {
+            tracing::info!(
+                repo = %self.state.client.repo(),
+                base = %self.state.config.base,
+                interval_secs = self.state.config.poll_interval.as_secs(),
+                "watching repository"
+            );
+            self.state.phase = WatchPhase::Watching;
+        }
+        match self.run_once_inner(&token) {
+            Ok((_merged, Some(pr_err))) if self.state.config.once => (Err(pr_err), None),
+            Ok((_merged, pr_err)) => (Ok(()), pr_err),
+            Err(err) => (Err(err), None),
+        }
+    }
+
+    /// Run the continuous (or `--once`) polling loop.
+    ///
+    /// # Errors
+    /// Returns an error when `config.once` is `true` and the poll iteration fails.
+    pub fn run_loop(
+        &mut self,
+        mut fetch_token: impl FnMut() -> Result<Option<SecretString>>,
+        mut sleep: impl FnMut(Duration),
+    ) -> Result<()> {
+        loop {
+            let (result, pr_err) = self.poll_step(&mut fetch_token);
+            if self.state.config.once {
+                return result;
+            }
+            let delay = match (&result, pr_err.as_ref()) {
+                (Err(err), _) => {
+                    tracing::error!(error = %format_args!("{err:#}"), "poll error");
+                    self.state.consecutive_failures =
+                        self.state.consecutive_failures.saturating_add(1);
+                    backoff_delay(
+                        self.state.config.poll_interval,
+                        self.state.consecutive_failures,
+                        Some(err),
+                    )
+                }
+                (Ok(()), Some(err)) => {
+                    self.state.consecutive_failures =
+                        self.state.consecutive_failures.saturating_add(1);
+                    backoff_delay(
+                        self.state.config.poll_interval,
+                        self.state.consecutive_failures,
+                        Some(err),
+                    )
+                }
+                (Ok(()), None) => {
+                    self.state.consecutive_failures = 0;
+                    self.state.config.poll_interval
+                }
+            };
+            sleep(delay);
+        }
+    }
+}
+
+impl<V> MergerState<V>
+where
+    V: FnMut(&VerifyRequest<'_>) -> Result<Option<SkipReason>>,
+{
     fn is_skipped(&self, pr_num: u64, sha: &str, pred: impl FnOnce(&SkipReason) -> bool) -> bool {
         self.skipped
             .get(&pr_num)
             .is_some_and(|(skip_sha, reason)| skip_sha == sha && pred(reason))
+    }
+
+    fn fetch_statuses(&mut self, token: &SecretString, pr_num: u64, sha: &str) -> Result<bool> {
+        let cached_etag = self
+            .status_cache
+            .get(&pr_num)
+            .filter(|entry| entry.sha == sha)
+            .map(|entry| entry.etag.as_str());
+        match self
+            .client
+            .commit_statuses_cached(token, sha, cached_etag)?
+        {
+            StatusesPage::NotModified => Ok(self
+                .status_cache
+                .get(&pr_num)
+                .filter(|entry| entry.sha == sha)
+                .is_some_and(|entry| {
+                    has_required_success(&entry.statuses, &self.config.required_context)
+                })),
+            StatusesPage::Modified { statuses, etag } => {
+                let ok = has_required_success(&statuses, &self.config.required_context);
+                if let Some(etag) = etag {
+                    self.status_cache.insert(
+                        pr_num,
+                        CachedStatus {
+                            sha: sha.to_owned(),
+                            etag,
+                            statuses,
+                        },
+                    );
+                } else {
+                    self.status_cache.remove(&pr_num);
+                }
+                Ok(ok)
+            }
+        }
     }
 
     fn process_pull(&mut self, token: &SecretString, pr: &PullSummary) -> Result<bool> {
@@ -124,8 +291,7 @@ where
             return Ok(false);
         }
 
-        let statuses = self.client.commit_statuses(token, sha)?;
-        if !has_required_success(&statuses, &self.config.required_context) {
+        if !self.fetch_statuses(token, pr_num, sha)? {
             return Ok(false);
         }
 
@@ -182,6 +348,7 @@ where
             FastForwardOutcome::Updated => {
                 tracing::info!(repo = %self.client.repo(), base = %self.config.base, sha = short_sha(sha), pr = pr_num, "fast-forwarded PR");
                 self.skipped.remove(&pr_num);
+                self.status_cache.remove(&pr_num);
                 Ok(true)
             }
             FastForwardOutcome::Rejected(detail) => {
@@ -190,49 +357,14 @@ where
             }
         }
     }
+}
 
-    fn poll_step(
-        &mut self,
-        fetch_token: impl FnOnce() -> Result<Option<SecretString>>,
-    ) -> Result<()> {
-        if let Some(token) = fetch_token()? {
-            if self.phase != WatchPhase::Watching {
-                tracing::info!(
-                    repo = %self.client.repo(),
-                    base = %self.config.base,
-                    interval_secs = self.config.poll_interval.as_secs(),
-                    "watching repository"
-                );
-                self.phase = WatchPhase::Watching;
-            }
-            let _merged = self.run_once(&token)?;
-        } else if self.phase != WatchPhase::WaitingForCreds {
-            tracing::info!(dir = %self.config.github_app_dir.display(), "waiting for GitHub App credentials");
-            self.phase = WatchPhase::WaitingForCreds;
-        }
-        Ok(())
+fn backoff_delay(base: Duration, failures: u32, err: Option<&Error>) -> Duration {
+    if let Some(rl) = err.and_then(|e| e.downcast_ref::<RateLimited>()) {
+        return rl.retry_after.max(base).min(MAX_BACKOFF);
     }
-
-    /// Run the continuous (or `--once`) polling loop.
-    ///
-    /// # Errors
-    /// Returns an error when `config.once` is `true` and the poll iteration fails.
-    pub fn run_loop(
-        &mut self,
-        mut fetch_token: impl FnMut() -> Result<Option<SecretString>>,
-        mut sleep: impl FnMut(Duration),
-    ) -> Result<()> {
-        loop {
-            let result = self.poll_step(&mut fetch_token);
-            if self.config.once {
-                return result;
-            }
-            if let Err(err) = result {
-                tracing::error!(error = %format_args!("{err:#}"), "poll error");
-            }
-            sleep(self.config.poll_interval);
-        }
-    }
+    let exp = failures.saturating_sub(1).min(4);
+    base.saturating_mul(1u32 << exp).min(MAX_BACKOFF)
 }
 
 fn has_required_success(statuses: &[CommitStatus], required_context: &str) -> bool {

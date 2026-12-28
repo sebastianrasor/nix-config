@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
-use std::fs;
-use std::io::{self, Cursor, ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::env;
+use std::fs::{self, Permissions};
+use std::io::{self, BufRead, Cursor, ErrorKind, Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,10 +17,13 @@ use pem::Pem;
 use pkcs8::PrivateKeyInfo;
 use serde_json::json;
 use tempfile::TempDir;
+use url::Url;
 
 use super::{
-    AppConfig, CachePolicy, Cli, Commands, CommonArgs, CredentialAction, DEFAULT_API_BASE,
-    JwtClaims, MISSING_CREDENTIALS_MSG, RunEnv, TokenArgs, default_cache_path, expand_tilde, run,
+    AppConfig, CacheDirPolicy, CachePolicy, Cli, Commands, CommonArgs, CredentialAction,
+    DEFAULT_API_BASE, JwtClaims, MISSING_CREDENTIALS_MSG, RunEnv, TokenArgs, TokenRecord,
+    default_cache_path, ensure_private_dir, expand_tilde, open_lock_file, read_cached_token, run,
+    run_git_credential, validate_api_base, write_cached_token,
 };
 
 struct TestKeys {
@@ -54,12 +58,16 @@ impl Write for FailingWriter {
     }
 }
 
+fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
 fn runtime(now: Timestamp) -> RunEnv {
     RunEnv {
         home: None,
         config_home: None,
         runtime_dir: None,
-        uid: 1000,
+        uid: current_uid(),
         now,
     }
 }
@@ -145,7 +153,9 @@ fn make_jwt_supports_pkcs8_and_pkcs1() {
             installation_id: 67890,
             private_key_path: key_path,
             cache_path: tmp.path().join("unused.json"),
-            api_base: DEFAULT_API_BASE.into(),
+            cache_dir_policy: CacheDirPolicy::RequirePrivate,
+            uid: current_uid(),
+            api_base: Url::parse(DEFAULT_API_BASE).expect("default API URL"),
         };
         assert_eq!(
             verify_jwt(&cfg.make_jwt(now).expect("sign JWT")),
@@ -165,6 +175,7 @@ fn make_jwt_supports_pkcs8_and_pkcs1() {
 )]
 fn token_exchange_caching_permissions_and_refresh() {
     let tmp = TempDir::new().expect("create temp dir");
+    fs::set_permissions(tmp.path(), Permissions::from_mode(0o700)).expect("chmod 0700 tmp");
     let key_path = tmp.path().join("pkcs8.pem");
     fs::write(&key_path, &KEYS.pkcs8).expect("write PKCS#8 private key");
     let (cache, lock) = (
@@ -214,7 +225,9 @@ fn token_exchange_caching_permissions_and_refresh() {
         installation_id: 67890,
         private_key_path: key_path,
         cache_path: cache.clone(),
-        api_base: server.url(),
+        cache_dir_policy: CacheDirPolicy::RequirePrivate,
+        uid: current_uid(),
+        api_base: Url::parse(&server.url()).expect("mockito URL"),
     };
     let tok = |policy, secs| cfg.get_token(policy, at(secs)).expect("fetch token");
 
@@ -440,7 +453,7 @@ fn resolve_config_precedence_xdg_tilde_and_no_home() {
         cfg.cache_path,
         default_cache_path("file-app", 67890, Some(tmp.path()), 4242)
     );
-    assert_eq!(cfg.api_base, DEFAULT_API_BASE);
+    assert_eq!(cfg.api_base.as_str(), "https://api.github.com/");
     let name = cfg
         .cache_path
         .file_name()
@@ -497,4 +510,236 @@ fn resolve_config_precedence_xdg_tilde_and_no_home() {
         ),
         ("explicit-app", 99999, key.as_path())
     );
+}
+
+struct FailingReader;
+
+impl Read for FailingReader {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(ErrorKind::BrokenPipe, "stdin read failed"))
+    }
+}
+
+impl BufRead for FailingReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        Err(io::Error::new(ErrorKind::BrokenPipe, "stdin read failed"))
+    }
+
+    fn consume(&mut self, _: usize) {}
+}
+
+#[test]
+fn default_cache_path_uses_private_user_dir_and_rejects_unsafe_paths() {
+    let uid = current_uid();
+    let fallback = default_cache_path("12345", 67890, None, uid);
+    let expected_dir = env::temp_dir().join(format!("github-app-token-{uid}"));
+    assert_eq!(fallback.parent(), Some(expected_dir.as_path()));
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let real_dir = tmp.path().join("real");
+    fs::create_dir(&real_dir).expect("create real dir");
+    fs::set_permissions(&real_dir, Permissions::from_mode(0o700)).expect("chmod 0700");
+    ensure_private_dir(&real_dir, uid).expect("valid 0700 dir");
+    assert!(ensure_private_dir(&real_dir, uid.wrapping_add(1)).is_err());
+
+    let dir_link = tmp.path().join("dir-link");
+    symlink(&real_dir, &dir_link).expect("symlink dir");
+    assert!(ensure_private_dir(&dir_link, uid).is_err());
+
+    let bad_dir = tmp.path().join("bad-dir");
+    fs::create_dir(&bad_dir).expect("create bad dir");
+    fs::set_permissions(&bad_dir, Permissions::from_mode(0o755)).expect("chmod 0755");
+    assert!(ensure_private_dir(&bad_dir, uid).is_err());
+
+    let target = tmp.path().join("target.txt");
+    fs::write(&target, "secret").expect("write target");
+    fs::set_permissions(&target, Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let symlink_cache = real_dir.join("cache-link.json");
+    symlink(&target, &symlink_cache).expect("symlink cache");
+    assert!(read_cached_token(&symlink_cache, uid, Timestamp::now()).is_err());
+
+    let symlink_lock = real_dir.join("cache-lock.json");
+    symlink(&target, symlink_lock.with_added_extension("lock")).expect("symlink lock");
+    assert!(open_lock_file(&symlink_lock, CacheDirPolicy::RequirePrivate, uid).is_err());
+
+    let open_cache = real_dir.join("open.json");
+    fs::write(&open_cache, "{}").expect("write open cache");
+    fs::set_permissions(&open_cache, Permissions::from_mode(0o644)).expect("chmod 0644");
+    assert!(read_cached_token(&open_cache, uid, Timestamp::now()).is_err());
+
+    let open_lock = real_dir.join("open-lock.json");
+    fs::write(open_lock.with_added_extension("lock"), "").expect("write open lock");
+    fs::set_permissions(
+        open_lock.with_added_extension("lock"),
+        Permissions::from_mode(0o644),
+    )
+    .expect("chmod 0644");
+    assert!(open_lock_file(&open_lock, CacheDirPolicy::RequirePrivate, uid).is_err());
+
+    let foreign_cache = real_dir.join("foreign.json");
+    fs::write(&foreign_cache, "{}").expect("write foreign cache");
+    fs::set_permissions(&foreign_cache, Permissions::from_mode(0o600)).expect("chmod 0600");
+    assert!(read_cached_token(&foreign_cache, uid.wrapping_add(1), Timestamp::now()).is_err());
+}
+
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "keep mockito server alive until requests complete"
+)]
+fn http_error_preserves_bounded_body_and_rejects_newline_token() {
+    let tmp = TempDir::new().expect("create temp dir");
+    fs::set_permissions(tmp.path(), Permissions::from_mode(0o700)).expect("chmod 0700 tmp");
+    let key_path = tmp.path().join("pkcs8.pem");
+    fs::write(&key_path, &KEYS.pkcs8).expect("write PKCS#8 private key");
+    let now = Timestamp::from_second(1_700_000_000).expect("timestamp");
+    let exp = Timestamp::from_second(now.as_second() + 3600)
+        .expect("expiry")
+        .to_string();
+
+    let mut server = Server::new();
+    let long_body = format!("{{\"message\":\"{}\"}}", "x".repeat(2048));
+    let m401 = server
+        .mock("POST", "/app/installations/67890/access_tokens")
+        .with_status(401)
+        .with_body(&long_body)
+        .expect(1)
+        .create();
+    let cfg = AppConfig {
+        app_id: "12345".into(),
+        installation_id: 67890,
+        private_key_path: key_path,
+        cache_path: tmp.path().join("cache.json"),
+        cache_dir_policy: CacheDirPolicy::RequirePrivate,
+        uid: current_uid(),
+        api_base: Url::parse(&server.url()).expect("mockito URL"),
+    };
+    let err = format!(
+        "{:#}",
+        cfg.get_token(CachePolicy::ForceRefresh, now)
+            .expect_err("401 must fail")
+    );
+    assert!(err.contains("HTTP 401"), "{err}");
+    assert!(err.contains("truncated"), "{err}");
+    assert!(err.len() < 1200, "error body not bounded: {}", err.len());
+    m401.assert();
+
+    let bad_tok = server
+        .mock("POST", "/app/installations/67890/access_tokens")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(json!({"token": "ghs_bad\ninjected=1", "expires_at": exp}).to_string())
+        .expect(1)
+        .create();
+    let err = format!(
+        "{:#}",
+        cfg.get_token(CachePolicy::ForceRefresh, now)
+            .expect_err("newline token must fail")
+    );
+    assert!(err.contains("newline"), "{err}");
+    bad_tok.assert();
+
+    let bad_record = TokenRecord {
+        token: "ghs_bad\r".into(),
+        expires_at: Timestamp::from_second(now.as_second() + 3600).expect("expiry"),
+    };
+    assert!(
+        write_cached_token(
+            &cfg.cache_path,
+            CacheDirPolicy::RequirePrivate,
+            current_uid(),
+            &bad_record
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn resolve_handles_whitespace_ids_missing_explicit_key_and_permissions() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let cfg_dir = write_cfg_files(&tmp.path().join("cfg"), "file-app", "11111", b"dummy");
+    let rt = runtime(Timestamp::from_second(1_700_000_000).expect("timestamp"));
+
+    let resolved = AppConfig::resolve(
+        &CommonArgs {
+            config_dir: Some(cfg_dir.clone()),
+            app_id: Some("   \t ".into()),
+            installation_id: Some("  ".into()),
+            ..CommonArgs::default()
+        },
+        &rt,
+    )
+    .expect("whitespace explicit IDs fall back to files")
+    .expect("config present");
+    assert_eq!(
+        (resolved.app_id.as_str(), resolved.installation_id),
+        ("file-app", 11111)
+    );
+
+    let missing_key = AppConfig::resolve(
+        &CommonArgs {
+            config_dir: Some(cfg_dir.clone()),
+            private_key: Some(tmp.path().join("does-not-exist.pem")),
+            ..CommonArgs::default()
+        },
+        &rt,
+    );
+    assert!(
+        missing_key.is_err(),
+        "missing explicit --private-key must error, got {missing_key:?}"
+    );
+
+    if current_uid() != 0 {
+        let app_id_path = cfg_dir.join("app-id");
+        fs::set_permissions(&app_id_path, Permissions::from_mode(0o000)).expect("chmod 0000");
+        let perm_err = AppConfig::resolve(
+            &CommonArgs {
+                config_dir: Some(cfg_dir),
+                ..CommonArgs::default()
+            },
+            &rt,
+        );
+        fs::set_permissions(&app_id_path, Permissions::from_mode(0o600)).expect("restore 0600");
+        assert!(perm_err.is_err(), "unreadable app-id must error");
+    }
+}
+
+#[test]
+fn validates_api_base_and_propagates_credential_stdin_error() {
+    assert!(validate_api_base("https://api.github.com").is_ok());
+    assert!(validate_api_base("https://ghe.example.com/api/v3").is_ok());
+    assert!(validate_api_base("http://127.0.0.1:8080").is_ok());
+    assert!(validate_api_base("http://localhost:8080").is_ok());
+    assert!(validate_api_base("http://[::1]:8080").is_ok());
+    for bad in [
+        "http://api.github.com",
+        "ftp://api.github.com",
+        "https://api.github.com?x=1",
+        "https://api.github.com#frag",
+        "not-a-url",
+    ] {
+        assert!(validate_api_base(bad).is_err(), "expected error for {bad}");
+    }
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let cache = tmp.path().join("cache.json");
+    fs::write(&cache, "{}").expect("write cache");
+    fs::set_permissions(&cache, Permissions::from_mode(0o600)).expect("chmod 0600");
+    let args = CommonArgs {
+        config_dir: Some(write_cfg_files(
+            &tmp.path().join("cfg"),
+            "12345",
+            "67890",
+            b"dummy",
+        )),
+        cache_file: Some(cache.clone()),
+        ..CommonArgs::default()
+    };
+    let rt = runtime(Timestamp::now());
+    let mut out = Vec::new();
+    let err = run_git_credential(CredentialAction::Erase, &args, &rt, FailingReader, &mut out)
+        .expect_err("stdin error must abort erase");
+    assert!(format!("{err:#}").contains("stdin"), "{err:#}");
+    assert!(cache.exists(), "cache must not be erased on stdin error");
 }

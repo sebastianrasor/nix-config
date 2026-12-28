@@ -472,6 +472,7 @@ dependencies = [
  "shellexpand",
  "tempfile",
  "ureq",
+ "url",
 ]
 
 [[package]]

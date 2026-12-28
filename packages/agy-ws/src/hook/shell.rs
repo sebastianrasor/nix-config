@@ -34,21 +34,35 @@ const GIT_MUTATING_CMDS: &[&str] = &[
     "add",
     "am",
     "apply",
+    "branch",
     "checkout",
     "cherry-pick",
     "clean",
     "commit",
+    "config",
+    "fetch",
+    "filter-branch",
+    "gc",
+    "init",
     "merge",
     "mv",
+    "notes",
+    "prune",
     "pull",
     "push",
     "rebase",
+    "repack",
+    "replace",
     "reset",
     "restore",
     "revert",
     "rm",
     "stash",
+    "submodule",
     "switch",
+    "tag",
+    "update-ref",
+    "worktree",
 ];
 
 const JJ_DIR_OPTS: OptSpec<'_> = OptSpec {
@@ -70,7 +84,12 @@ const GIT_DIR_OPTS: OptSpec<'_> = OptSpec {
     short: &["-C"],
 };
 const GIT_SKIP_OPTS: OptSpec<'_> = OptSpec {
-    long: &["--namespace", "--super-prefix", "--config-env"],
+    long: &[
+        "--attr-source",
+        "--config-env",
+        "--namespace",
+        "--super-prefix",
+    ],
     short: &["-c"],
 };
 const ENV_CHDIR_OPTS: OptSpec<'_> = OptSpec {
@@ -80,6 +99,18 @@ const ENV_CHDIR_OPTS: OptSpec<'_> = OptSpec {
 const ENV_UNSET_OPTS: OptSpec<'_> = OptSpec {
     long: &["--unset"],
     short: &["-u"],
+};
+const ENV_SPLIT_OPTS: OptSpec<'_> = OptSpec {
+    long: &["--split-string"],
+    short: &["-S"],
+};
+const ENV_ARGV0_OPTS: OptSpec<'_> = OptSpec {
+    long: &["--argv0"],
+    short: &["-a"],
+};
+const EXEC_OPTS: OptSpec<'_> = OptSpec {
+    long: &[],
+    short: &["-a"],
 };
 const NICE_OPTS: OptSpec<'_> = OptSpec {
     long: &["--adjustment"],
@@ -184,6 +215,15 @@ impl Checker<'_> {
         while i < bytes.len() {
             match bytes[i] {
                 b'\\' => i += 2,
+                b'#' if !in_double
+                    && (i == 0
+                        || bytes[i - 1].is_ascii_whitespace()
+                        || matches!(bytes[i - 1], b';' | b'&' | b'|' | b'(' | b')')) =>
+                {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
                 b'\'' if !in_double => {
                     i += 1;
                     while i < bytes.len() && bytes[i] != b'\'' {
@@ -242,7 +282,15 @@ impl Checker<'_> {
                 if let [only] = pipeline.seq.as_slice() {
                     self.walk_command(only, dir)?;
                 } else {
+                    let mut piped_scripts: Vec<String> = Vec::new();
                     for cmd in &pipeline.seq {
+                        if self.is_shell_stage(cmd, dir) {
+                            for script in &piped_scripts {
+                                self.nested().walk_str(script, dir)?;
+                            }
+                        } else {
+                            self.collect_stdin_scripts(cmd, dir, &mut piped_scripts)?;
+                        }
                         // Pipeline stages run in subshells, so `cd` does not escape.
                         self.walk_command(cmd, &mut dir.clone())?;
                     }
@@ -587,83 +635,262 @@ impl Checker<'_> {
         ControlFlow::Continue(())
     }
 
-    fn walk_simple(&self, simple: &SimpleCommand, cur_dir: &mut PathBuf) -> Verdict {
-        let mut tokens = Vec::new();
-        let push_item = |tokens: &mut Vec<ParsedWord>,
-                         in_prefix: bool,
-                         item: &CommandPrefixOrSuffixItem|
-         -> Verdict {
-            match item {
-                CommandPrefixOrSuffixItem::IoRedirect(r) => self.walk_redirect(r, cur_dir),
-                CommandPrefixOrSuffixItem::ProcessSubstitution(_, sub) => {
-                    self.walk_scoped(&sub.list, cur_dir)
-                }
-                CommandPrefixOrSuffixItem::Word(w) => {
-                    tokens.push(self.parse_word(w, cur_dir)?);
-                    ControlFlow::Continue(())
-                }
-                CommandPrefixOrSuffixItem::AssignmentWord(assign, w) => {
-                    self.inspect_value(&assign.value, cur_dir)?;
-                    if !in_prefix {
-                        tokens.push(self.parse_word(w, cur_dir)?);
+    fn collect_redirect_stdin(
+        &self,
+        redir: &IoRedirect,
+        cur_dir: &Path,
+        out: &mut Vec<String>,
+    ) -> Verdict {
+        match redir {
+            IoRedirect::HereDocument(_, doc) => out.push(doc.doc.value.clone()),
+            IoRedirect::HereString(_, w) => {
+                let parsed = self.parse_word(w, cur_dir)?;
+                out.push(parsed.text);
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn collect_stdin_scripts(
+        &self,
+        cmd: &Command,
+        cur_dir: &Path,
+        out: &mut Vec<String>,
+    ) -> Verdict {
+        match cmd {
+            Command::Simple(simple) => {
+                for item in simple
+                    .prefix
+                    .iter()
+                    .flat_map(|p| &p.0)
+                    .chain(simple.suffix.iter().flat_map(|s| &s.0))
+                {
+                    if let CommandPrefixOrSuffixItem::IoRedirect(r) = item {
+                        self.collect_redirect_stdin(r, cur_dir, out)?;
                     }
-                    ControlFlow::Continue(())
                 }
             }
+            Command::Compound(_, Some(RedirectList(items))) => {
+                for r in items {
+                    self.collect_redirect_stdin(r, cur_dir, out)?;
+                }
+            }
+            Command::Compound(_, None) | Command::Function(_) => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn is_shell_stage(&self, cmd: &Command, cur_dir: &Path) -> bool {
+        let Command::Simple(simple) = cmd else {
+            return false;
         };
+        let mut tokens = Vec::new();
+        if let Some(word) = &simple.word_or_name {
+            let Ok(parsed) = self.parse_word_text_only(word) else {
+                return false;
+            };
+            tokens.push(parsed);
+        }
+        for item in simple.suffix.iter().flat_map(|s| &s.0) {
+            if let CommandPrefixOrSuffixItem::Word(w) = item
+                && let Ok(parsed) = self.parse_word_text_only(w)
+            {
+                tokens.push(parsed);
+            }
+        }
+        let wrapped = strip_command_wrappers(&tokens, cur_dir, self.home, None, None);
+        wrapped
+            .rest
+            .first()
+            .is_some_and(|w| is_shell_binary(prog_basename(&w.text)))
+    }
+
+    fn parse_word_text_only(&self, word: &Word) -> Result<ParsedWord, ()> {
+        let mut parsed = ParsedWord::default();
+        if let Ok(pieces) = word::parse(&word.value, self.options) {
+            for item in &pieces {
+                match &item.piece {
+                    WordPiece::Text(s)
+                    | WordPiece::SingleQuotedText(s)
+                    | WordPiece::AnsiCQuotedText(s) => parsed.text.push_str(s),
+                    WordPiece::EscapeSequence(s) => {
+                        parsed.text.push_str(s.strip_prefix('\\').unwrap_or(s));
+                    }
+                    WordPiece::TildeExpansion(TildeExpr::Home) => parsed.text.push('~'),
+                    _ => return Err(()),
+                }
+            }
+        } else {
+            parsed.text.push_str(&word.value);
+        }
+        Ok(parsed)
+    }
+
+    fn check_git_invocation(
+        &self,
+        rest: &[ParsedWord],
+        seg_dir: &Path,
+        git_dir_env: Option<&str>,
+        git_work_tree_env: Option<&str>,
+    ) -> Verdict {
+        let (target, pos) =
+            scan_vcs_command(rest, seg_dir, self.home, GIT_DIR_OPTS, GIT_SKIP_OPTS, 1);
+        if pos.first().is_some_and(|s| GIT_MUTATING_CMDS.contains(s)) {
+            let both_env = git_dir_env.is_some() && git_work_tree_env.is_some();
+            let candidates = (!both_env).then_some(target.clone()).into_iter().chain(
+                [git_dir_env, git_work_tree_env]
+                    .into_iter()
+                    .flatten()
+                    .map(|p| resolve_path_from(p, &target, self.home)),
+            );
+            for candidate in candidates {
+                if let Some(reason) = (self.check_access)(&candidate) {
+                    return ControlFlow::Break(reason);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn walk_simple(&self, simple: &SimpleCommand, cur_dir: &mut PathBuf) -> Verdict {
+        let mut tokens = Vec::new();
+        let mut prefix_git_dir = None;
+        let mut prefix_git_work_tree = None;
+        let mut stdin_scripts = Vec::new();
         for item in simple.prefix.iter().flat_map(|p| &p.0) {
-            push_item(&mut tokens, true, item)?;
+            self.collect_simple_item(
+                item,
+                true,
+                cur_dir,
+                &mut tokens,
+                &mut prefix_git_dir,
+                &mut prefix_git_work_tree,
+                &mut stdin_scripts,
+            )?;
         }
         if let Some(word) = &simple.word_or_name {
             tokens.push(self.parse_word(word, cur_dir)?);
         }
         for item in simple.suffix.iter().flat_map(|s| &s.0) {
-            push_item(&mut tokens, false, item)?;
+            self.collect_simple_item(
+                item,
+                false,
+                cur_dir,
+                &mut tokens,
+                &mut prefix_git_dir,
+                &mut prefix_git_work_tree,
+                &mut stdin_scripts,
+            )?;
         }
 
-        let (seg_dir, rest) = strip_command_wrappers(&tokens, cur_dir, self.home);
-        let Some(first) = rest.first() else {
+        let wrapped = strip_command_wrappers(
+            &tokens,
+            cur_dir,
+            self.home,
+            prefix_git_dir.as_deref(),
+            prefix_git_work_tree.as_deref(),
+        );
+        for split_script in wrapped.split_scripts {
+            self.nested().walk_str(split_script, &wrapped.dir)?;
+        }
+        let git_dir_env = wrapped.git_dir;
+        let git_work_tree_env = wrapped.git_work_tree;
+        let Some(first) = wrapped.rest.first() else {
             return ControlFlow::Continue(());
         };
+        let rest = wrapped.rest;
+        let seg_dir = wrapped.dir;
         let prog = prog_basename(&first.text);
         match prog {
-            "cd" => {
-                match rest.get(1) {
-                    None => *cur_dir = self.home.to_path_buf(),
-                    Some(dest)
-                        if !dest.has_expansion
-                            && !dest.text.starts_with('-')
-                            && !dest.text.contains(['*', '?', '[']) =>
-                    {
-                        *cur_dir = resolve_path_from(&dest.text, &seg_dir, self.home);
+            "cd" | "pushd" => {
+                if let Some(dest) = parse_chdir_dest(prog, rest) {
+                    match dest {
+                        ChdirDest::Home => *cur_dir = self.home.to_path_buf(),
+                        ChdirDest::Path(raw) => {
+                            *cur_dir = resolve_path_from(raw, &seg_dir, self.home);
+                        }
                     }
-                    _ => {}
                 }
                 ControlFlow::Continue(())
             }
-            "sh" | "bash" | "zsh" | "dash" => extract_shell_c_script(rest)
-                .map_or(ControlFlow::Continue(()), |inner| {
-                    self.nested().walk_str(inner, &seg_dir)
-                }),
-            "jj" | "git" => {
-                let (target, mutating) = if prog == "jj" {
-                    let (t, pos) =
-                        scan_vcs_command(rest, &seg_dir, self.home, JJ_DIR_OPTS, JJ_SKIP_OPTS, 3);
-                    (t, !is_jj_readonly(&pos))
-                } else {
-                    let (t, pos) =
-                        scan_vcs_command(rest, &seg_dir, self.home, GIT_DIR_OPTS, GIT_SKIP_OPTS, 1);
-                    (
-                        t,
-                        pos.first().is_some_and(|s| GIT_MUTATING_CMDS.contains(s)),
-                    )
-                };
-                if mutating && let Some(reason) = (self.check_access)(&target) {
+            "eval" => {
+                let mut args = rest.iter().skip(1).peekable();
+                if args.peek().is_some_and(|w| w.text == "--") {
+                    args.next();
+                }
+                let script = args.map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                if !script.is_empty() {
+                    self.nested().walk_str(&script, &seg_dir)?;
+                }
+                ControlFlow::Continue(())
+            }
+            "sh" | "bash" | "zsh" | "dash" => {
+                if let Some(inner) = extract_shell_c_script(rest) {
+                    self.nested().walk_str(inner, &seg_dir)?;
+                }
+                for script in &stdin_scripts {
+                    self.nested().walk_str(script, &seg_dir)?;
+                }
+                ControlFlow::Continue(())
+            }
+            "jj" => {
+                let (target, pos) =
+                    scan_vcs_command(rest, &seg_dir, self.home, JJ_DIR_OPTS, JJ_SKIP_OPTS, 3);
+                if !is_jj_readonly(&pos)
+                    && let Some(reason) = (self.check_access)(&target)
+                {
                     return ControlFlow::Break(reason);
                 }
                 ControlFlow::Continue(())
             }
+            "git" => self.check_git_invocation(rest, &seg_dir, git_dir_env, git_work_tree_env),
             _ => ControlFlow::Continue(()),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal accumulator helper for simple command items"
+    )]
+    fn collect_simple_item(
+        &self,
+        item: &CommandPrefixOrSuffixItem,
+        in_prefix: bool,
+        cur_dir: &Path,
+        tokens: &mut Vec<ParsedWord>,
+        prefix_git_dir: &mut Option<String>,
+        prefix_git_work_tree: &mut Option<String>,
+        stdin_scripts: &mut Vec<String>,
+    ) -> Verdict {
+        match item {
+            CommandPrefixOrSuffixItem::IoRedirect(r) => {
+                self.collect_redirect_stdin(r, cur_dir, stdin_scripts)?;
+                self.walk_redirect(r, cur_dir)
+            }
+            CommandPrefixOrSuffixItem::ProcessSubstitution(_, sub) => {
+                self.walk_scoped(&sub.list, cur_dir)
+            }
+            CommandPrefixOrSuffixItem::Word(w) => {
+                tokens.push(self.parse_word(w, cur_dir)?);
+                ControlFlow::Continue(())
+            }
+            CommandPrefixOrSuffixItem::AssignmentWord(assign, w) => {
+                self.inspect_value(&assign.value, cur_dir)?;
+                let parsed = self.parse_word(w, cur_dir)?;
+                if in_prefix {
+                    if let Some((name, val)) = parsed.text.split_once('=') {
+                        match name {
+                            "GIT_DIR" => *prefix_git_dir = Some(val.to_owned()),
+                            "GIT_WORK_TREE" => *prefix_git_work_tree = Some(val.to_owned()),
+                            _ => {}
+                        }
+                    }
+                } else {
+                    tokens.push(parsed);
+                }
+                ControlFlow::Continue(())
+            }
         }
     }
 }
@@ -720,26 +947,77 @@ fn prog_basename(tok: &str) -> &str {
         .unwrap_or(tok)
 }
 
-fn is_env_assignment(tok: &str) -> bool {
-    tok.split_once('=').is_some_and(|(name, _)| {
-        let mut bytes = name.bytes();
-        bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
+fn is_shell_binary(prog: &str) -> bool {
+    matches!(prog, "sh" | "bash" | "zsh" | "dash")
+}
+
+enum ChdirDest<'a> {
+    Home,
+    Path(&'a str),
+}
+
+fn parse_chdir_dest<'a>(prog: &str, rest: &'a [ParsedWord]) -> Option<ChdirDest<'a>> {
+    let mut i = 1;
+    while i < rest.len() {
+        let tok = rest[i].text.as_str();
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        if tok == "-" || !tok.starts_with('-') {
+            break;
+        }
+        if prog == "pushd" && tok[1..].contains('n') {
+            return None;
+        }
+        if tok[1..]
+            .bytes()
+            .all(|b| matches!(b, b'P' | b'L' | b'e' | b'@'))
+        {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    match rest.get(i) {
+        None if prog == "cd" => Some(ChdirDest::Home),
+        Some(dest)
+            if !dest.has_expansion && dest.text != "-" && !dest.text.contains(['*', '?', '[']) =>
+        {
+            Some(ChdirDest::Path(&dest.text))
+        }
+        _ => None,
+    }
+}
+
+struct WrapperResult<'a> {
+    dir: PathBuf,
+    rest: &'a [ParsedWord],
+    split_scripts: Vec<&'a str>,
+    git_dir: Option<&'a str>,
+    git_work_tree: Option<&'a str>,
 }
 
 fn strip_command_wrappers<'a>(
     tokens: &'a [ParsedWord],
     cur_dir: &Path,
     home: &Path,
-) -> (PathBuf, &'a [ParsedWord]) {
+    init_git_dir: Option<&'a str>,
+    init_git_work_tree: Option<&'a str>,
+) -> WrapperResult<'a> {
     let mut dir = cur_dir.to_path_buf();
+    let mut split_scripts = Vec::new();
+    let mut git_dir = init_git_dir;
+    let mut git_work_tree = init_git_work_tree;
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].text.as_str();
-        if is_env_assignment(tok) {
+        if let Some((name, val)) = split_env_assignment(tok) {
+            match name {
+                "GIT_DIR" => git_dir = Some(val),
+                "GIT_WORK_TREE" => git_work_tree = Some(val),
+                _ => {}
+            }
             i += 1;
             continue;
         }
@@ -755,9 +1033,26 @@ fn strip_command_wrappers<'a>(
                 if let Some((d, next)) = ENV_CHDIR_OPTS.match_at(tokens, i) {
                     dir = resolve_path_from(d, &dir, home);
                     i = next;
-                } else if let Some((_, next)) = ENV_UNSET_OPTS.match_at(tokens, i) {
+                } else if let Some((name, next)) = ENV_UNSET_OPTS.match_at(tokens, i) {
+                    match name {
+                        "GIT_DIR" => git_dir = None,
+                        "GIT_WORK_TREE" => git_work_tree = None,
+                        _ => {}
+                    }
                     i = next;
-                } else if arg.starts_with('-') || is_env_assignment(arg) {
+                } else if let Some((script, next)) = ENV_SPLIT_OPTS.match_at(tokens, i) {
+                    split_scripts.push(script);
+                    i = next;
+                } else if let Some((_, next)) = ENV_ARGV0_OPTS.match_at(tokens, i) {
+                    i = next;
+                } else if let Some((name, val)) = split_env_assignment(arg) {
+                    match name {
+                        "GIT_DIR" => git_dir = Some(val),
+                        "GIT_WORK_TREE" => git_work_tree = Some(val),
+                        _ => {}
+                    }
+                    i += 1;
+                } else if arg.starts_with('-') {
                     i += 1;
                 } else {
                     break;
@@ -766,7 +1061,8 @@ fn strip_command_wrappers<'a>(
             continue;
         }
         let (opts, skip_duration) = match prog {
-            "command" | "exec" | "nohup" => (OptSpec::EMPTY, false),
+            "command" | "nohup" => (OptSpec::EMPTY, false),
+            "exec" => (EXEC_OPTS, false),
             "nice" => (NICE_OPTS, false),
             "timeout" => (TIMEOUT_OPTS, true),
             _ => break,
@@ -783,7 +1079,23 @@ fn strip_command_wrappers<'a>(
             i += 1; // Skip duration argument.
         }
     }
-    (dir, &tokens[i..])
+    WrapperResult {
+        dir,
+        rest: &tokens[i..],
+        split_scripts,
+        git_dir,
+        git_work_tree,
+    }
+}
+
+fn split_env_assignment(tok: &str) -> Option<(&str, &str)> {
+    let (name, val) = tok.split_once('=')?;
+    let mut bytes = name.bytes();
+    (bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some((name, val))
 }
 
 fn scan_vcs_command<'a>(
@@ -807,7 +1119,7 @@ fn scan_vcs_command<'a>(
                 continue;
             }
             if let Some((d, next)) = dir_opts.match_at(tokens, i) {
-                target = resolve_path_from(d, cur_dir, home);
+                target = resolve_path_from(d, &target, home);
                 i = next;
                 continue;
             }
@@ -940,5 +1252,94 @@ mod tests {
             deny_canonical("case x in x)\ncd /ws/repo\n;;\nesac\njj new", "/ws/slot-1").is_some()
         );
         assert!(deny_canonical("if true; then :; fi; jj st", "/ws/repo").is_none());
+    }
+
+    #[test]
+    fn blocks_all_eight_audited_shell_bypasses() {
+        // 1. Expanded GIT_MUTATING_CMDS and --attr-source.
+        for sub in [
+            "branch -D main",
+            "tag v1",
+            "config core.bare true",
+            "fetch origin",
+            "update-ref refs/heads/main HEAD",
+            "worktree add /tmp/x",
+            "gc",
+            "prune",
+            "repack",
+            "notes add -m x",
+            "replace a b",
+            "submodule update",
+            "filter-branch",
+            "init",
+        ] {
+            let cmd = format!("git -C /ws/repo {sub}");
+            assert!(
+                deny_canonical(&cmd, "/ws/slot-1").is_some(),
+                "expected deny for {cmd}"
+            );
+        }
+        assert!(
+            deny_canonical("git --attr-source HEAD commit -m x", "/ws/repo").is_some(),
+            "--attr-source must be skipped as an option with argument"
+        );
+
+        // 2. Chained -C resolves relative to previous -C target.
+        assert!(deny_canonical("git -C /ws -C repo commit -m x", "/tmp").is_some());
+        assert!(deny_canonical("jj -R /ws -R repo new", "/tmp").is_some());
+
+        // 3. GIT_DIR and GIT_WORK_TREE environment overrides.
+        assert!(deny_canonical("GIT_DIR=/ws/repo/.git git commit -m x", "/ws/slot-1").is_some());
+        assert!(deny_canonical("GIT_WORK_TREE=/ws/repo git checkout -- .", "/ws/slot-1").is_some());
+        assert!(
+            deny_canonical("env GIT_DIR=/ws/repo/.git git commit -m x", "/ws/slot-1").is_some()
+        );
+        assert!(
+            deny_canonical(
+                "GIT_DIR=/ws/slot-1/.git GIT_WORK_TREE=/ws/slot-1 git commit -m x",
+                "/ws/repo"
+            )
+            .is_none()
+        );
+        assert!(
+            deny_canonical(
+                "GIT_DIR=/ws/repo/.git env -u GIT_DIR git commit -m x",
+                "/ws/slot-1"
+            )
+            .is_none()
+        );
+
+        // 4. cd -P / -L / -- and pushd (while respecting pushd -n).
+        assert!(deny_canonical("cd -P /ws/repo && jj new", "/ws/slot-1").is_some());
+        assert!(deny_canonical("cd -L -- /ws/repo && jj new", "/ws/slot-1").is_some());
+        assert!(deny_canonical("pushd /ws/repo && jj new", "/ws/slot-1").is_some());
+        assert!(deny_canonical("pushd -n /ws/repo && jj new", "/ws/slot-1").is_none());
+
+        // 5. env -S / -a and exec -a.
+        assert!(deny_canonical("env -S 'jj -R /ws/repo new'", "/ws/slot-1").is_some());
+        assert!(deny_canonical("env -a mygit git -C /ws/repo commit -m x", "/ws/slot-1").is_some());
+        assert!(
+            deny_canonical("exec -a mygit git -C /ws/repo commit -m x", "/ws/slot-1").is_some()
+        );
+
+        // 6. `#` comments containing apostrophes inside unparsed fallback scanner.
+        assert!(
+            deny_canonical(
+                "if [[ ; then\n# don't break quote tracking\necho $(cd /ws/repo && jj new)",
+                "/ws/slot-1"
+            )
+            .is_some()
+        );
+
+        // 7. Quoted/unquoted heredocs directly on shells and piped into shells.
+        assert!(deny_canonical("bash <<'EOF'\ncd /ws/repo && jj new\nEOF", "/ws/slot-1").is_some());
+        assert!(
+            deny_canonical("cat <<'EOF' | sh\ncd /ws/repo && jj new\nEOF", "/ws/slot-1").is_some()
+        );
+        assert!(deny_canonical("bash <<< 'cd /ws/repo && jj new'", "/ws/slot-1").is_some());
+
+        // 8. eval.
+        assert!(deny_canonical("eval 'cd /ws/repo && jj new'", "/ws/slot-1").is_some());
+        assert!(deny_canonical("eval -- cd /ws/repo '&&' jj new", "/ws/slot-1").is_some());
     }
 }
