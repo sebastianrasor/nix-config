@@ -804,3 +804,104 @@ fn verdict_coercion_and_config_guards() {
         ConfigError::InvalidDurationOrder { .. }
     ));
 }
+
+#[tokio::test]
+async fn agy_project_env_parsing_and_flag_propagation() {
+    let mut env = HashMap::from([("HA_BASE_URL".to_owned(), "https://ha.invalid".to_owned())]);
+    assert_eq!(MonitorConfig::from_env_map(&env).unwrap().agy_project, None);
+
+    env.insert("AGY_PROJECT".to_owned(), "  workspace  ".to_owned());
+    let cfg = MonitorConfig::from_env_map(&env).unwrap();
+    assert_eq!(cfg.agy_project.as_deref(), Some("workspace"));
+
+    for empty in ["", "   "] {
+        env.insert("AGY_PROJECT".to_owned(), empty.to_owned());
+        assert_eq!(MonitorConfig::from_env_map(&env).unwrap().agy_project, None);
+    }
+
+    let tmp = tempdir().unwrap();
+    let seen_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_cmds);
+    let make_runner = |cmds: Arc<Mutex<Vec<Vec<String>>>>| {
+        FnRunner(move |cmd: &[String], _cwd: &Path, _timeout: Duration| {
+            cmds.lock().unwrap().push(cmd.to_vec());
+            let stdout = if cmd.iter().any(|a| a == "--json-schema") {
+                ok_envelope("proj_ok")
+            } else {
+                json!({"status": "SUCCESS", "conversation_id": "cur-1", "response": "ok"})
+                    .to_string()
+            };
+            Ok(CommandOutput {
+                returncode: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        })
+    };
+
+    let mut cfg_with_project =
+        MonitorConfig::with_defaults(Url::parse("https://ha.invalid").unwrap(), tmp.path());
+    cfg_with_project.agy_project = Some("workspace".to_owned());
+    let inv_proj =
+        Tier2Investigator::from_config(&cfg_with_project).with_runner(make_runner(seen_clone));
+
+    let tier1 = Tier1Verdict {
+        action: Tier1Action::Escalate,
+        reason: "Check".to_owned(),
+        note: "Test".to_owned(),
+        entities_of_interest: vec![],
+        raw_content: String::new(),
+    };
+    inv_proj
+        .investigate_escalation(&[], "snap", &tier1, &[])
+        .await
+        .unwrap();
+    inv_proj.run_deep_audit("excerpt", &[], None).await.unwrap();
+    inv_proj
+        .run_baseline_review(
+            "# Baseline",
+            &["- `a`: b".to_owned()],
+            None,
+            "gemini-4-neon-low",
+        )
+        .await
+        .unwrap();
+
+    {
+        let cmds = seen_cmds.lock().unwrap();
+        assert_eq!(cmds.len(), 3);
+        for cmd in cmds.iter() {
+            let p_idx = cmd.iter().position(|a| a == "--project").unwrap();
+            assert_eq!(cmd[p_idx + 1], "workspace");
+        }
+    }
+
+    let no_proj_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cfg_no_project =
+        MonitorConfig::with_defaults(Url::parse("https://ha.invalid").unwrap(), tmp.path());
+    let inv_default = Tier2Investigator::from_config(&cfg_no_project)
+        .with_runner(make_runner(Arc::clone(&no_proj_cmds)));
+    inv_default
+        .investigate_escalation(&[], "snap", &tier1, &[])
+        .await
+        .unwrap();
+    inv_default
+        .run_deep_audit("excerpt", &[], None)
+        .await
+        .unwrap();
+    inv_default
+        .run_baseline_review(
+            "# Baseline",
+            &["- `a`: b".to_owned()],
+            None,
+            "gemini-4-neon-low",
+        )
+        .await
+        .unwrap();
+
+    let default_cmds = no_proj_cmds.lock().unwrap();
+    assert_eq!(default_cmds.len(), 3);
+    for cmd in default_cmds.iter() {
+        assert!(!cmd.iter().any(|a| a == "--project"));
+    }
+}

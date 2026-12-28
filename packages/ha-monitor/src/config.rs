@@ -25,6 +25,7 @@ const KNOWN_ENV_KEYS: &[&str] = &[
     "AUDIT_MODEL",
     "CURATOR_MODEL",
     "AGY_BIN",
+    "AGY_PROJECT",
     "EPISODE_QUIET_SECONDS",
     "EPISODE_MAX_SECONDS",
     "URGENT_FLUSH_SECONDS",
@@ -77,6 +78,7 @@ struct RawEnvConfig {
     audit_model: Option<String>,
     curator_model: Option<String>,
     agy_bin: Option<PathBuf>,
+    agy_project: Option<String>,
     episode_quiet_seconds: Option<f64>,
     episode_max_seconds: Option<f64>,
     urgent_flush_seconds: Option<f64>,
@@ -104,6 +106,7 @@ pub struct MonitorConfig {
     pub audit_model: String,
     pub curator_model: String,
     pub agy_bin: PathBuf,
+    pub agy_project: Option<String>,
     pub episode_quiet: Duration,
     pub episode_max: Duration,
     pub urgent_flush: Duration,
@@ -235,6 +238,7 @@ impl MonitorConfig {
             audit_model: "gemini-4-neon-high".to_owned(),
             curator_model: "gemini-4-neon-low".to_owned(),
             agy_bin: PathBuf::from("agy"),
+            agy_project: None,
             episode_quiet: Duration::from_secs(15),
             episode_max: Duration::from_secs(45),
             urgent_flush: Duration::from_secs(3),
@@ -324,6 +328,7 @@ impl MonitorConfig {
         cfg.audit_model = raw.audit_model.unwrap_or(cfg.audit_model);
         cfg.curator_model = raw.curator_model.unwrap_or(cfg.curator_model);
         cfg.agy_bin = raw.agy_bin.unwrap_or(cfg.agy_bin);
+        cfg.agy_project = raw.agy_project;
         cfg.journal_max_rows = validate_positive_count(
             "JOURNAL_MAX_ROWS",
             raw.journal_max_rows.unwrap_or(cfg.journal_max_rows),

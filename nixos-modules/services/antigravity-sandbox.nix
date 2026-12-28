@@ -235,6 +235,9 @@ let
     AUDIT_TIMEOUT_SECONDS = toString cfg.haMonitor.auditTimeoutSeconds;
     CURATOR_MODEL = cfg.haMonitor.curatorModel;
     AGY_BIN = lib.getExe' pkgs.antigravity-cli "agy";
+  }
+  // lib.optionalAttrs (cfg.haMonitor.agyProject != null) {
+    AGY_PROJECT = cfg.haMonitor.agyProject;
   };
 
   mcpConfigFile = pkgs.writeText "mcp_config.json" (
@@ -702,6 +705,12 @@ in
         type = lib.types.attrsOf lib.types.anything;
         default = { };
         description = "Optional overrides written to monitor-rules.json for filter deadbands, watchdog thresholds, and household entity rules.";
+      };
+
+      agyProject = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional local Antigravity project ID or name passed via --project for ha-monitor conversations (defaults to CLI Project when null).";
       };
     };
   };

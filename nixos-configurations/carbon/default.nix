@@ -49,6 +49,7 @@
         enable = true;
         haBaseUrl = "https://homeassistant.ts.${constants.domain}";
         llamaUrl = "http://${config.sebastianrasor.antigravity-sandbox.hostAddress}:${toString config.sebastianrasor.llama-cpp.port}";
+        agyProject = "workspace";
       };
       mem = 8192;
       nix = {

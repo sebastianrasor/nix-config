@@ -442,6 +442,27 @@ impl AlertManager {
     }
 
     #[must_use]
+    pub fn curator_conversation_project(&self) -> String {
+        match self.inner.store.get_meta("curator_conversation_project") {
+            Ok(opt) => opt.unwrap_or_default(),
+            Err(err) => {
+                warn!(error = %err, "Failed to read curator conversation project");
+                String::new()
+            }
+        }
+    }
+
+    pub fn record_curator_conversation_project(&self, project: &str) {
+        if let Err(err) = self
+            .inner
+            .store
+            .set_meta("curator_conversation_project", project)
+        {
+            warn!(error = %err, "Failed to persist curator conversation project");
+        }
+    }
+
+    #[must_use]
     pub fn should_notify(&self, verdict: &Tier2Verdict, now: DateTime<Utc>) -> bool {
         if !verdict.alert || !verdict.severity.is_alertable() {
             return false;

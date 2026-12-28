@@ -9,6 +9,7 @@ use ha_monitor::coalescer::EpisodeCoalescer;
 use ha_monitor::config::MonitorConfig;
 use ha_monitor::daemon::{
     CompletionClock, EpisodeProcessor, FlushedEpisode, StateEngine, run_audit_with,
+    run_baseline_review_with,
 };
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::journal::{JournalEntry, JournalEventRef};
@@ -822,4 +823,89 @@ async fn run_baseline_review_leaves_hash_unrecorded_when_nudge_fails() {
         .await
         .unwrap();
     assert_eq!(alerts.last_reviewed_notes_hash(), "");
+}
+
+struct StubCuratorTier2 {
+    seen_conv_ids: Mutex<Vec<Option<String>>>,
+}
+
+impl Tier2Runner for StubCuratorTier2 {
+    fn investigate_escalation(
+        &self,
+        _events: &[SemanticEvent],
+        _context_summary: &str,
+        _tier1_verdict: &Tier1Verdict,
+        _recent_episodes: &[String],
+    ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!())
+    }
+
+    fn run_deep_audit(
+        &self,
+        _journal_excerpt: &str,
+        _active_alerts: &[String],
+        _live_context: Option<&LiveAuditContext>,
+    ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!())
+    }
+
+    fn run_baseline_review(
+        &self,
+        _baseline_text: &str,
+        _suggested_notes: &[String],
+        conversation_id: Option<&str>,
+        _model: &str,
+    ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
+        self.seen_conv_ids
+            .lock()
+            .unwrap()
+            .push(conversation_id.map(str::to_owned));
+        std::future::ready(Ok((
+            "workspace-curator-1".to_owned(),
+            "1. Proposed rule".to_owned(),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn run_baseline_review_rolls_over_curator_on_project_change() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = test_config(tmp.path());
+    cfg.agy_project = Some("workspace".to_owned());
+
+    std::fs::create_dir_all(cfg.data_dir()).unwrap();
+    std::fs::write(
+        cfg.suggested_notes_file(),
+        "# Suggested Baseline Notes\n\n- `fp1`: sample note\n",
+    )
+    .unwrap();
+    std::fs::write(cfg.curator_conversation_id_file(), "legacy-curator-id\n").unwrap();
+
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
+    let stub = StubCuratorTier2 {
+        seen_conv_ids: Mutex::new(Vec::new()),
+    };
+
+    // Existing curator ID came from legacy "" project, so first run starts fresh in "workspace".
+    run_baseline_review_with(&cfg, &stub, &alerts, false)
+        .await
+        .unwrap();
+    assert_eq!(*stub.seen_conv_ids.lock().unwrap(), vec![None]);
+    assert_eq!(
+        std::fs::read_to_string(cfg.curator_conversation_id_file())
+            .unwrap()
+            .trim(),
+        "workspace-curator-1"
+    );
+    assert_eq!(alerts.curator_conversation_project(), "workspace");
+
+    // Subsequent review with matching project resumes the newly persisted curator conversation.
+    run_baseline_review_with(&cfg, &stub, &alerts, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        *stub.seen_conv_ids.lock().unwrap(),
+        vec![None, Some("workspace-curator-1".to_owned())]
+    );
 }

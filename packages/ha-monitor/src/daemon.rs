@@ -1677,36 +1677,64 @@ pub async fn run_audit(config: &MonitorConfig) -> Result<(), DaemonError> {
     run_audit_with(config, &tier2, &alerts, live_ctx.as_ref()).await
 }
 
-/// Execute baseline notes review using `agy` and send an informational nudge.
+struct BaselineReviewInputs {
+    suggested_notes: Vec<String>,
+    digest: String,
+    last_hash: String,
+    curator_id: String,
+    curator_project: String,
+    baseline_text: String,
+}
+
+async fn load_baseline_review_inputs(
+    config: &MonitorConfig,
+    alerts: &AlertManager,
+) -> Result<BaselineReviewInputs, DaemonError> {
+    let init_cfg = config.clone();
+    let init_alerts = alerts.clone();
+    tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
+        let suggested_notes = init_alerts.read_suggested_notes();
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(suggested_notes.join("\n").as_bytes())
+        );
+        let last_hash = init_alerts.last_reviewed_notes_hash();
+        let curator_id = read_trimmed_or_empty(&init_cfg.curator_conversation_id_file())?;
+        let curator_project = init_alerts.curator_conversation_project();
+        let baseline_text = read_trimmed_or_empty(&init_cfg.baseline_file())?;
+        Ok(BaselineReviewInputs {
+            suggested_notes,
+            digest,
+            last_hash,
+            curator_id,
+            curator_project,
+            baseline_text,
+        })
+    })
+    .await
+    .map_err(|err| DaemonError::TaskFailed(format!("baseline review init failed: {err}")))?
+}
+
+/// Execute baseline notes review using an injectable [`Tier2Runner`] and send an informational
+/// nudge.
 ///
 /// # Errors
 ///
 /// Returns [`DaemonError`] if reading files, invoking `agy`, or posting the nudge fails.
-pub async fn run_baseline_review(config: &MonitorConfig, force: bool) -> Result<(), DaemonError> {
-    let init_cfg = config.clone();
-    let (tier2, alerts, suggested_notes, digest, last_hash, curator_id, baseline_text) =
-        tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
-            let (_, tier2, alerts) = build_components(&init_cfg)?;
-            let suggested_notes = alerts.read_suggested_notes();
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(suggested_notes.join("\n").as_bytes())
-            );
-            let last_hash = alerts.last_reviewed_notes_hash();
-            let curator_id = read_trimmed_or_empty(&init_cfg.curator_conversation_id_file())?;
-            let baseline_text = read_trimmed_or_empty(&init_cfg.baseline_file())?;
-            Ok((
-                tier2,
-                alerts,
-                suggested_notes,
-                digest,
-                last_hash,
-                curator_id,
-                baseline_text,
-            ))
-        })
-        .await
-        .map_err(|err| DaemonError::TaskFailed(format!("baseline review init failed: {err}")))??;
+pub async fn run_baseline_review_with<T2: Tier2Runner>(
+    config: &MonitorConfig,
+    tier2: &T2,
+    alerts: &AlertManager,
+    force: bool,
+) -> Result<(), DaemonError> {
+    let BaselineReviewInputs {
+        suggested_notes,
+        digest,
+        last_hash,
+        curator_id,
+        curator_project,
+        baseline_text,
+    } = load_baseline_review_inputs(config, alerts).await?;
 
     if suggested_notes.is_empty() {
         info!("No suggested baseline notes to review");
@@ -1717,22 +1745,34 @@ pub async fn run_baseline_review(config: &MonitorConfig, force: bool) -> Result<
         return Ok(());
     }
 
+    let configured_project = config.agy_project.as_deref().unwrap_or("");
+    let resume_id = (!curator_id.is_empty() && curator_project == configured_project)
+        .then_some(curator_id.as_str());
     let (conv_id, _) = tier2
         .run_baseline_review(
             &baseline_text,
             &suggested_notes,
-            (!curator_id.is_empty()).then_some(curator_id.as_str()),
+            resume_id,
             &config.curator_model,
         )
         .await?;
-    if !conv_id.is_empty() && conv_id != curator_id && is_valid_conversation_id(&conv_id) {
+    if !conv_id.is_empty() && is_valid_conversation_id(&conv_id) {
+        let write_id = conv_id != curator_id;
         let curator_path = config.curator_conversation_id_file();
         let conv_bytes = format!("{conv_id}\n");
-        tokio::task::spawn_blocking(move || {
-            write_atomic(&curator_path, conv_bytes.as_bytes(), None)
+        let meta_alerts = alerts.clone();
+        let project_owned = configured_project.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
+            if write_id {
+                write_atomic(&curator_path, conv_bytes.as_bytes(), None)?;
+            }
+            meta_alerts.record_curator_conversation_project(&project_owned);
+            Ok(())
         })
         .await
-        .map_err(|err| DaemonError::TaskFailed(format!("curator id write failed: {err}")))??;
+        .map_err(|err| {
+            DaemonError::TaskFailed(format!("curator metadata write failed: {err}"))
+        })??;
     }
 
     let count = suggested_notes.len();
@@ -1759,7 +1799,7 @@ pub async fn run_baseline_review(config: &MonitorConfig, force: bool) -> Result<
             "Baseline review nudge was not delivered; leaving reviewed notes hash unrecorded so the next run retries"
         );
     }
-    let a = alerts;
+    let a = alerts.clone();
     let conv_for_journal = conv_id.clone();
     tokio::task::spawn_blocking(move || {
         a.append_journal_entry(
@@ -1780,4 +1820,18 @@ pub async fn run_baseline_review(config: &MonitorConfig, force: bool) -> Result<
         "Baseline review posted"
     );
     Ok(())
+}
+
+/// Execute baseline notes review using `agy` and send an informational nudge.
+///
+/// # Errors
+///
+/// Returns [`DaemonError`] if building components, reading files, invoking `agy`, or posting the
+/// nudge fails.
+pub async fn run_baseline_review(config: &MonitorConfig, force: bool) -> Result<(), DaemonError> {
+    let init_cfg = config.clone();
+    let (_, tier2, alerts) = tokio::task::spawn_blocking(move || build_components(&init_cfg))
+        .await
+        .map_err(|err| DaemonError::TaskFailed(format!("baseline review init failed: {err}")))??;
+    run_baseline_review_with(config, &tier2, &alerts, force).await
 }

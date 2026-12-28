@@ -673,6 +673,7 @@ fn clamp_prompt_with_warn(prompt: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Tier2Investigator<R = ProcessRunner> {
     agy_bin: PathBuf,
+    agy_project: Option<String>,
     workspace_dir: PathBuf,
     settings_file: PathBuf,
     schema_file: PathBuf,
@@ -693,6 +694,7 @@ impl Tier2Investigator<ProcessRunner> {
     ) -> Self {
         Self {
             agy_bin: agy_bin.into(),
+            agy_project: None,
             workspace_dir: workspace_dir.into(),
             settings_file: settings_file.into(),
             schema_file: schema_file.into(),
@@ -706,18 +708,29 @@ impl Tier2Investigator<ProcessRunner> {
 
     #[must_use]
     pub fn from_config(config: &MonitorConfig) -> Self {
-        Self::new(
+        let mut inv = Self::new(
             config.agy_bin.clone(),
             config.workspace_dir(),
             config.monitor_settings_file(),
             config.verdict_schema_file(),
         )
         .with_models(&config.tier2_model, &config.audit_model)
-        .with_timeouts(config.tier2_timeout, config.audit_timeout)
+        .with_timeouts(config.tier2_timeout, config.audit_timeout);
+        if let Some(project) = &config.agy_project {
+            inv = inv.with_project(project);
+        }
+        inv
     }
 }
 
 impl<R> Tier2Investigator<R> {
+    #[must_use]
+    pub fn with_project(mut self, project: impl Into<String>) -> Self {
+        let trimmed = project.into().trim().to_owned();
+        self.agy_project = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
     #[must_use]
     pub fn with_models(
         mut self,
@@ -740,6 +753,7 @@ impl<R> Tier2Investigator<R> {
     pub fn with_runner<R2>(self, runner: R2) -> Tier2Investigator<R2> {
         Tier2Investigator {
             agy_bin: self.agy_bin,
+            agy_project: self.agy_project,
             workspace_dir: self.workspace_dir,
             settings_file: self.settings_file,
             schema_file: self.schema_file,
@@ -752,7 +766,7 @@ impl<R> Tier2Investigator<R> {
     }
 
     fn build_agy_cmd(&self, prompt: &str, model: &str, timeout: Duration) -> Vec<String> {
-        vec![
+        let mut cmd = vec![
             self.agy_bin.to_string_lossy().into_owned(),
             "-p".to_owned(),
             prompt.to_owned(),
@@ -764,7 +778,11 @@ impl<R> Tier2Investigator<R> {
             "json".to_owned(),
             "--print-timeout".to_owned(),
             format!("{}s", timeout.as_secs()),
-        ]
+        ];
+        if let Some(project) = &self.agy_project {
+            cmd.extend(["--project".to_owned(), project.clone()]);
+        }
+        cmd
     }
 }
 
