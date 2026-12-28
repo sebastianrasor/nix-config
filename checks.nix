@@ -8,6 +8,10 @@ let
       pkg.passthru.checks or { }
     )
   ) packages;
+  nixSources = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
+  };
 in
 packages
 // packageChecks
@@ -21,7 +25,7 @@ packages
         ];
       }
       ''
-        fd -e nix -E hardware-configuration.nix -X nixfmt --check ${./.}
+        fd -e nix -E hardware-configuration.nix -X nixfmt --check ${nixSources}
         touch "$out"
       '';
   statix =
@@ -30,7 +34,7 @@ packages
         nativeBuildInputs = [ pkgs.statix ];
       }
       ''
-        statix check -i '**/hardware-configuration.nix' ${./.}
+        statix check -i '**/hardware-configuration.nix' ${nixSources}
         touch "$out"
       '';
 }

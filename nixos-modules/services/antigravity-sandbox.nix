@@ -374,14 +374,61 @@ let
     }
   ];
 
-  growGuestVolumesScript = pkgs.writeShellApplication {
-    name = "grow-microvm-volumes-${cfg.vmName}";
+  prepareGuestVolumesScript = pkgs.writeShellApplication {
+    name = "prepare-microvm-volumes-${cfg.vmName}";
     runtimeInputs = [
       pkgs.coreutils
       pkgs.e2fsprogs
       pkgs.gawk
     ];
     text = ''
+      ${lib.optionalString cfg.nix.enable ''
+        reset_nix_overlay_if_needed() {
+          local store_img="nix-store.img"
+          local var_img="nix-var.img"
+          local threshold="${toString cfg.nix.resetThresholdPercent}"
+
+          if [ -f "$store_img" ] && [ ! -f "$var_img" ]; then
+            echo "nix-var.img missing alongside $store_img; resetting both overlay volumes" >&2
+            rm -f "$store_img" "$var_img"
+            return 0
+          fi
+
+          if [ ! -f "$store_img" ] && [ -f "$var_img" ]; then
+            echo "nix-store.img missing alongside $var_img; resetting both overlay volumes" >&2
+            rm -f "$store_img" "$var_img"
+            return 0
+          fi
+
+          if [ ! -f "$store_img" ]; then
+            return 0
+          fi
+
+          local dumpe2fs_out block_count free_blocks used_pct
+          dumpe2fs_out="$(LC_ALL=C dumpe2fs -h "$store_img" 2>/dev/null)" || {
+            echo "Failed to inspect $store_img; resetting Nix overlay volumes" >&2
+            rm -f "$store_img" "$var_img"
+            return 0
+          }
+          block_count="$(awk -F: '/^Block count:/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' <<< "$dumpe2fs_out")"
+          free_blocks="$(awk -F: '/^Free blocks:/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' <<< "$dumpe2fs_out")"
+
+          if [ -z "$block_count" ] || [ -z "$free_blocks" ] || [ "$block_count" -eq 0 ]; then
+            echo "Unreadable ext4 block counts in $store_img; resetting Nix overlay volumes" >&2
+            rm -f "$store_img" "$var_img"
+            return 0
+          fi
+
+          used_pct=$(( (block_count - free_blocks) * 100 / block_count ))
+          if [ "$used_pct" -ge "$threshold" ]; then
+            echo "Resetting $store_img and $var_img (usage ''${used_pct}% >= ''${threshold}%)" >&2
+            rm -f "$store_img" "$var_img"
+          fi
+        }
+
+        reset_nix_overlay_if_needed
+      ''}
+
       grow_volume() {
         local image="$1"
         local target_mib="$2"
@@ -536,6 +583,24 @@ in
         type = lib.types.ints.positive;
         default = 1024;
         description = "Size of the guest persistent /nix/var/nix volume in MiB.";
+      };
+
+      resetThresholdPercent = lib.mkOption {
+        type = lib.types.ints.between 1 99;
+        default = 80;
+        description = "Reset nix-store.img and nix-var.img during preStart when overlay usage reaches or exceeds this percentage.";
+      };
+
+      substituters = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Additional binary cache substituters prepended ahead of cache.nixos.org for the sandboxed guest Nix daemon.";
+      };
+
+      trustedPublicKeys = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Additional trusted binary cache public keys for the sandboxed guest Nix daemon.";
       };
     };
 
@@ -798,7 +863,7 @@ in
               vcpu
               ;
             balloon = true;
-            preStart = lib.getExe growGuestVolumesScript;
+            preStart = lib.getExe prepareGuestVolumesScript;
             vsock.cid = cfg.vsockCid;
             writableStoreOverlay = lib.mkIf cfg.nix.enable "/nix/.rw-store";
             registerClosure = lib.mkIf cfg.nix.enable false;
@@ -937,6 +1002,8 @@ in
               "d /var/lib/antigravity/ssh 0700 root root -"
               "d /var/lib/antigravity/home 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/workspace 0750 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.cache 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.cache/cargo-target 0750 antigravity antigravity 14d"
               "d /var/lib/antigravity/home/.config 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.config/jj 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini 0700 antigravity antigravity -"
@@ -997,11 +1064,11 @@ in
           // lib.optionalAttrs cfg.nix.enable {
             channel.enable = false;
             optimise.automatic = false;
-            gc = {
-              automatic = true;
-              dates = "weekly";
-              options = "--delete-older-than 7d";
-            };
+            # Guest-side Nix GC is unsafe on an OverlayFS over the host's /nix/.ro-store:
+            # with registerClosure = false, Nix treats unregistered lowerdir paths (including
+            # /run/current-system) as garbage and writes whiteouts into /nix/.rw-store.
+            # Overlay space is reclaimed host-side in preStart when usage reaches resetThresholdPercent.
+            gc.automatic = false;
             settings = {
               auto-optimise-store = false;
               experimental-features = [
@@ -1009,6 +1076,8 @@ in
                 "flakes"
               ];
               sandbox = true;
+              inherit (cfg.nix) substituters;
+              trusted-public-keys = cfg.nix.trustedPublicKeys;
               trusted-users = [ "root" ];
               warn-dirty = false;
             };
@@ -1043,7 +1112,10 @@ in
           };
 
           environment = {
-            sessionVariables = lib.mkIf cfg.nix.enable {
+            sessionVariables = {
+              CARGO_TARGET_DIR = "/var/lib/antigravity/home/.cache/cargo-target";
+            }
+            // lib.optionalAttrs cfg.nix.enable {
               BASH_ENV = "${direnvBashEnvFile}";
               DIRENV_CONFIG = "/etc/direnv";
             };

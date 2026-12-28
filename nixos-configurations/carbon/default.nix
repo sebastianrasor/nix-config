@@ -17,6 +17,12 @@
         enable = true;
         storeVolumeSize = 65536;
         varVolumeSize = 2048;
+        substituters = [
+          "http://${config.sebastianrasor.antigravity-sandbox.hostAddress}:${toString config.sebastianrasor.harmonia.port}"
+        ];
+        trustedPublicKeys = [
+          constants.binaryCachePublicKey
+        ];
       };
       allowedTargets = [
         {
@@ -31,7 +37,10 @@
         }
         {
           address = config.sebastianrasor.antigravity-sandbox.hostAddress;
-          ports = [ config.sebastianrasor.llama-cpp.port ];
+          ports = [
+            config.sebastianrasor.harmonia.port
+            config.sebastianrasor.llama-cpp.port
+          ];
         }
       ];
       githubApp.enable = true;
@@ -43,7 +52,10 @@
     };
     authentik.enable = true;
     cheaters-swear-jar.enable = true;
-    harmonia.enable = true;
+    harmonia = {
+      enable = true;
+      host = "0.0.0.0";
+    };
     headscale.enable = true;
     homebox.enable = true;
     hydra = {
