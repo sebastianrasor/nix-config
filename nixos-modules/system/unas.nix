@@ -46,12 +46,12 @@ in
           fsType = "nfs";
           options = [
             "noatime"
+            "hard"
+            "noauto"
             "nofail"
+            "_netdev"
             "x-systemd.automount"
             "x-systemd.mount-timeout=30s"
-            "soft"
-            "timeo=150"
-            "retrans=3"
           ];
         }
       ) cfg.mounts;

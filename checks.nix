@@ -343,6 +343,11 @@ let
     assert lib.hasInfix cliAgentKey.path cliSvc.deploy-agent.serviceConfig.ExecStart;
     assert lib.isString vpsSvc.deploy-agent.serviceConfig.ExecStart;
     assert lib.hasInfix vpsAgentKey.path vpsSvc.deploy-agent.serviceConfig.ExecStart;
+    assert
+      srvCfg.environment.etc."deploy-agent/critical-units.json".text == builtins.toJSON srvCriticalUnits;
+    assert
+      cliCfg.environment.etc."deploy-agent/critical-units.json".text
+      == builtins.toJSON cliCfg.sebastianrasor.deploy.rollback.criticalUnits;
     pkgs.runCommand "check-deploy-iroh-eval" { } ''
       touch "$out"
     '';

@@ -9,7 +9,7 @@ use deploy_agent::state::{
 };
 use deploy_agent::switch::{
     HostRole, RollbackMode, SleepInhibit, SwitchAction, SwitchConfig, SwitchKind, SwitchOps,
-    SwitchPolicy, execute_switch,
+    SwitchPolicy, execute_switch, read_target_critical_units,
 };
 use deploy_protocol::{DeployPhase, PhaseReport};
 
@@ -22,6 +22,7 @@ struct MockState {
     set_profile_fail_paths: Vec<String>,
     verify_ok: bool,
     units_ok: bool,
+    checked_units: Vec<Vec<String>>,
     phases: Vec<DeployPhase>,
     actions: Vec<(String, SwitchAction, SleepInhibit)>,
     profile_sets: Vec<String>,
@@ -33,6 +34,7 @@ struct FakeOps {
     state: Arc<Mutex<MockState>>,
     current: String,
     prev_gen: Option<String>,
+    target_critical_units: Option<Vec<String>>,
 }
 
 impl FakeOps {
@@ -47,6 +49,7 @@ impl FakeOps {
                 state: Arc::clone(&state),
                 current: current.to_owned(),
                 prev_gen: Some("/nix/store/aaaa-nixos-system-prev".to_owned()),
+                target_critical_units: None,
             },
             state,
         )
@@ -111,12 +114,19 @@ impl SwitchOps for FakeOps {
         ready(ok)
     }
 
+    fn target_critical_units(&self, _store_path: &str) -> Option<Vec<String>> {
+        self.target_critical_units.clone()
+    }
+
     fn units_active(
         &self,
-        _units: &[String],
+        units: &[String],
         _timeout: Duration,
     ) -> impl Future<Output = bool> + Send {
-        let ok = self.state.lock().expect("lock").units_ok;
+        let mut st = self.state.lock().expect("lock");
+        st.checked_units.push(units.to_vec());
+        let ok = st.units_ok;
+        drop(st);
         ready(ok)
     }
 
@@ -495,5 +505,69 @@ fn find_previous_generation_avoids_oscillation_after_rollback() {
     assert_eq!(
         find_previous_generation(&profiles, g1.to_str().expect("utf8")),
         None
+    );
+}
+
+#[test]
+fn read_target_critical_units_handles_absent_valid_empty_and_malformed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    assert_eq!(
+        read_target_critical_units(tmp.path()).expect("absent manifest"),
+        None
+    );
+
+    let dir = tmp.path().join("etc/deploy-agent");
+    std::fs::create_dir_all(&dir).expect("create manifest dir");
+    let manifest = dir.join("critical-units.json");
+
+    std::fs::write(&manifest, r#"["NetworkManager.service","sshd.service"]"#)
+        .expect("write valid manifest");
+    assert_eq!(
+        read_target_critical_units(tmp.path()).expect("valid manifest"),
+        Some(vec![
+            "NetworkManager.service".to_owned(),
+            "sshd.service".to_owned(),
+        ])
+    );
+
+    std::fs::write(&manifest, "[]").expect("write empty manifest");
+    assert_eq!(
+        read_target_critical_units(tmp.path()).expect("empty manifest"),
+        Some(Vec::new())
+    );
+
+    std::fs::write(&manifest, "{not-json").expect("write malformed manifest");
+    assert!(read_target_critical_units(tmp.path()).is_err());
+}
+
+#[tokio::test]
+async fn verify_generation_prefers_target_critical_units_and_falls_back_when_absent() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = base_cfg(tmp.path(), RollbackMode::Enabled, SwitchKind::Deploy);
+
+    // Target manifest overrides daemon policy (e.g., disabling systemd-networkd.service).
+    let (mut ops, st) = FakeOps::new("/nix/store/aaaa-nixos-system-prev");
+    ops.target_critical_units = Some(vec!["NetworkManager.service".to_owned()]);
+    assert_eq!(execute_switch(&cfg, &ops).await, DeployPhase::Succeeded);
+    assert_eq!(
+        st.lock().expect("lock").checked_units,
+        vec![vec!["NetworkManager.service".to_owned()]]
+    );
+
+    // Explicit empty target manifest must not fall back to daemon policy.
+    let (mut ops, st) = FakeOps::new("/nix/store/aaaa-nixos-system-prev");
+    ops.target_critical_units = Some(Vec::new());
+    assert_eq!(execute_switch(&cfg, &ops).await, DeployPhase::Succeeded);
+    assert_eq!(
+        st.lock().expect("lock").checked_units,
+        vec![Vec::<String>::new()]
+    );
+
+    // Absent target manifest (older generation) falls back to daemon policy.
+    let (ops, st) = FakeOps::new("/nix/store/aaaa-nixos-system-prev");
+    assert_eq!(execute_switch(&cfg, &ops).await, DeployPhase::Succeeded);
+    assert_eq!(
+        st.lock().expect("lock").checked_units,
+        vec![cfg.policy.critical_units]
     );
 }

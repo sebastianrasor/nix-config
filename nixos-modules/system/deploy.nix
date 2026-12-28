@@ -141,6 +141,9 @@ in
     })
 
     (lib.mkIf irohClientActive {
+      environment.etc."deploy-agent/critical-units.json".text =
+        builtins.toJSON cfg.rollback.criticalUnits;
+
       sops.secrets."deploy/irohKeys/${hostName}" = lib.mkIf (cfg.iroh.secretKeyFile == null) {
         owner = "root";
         group = "root";

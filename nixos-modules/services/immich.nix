@@ -37,13 +37,21 @@ in
       "/srv/immich/backups" = {
         device = "/media/immich/backups";
         fsType = "none";
-        options = [ "bind" ];
+        options = [
+          "bind"
+          "_netdev"
+          "nofail"
+        ];
         depends = [ "/media/immich" ];
       };
       "/srv/immich/upload" = {
         device = "/media/immich/upload";
         fsType = "none";
-        options = [ "bind" ];
+        options = [
+          "bind"
+          "_netdev"
+          "nofail"
+        ];
         depends = [ "/media/immich" ];
       };
     };

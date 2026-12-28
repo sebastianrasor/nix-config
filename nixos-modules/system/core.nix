@@ -27,7 +27,9 @@ in
         addSshKeysToUsers = [ "sebastian" ];
       };
       sshd.enable = lib.mkDefault true;
-      systemd-networkd.enable = lib.mkDefault (!config.sebastianrasor.laptop.enable);
+      # Temporarily kept enabled on laptops until they run the target-manifest deploy-agent;
+      # re-disable in a follow-up PR.
+      systemd-networkd.enable = lib.mkDefault true;
       tailscale.enable = lib.mkDefault true;
 
       persistence = {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use deploy_protocol::frames::{read_frame, write_frame};
 use deploy_protocol::{
     DeployPhase, LogChunk, PhaseReport, WorkerMessage, WorkerReply, is_safe_store_path,
@@ -39,6 +40,31 @@ const LOG_RETAINED_TRUNCATION_MARKER: &str =
     "\n... (log output truncated while daemon unreachable)\n";
 const LOG_CHANNEL_CAPACITY: usize = 256;
 const SYSTEM_PROFILE: &str = "/nix/var/nix/profiles/system";
+const CRITICAL_UNITS_REL_PATH: &str = "etc/deploy-agent/critical-units.json";
+
+/// Read target-generation critical systemd units from `<store_path>/etc/deploy-agent/critical-units.json`.
+///
+/// Returns `Ok(None)` when the manifest is absent (older generations), `Ok(Some(units))` when
+/// present and valid (including `[]`), or an error if reading or parsing fails.
+///
+/// # Errors
+/// Returns an error if the manifest exists but cannot be read or is not a valid JSON array of unit names.
+pub fn read_target_critical_units(
+    store_path: impl AsRef<Path>,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let path = store_path.as_ref().join(CRITICAL_UNITS_REL_PATH);
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(anyhow::Error::new(err)
+                .context(format!("read target critical units {}", path.display())));
+        }
+    };
+    let units = serde_json::from_str::<Vec<String>>(&contents)
+        .with_context(|| format!("parse target critical units {}", path.display()))?;
+    Ok(Some(units))
+}
 
 /// Whether this host also runs `deploy-server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +131,7 @@ pub trait SwitchOps: Send + Sync {
         inhibit_sleep: SleepInhibit,
     ) -> impl Future<Output = bool> + Send;
     fn set_profile(&self, store_path: &str) -> impl Future<Output = bool> + Send;
+    fn target_critical_units(&self, store_path: &str) -> Option<Vec<String>>;
     fn units_active(
         &self,
         units: &[String],
@@ -174,6 +201,10 @@ async fn run_rollback<O: SwitchOps>(
 }
 
 async fn verify_generation<O: SwitchOps>(cfg: &SwitchConfig, ops: &O) -> bool {
+    let target_units = ops.target_critical_units(&cfg.store_path);
+    let critical_units = target_units
+        .as_deref()
+        .unwrap_or(&cfg.policy.critical_units);
     let deadline = Instant::now() + Duration::from_secs(cfg.policy.confirm_timeout_secs.max(5));
     loop {
         let now = Instant::now();
@@ -182,10 +213,7 @@ async fn verify_generation<O: SwitchOps>(cfg: &SwitchConfig, ops: &O) -> bool {
         }
         let remaining = deadline.saturating_duration_since(now);
         let units_ok = ops
-            .units_active(
-                &cfg.policy.critical_units,
-                remaining.min(UNIT_CHECK_TIMEOUT),
-            )
+            .units_active(critical_units, remaining.min(UNIT_CHECK_TIMEOUT))
             .await;
         let conn_remaining = deadline.saturating_duration_since(Instant::now());
         if units_ok
@@ -768,6 +796,27 @@ impl SwitchOps for SystemSwitchOps {
         cmd.args(["-p", SYSTEM_PROFILE, "--set", "--", store_path]);
         self.run_streamed(cmd, "nix-env --set", SET_PROFILE_TIMEOUT)
             .await
+    }
+
+    fn target_critical_units(&self, store_path: &str) -> Option<Vec<String>> {
+        if !is_safe_store_path(store_path) {
+            self.emit_line(&format!("refusing unsafe store path {store_path:?}"));
+            return None;
+        }
+        match read_target_critical_units(store_path) {
+            Ok(units) => units,
+            Err(err) => {
+                tracing::warn!(
+                    store_path,
+                    error = %format!("{err:#}"),
+                    "failed to load target critical units; falling back to daemon policy"
+                );
+                self.emit_line(&format!(
+                    "failed to load target critical units ({err:#}); falling back to daemon policy"
+                ));
+                None
+            }
+        }
     }
 
     async fn units_active(&self, units: &[String], timeout: Duration) -> bool {
