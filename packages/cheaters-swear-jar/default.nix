@@ -2,8 +2,8 @@
   lib,
   cargo,
   craneLib,
-  openssl,
-  pkg-config,
+  makeWrapper,
+  onnxruntime,
   rustc,
   writeShellApplication,
 }:
@@ -12,15 +12,21 @@ let
     root = ./.;
     fileset = lib.fileset.unions [
       (craneLib.fileset.commonCargoSources ./.)
-      ./src
+      ./src/gifs
+      ./src/users
     ];
   };
-  commonArgs = {
+
+  cargoArtifacts = craneLib.buildDepsOnly {
     inherit src;
     strictDeps = true;
-    buildInputs = [ openssl ];
-    nativeBuildInputs = [ pkg-config ];
   };
+
+  packageArgs = {
+    inherit src cargoArtifacts;
+    strictDeps = true;
+  };
+
   updateScript = writeShellApplication {
     name = "update-cheaters-swear-jar";
     runtimeInputs = [
@@ -39,14 +45,31 @@ let
   };
 in
 craneLib.buildPackage (
-  commonArgs
+  packageArgs
   // {
-    cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+    nativeBuildInputs = [ makeWrapper ];
+
+    postInstall = ''
+      wrapProgram "$out/bin/cheaters-swear-jar" \
+        --set-default ORT_DYLIB_PATH "${onnxruntime}/lib/libonnxruntime.so"
+    '';
+
     passthru = {
       inherit updateScript;
+      checks = {
+        clippy = craneLib.cargoClippy (
+          packageArgs
+          // {
+            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+          }
+        );
+        rustfmt = craneLib.cargoFmt { inherit src; };
+      };
     };
+
     meta = {
-      mainProgram = (craneLib.crateNameFromCargoToml { inherit src; }).pname;
+      description = "Discord swear jar bot with local Laya System-1 profanity detection";
+      mainProgram = "cheaters-swear-jar";
       platforms = [ "x86_64-linux" ];
     };
   }

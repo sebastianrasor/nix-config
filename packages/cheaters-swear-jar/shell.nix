@@ -9,4 +9,6 @@ pkgs.craneLib.devShell {
   packages = with pkgs; [
     rust-analyzer
   ];
+
+  ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime.so";
 }
