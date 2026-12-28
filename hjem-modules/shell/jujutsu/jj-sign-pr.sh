@@ -26,8 +26,9 @@ EOF
 
 get_ci_state() {
   local sha="$1"
-  gh api "repos/$repo/commits/$sha/status" \
-    --jq '[.statuses[] | select(.context == "ci/hydra:required") | .state] | if length == 0 then "missing" elif all(. == "success") then "success" else first(.[] | select(. != "success")) end'
+  local pages
+  pages="$(gh api --paginate "repos/$repo/commits/$sha/status?per_page=100")"
+  jq -sr '[.[].statuses[] | select(.context == "ci/hydra:required") | .state] | if length == 0 then "missing" elif all(. == "success") then "success" else first(.[] | select(. != "success")) end' <<< "$pages"
 }
 
 pr_num=""
