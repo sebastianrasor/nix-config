@@ -1,7 +1,18 @@
 [aliases]
 pr = ["util", "exec", "--", "bash", "-c", """
-  jj git push -c "${1:-@-}" && \
-  gh pr create --head "$(jj bookmark list -r "${1:-@-}" -T 'name')" --fill
+  set -euo pipefail
+  rev="${1:-@-}"
+  jj --no-pager git push -c "$rev"
+  bookmarks_out="$(jj --no-pager bookmark list -r "$rev" -T 'if(present && !remote, name ++ "\n")')"
+  bookmarks=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && bookmarks+=("$line")
+  done <<< "$bookmarks_out"
+  if [ "${#bookmarks[@]}" -ne 1 ]; then
+    echo "jj pr: expected exactly 1 local bookmark on '$rev', found ${#bookmarks[@]}: ${bookmarks[*]}" >&2
+    exit 1
+  fi
+  gh pr create --head "${bookmarks[0]}" --fill
 """, ""]
 sign-pr = ["util", "exec", "--", "jj-sign-pr"]
 

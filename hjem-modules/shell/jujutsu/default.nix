@@ -12,8 +12,11 @@ let
     runtimeInputs = [
       pkgs.coreutils
       pkgs.gh
+      pkgs.git
+      pkgs.gnugrep
       pkgs.jq
       pkgs.jujutsu
+      pkgs.openssh
     ];
     text = builtins.readFile ./jj-sign-pr.sh;
   };

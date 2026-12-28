@@ -1,3 +1,5 @@
 function last_history_item
-    echo $history[1]
+    if test (count $history) -gt 0
+        echo $history[1]
+    end
 end

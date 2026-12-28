@@ -2,11 +2,9 @@ AddKeysToAgent yes
 CanonicalDomains ts.rasor.us
 CanonicalizeHostname yes
 ControlMaster auto
-ControlPath ${XDG_RUNTIME_DIR}/ssh-%C
+ControlPath ~/.ssh/cm-%C
 ControlPersist 10m
-
-Host *.ts.rasor.us
-  ForwardAgent yes
+ForwardAgent no
 
 Host agy-sandbox
   HostName 172.30.0.2

@@ -44,7 +44,7 @@ let
           bufBits' = bufBits + 4;
           extraBits = bufBits' - 5;
         in
-        if bufBits >= 5 then
+        if bufBits' >= 5 then
           {
             ret = ret + lib.elemAt base32Alphabet (buf' / pow2 extraBits);
             buf = mod buf' (pow2 extraBits);
@@ -57,7 +57,14 @@ let
             bufBits = bufBits';
           };
     in
-    hexString: (lib.foldl' go initState (lib.stringToCharacters hexString)).ret;
+    hexString:
+    let
+      final = lib.foldl' go initState (lib.stringToCharacters (lib.toLower hexString));
+    in
+    if final.bufBits > 0 then
+      final.ret + lib.elemAt base32Alphabet (final.buf * pow2 (5 - final.bufBits))
+    else
+      final.ret;
 in
 {
   config,
@@ -113,7 +120,10 @@ in
         description = "GnuPG cryptographic agent and passphrase cache";
         documentation = [ "man:gpg-agent(1)" ];
         requires = [ "gpg-agent.socket" ];
-        after = [ "gpg-agent.socket" ];
+        after = [
+          "gpg-agent.socket"
+          "graphical-session.target"
+        ];
         unitConfig.RefuseManualStart = true;
         environment.GNUPGHOME = cfg.homedir;
         serviceConfig = {

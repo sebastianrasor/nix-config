@@ -24,18 +24,22 @@ in
       after = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
       wantedBy = [ "graphical-session.target" ];
-      serviceConfig.ExecStart =
-        let
-          autoRotateScript = pkgs.writeShellApplication {
-            name = "auto-rotate";
-            runtimeInputs = with pkgs; [
-              iio-sensor-proxy
-              wlr-randr
-            ];
-            text = builtins.readFile ./auto-rotate.sh;
-          };
-        in
-        "${lib.getExe autoRotateScript} ${lib.escapeShellArg cfg.output}";
+      serviceConfig = {
+        ExecStart =
+          let
+            autoRotateScript = pkgs.writeShellApplication {
+              name = "auto-rotate";
+              runtimeInputs = with pkgs; [
+                iio-sensor-proxy
+                wlr-randr
+              ];
+              text = builtins.readFile ./auto-rotate.sh;
+            };
+          in
+          "${lib.getExe autoRotateScript} ${lib.escapeShellArg cfg.output}";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
     };
   };
 }
