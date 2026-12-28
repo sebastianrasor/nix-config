@@ -38,6 +38,7 @@ in
           enable = lib.mkDefault true;
           graphical = lib.mkDefault config.sebastianrasor.laptop.enable;
         };
+        laptop-activity.enable = lib.mkDefault config.sebastianrasor.laptop.enable;
         persistence.enable = lib.mkDefault config.sebastianrasor.persistence.enable;
       };
     };

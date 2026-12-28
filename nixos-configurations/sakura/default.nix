@@ -26,8 +26,6 @@ _: {
     };
   };
 
-  hjem.users.sebastian.sebastianrasor.laptop-activity.enable = true;
-
   imports = [
     nixos-hardware.nixosModules.framework-intel-core-ultra-series3
     ./hardware-configuration.nix
