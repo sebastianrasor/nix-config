@@ -104,6 +104,7 @@ pub enum EventKind {
     StateChange,
     DwellExceeded,
     SensorFlatlined,
+    WatchPersisted,
 }
 
 impl EventKind {
@@ -113,6 +114,7 @@ impl EventKind {
             Self::StateChange => "state_change",
             Self::DwellExceeded => "dwell_exceeded",
             Self::SensorFlatlined => "sensor_flatlined",
+            Self::WatchPersisted => "watch_persisted",
         }
     }
 }
@@ -136,6 +138,7 @@ impl FromStr for EventKind {
             "state_change" => Ok(Self::StateChange),
             "dwell_exceeded" => Ok(Self::DwellExceeded),
             "sensor_flatlined" => Ok(Self::SensorFlatlined),
+            "watch_persisted" => Ok(Self::WatchPersisted),
             other => Err(ParseEventKindError(other.to_owned())),
         }
     }

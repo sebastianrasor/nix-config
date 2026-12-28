@@ -13,6 +13,7 @@ pub mod state;
 pub mod storage;
 pub mod tier1;
 pub mod tier2;
+pub mod watch_tracker;
 pub mod watchdog;
 pub mod ws_client;
 

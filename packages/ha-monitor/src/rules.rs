@@ -90,6 +90,7 @@ pub struct WatchdogRules {
     pub appliance_running_dwell_seconds: f64,
     pub flatline_seconds: f64,
     pub repeat_cooldown_seconds: f64,
+    pub urgent_repeat_cooldown_seconds: f64,
     pub garage_cover_entities: Vec<String>,
     pub skip_flatline_substrings: Vec<String>,
 }
@@ -105,8 +106,32 @@ impl Default for WatchdogRules {
             appliance_running_dwell_seconds: 14_400.0,
             flatline_seconds: 28_800.0,
             repeat_cooldown_seconds: 43_200.0,
+            urgent_repeat_cooldown_seconds: 1_800.0,
             garage_cover_entities: owned_strings(&["cover.garage_door"]),
             skip_flatline_substrings: owned_strings(SKIP_FLATLINE_SUBSTRINGS),
+        }
+    }
+}
+
+/// Configurable `log_watch` persistence and repetition promotion rules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WatchRules {
+    pub persist_promote_seconds: f64,
+    pub repeat_window_seconds: f64,
+    pub repeat_promote_count: usize,
+    pub active_context_ttl_seconds: f64,
+    pub max_active_context: usize,
+}
+
+impl Default for WatchRules {
+    fn default() -> Self {
+        Self {
+            persist_promote_seconds: 900.0,
+            repeat_window_seconds: 3_600.0,
+            repeat_promote_count: 3,
+            active_context_ttl_seconds: 7_200.0,
+            max_active_context: 5,
         }
     }
 }
@@ -136,6 +161,7 @@ impl Default for HouseholdRules {
 pub struct MonitorRules {
     pub filter: FilterRules,
     pub watchdog: WatchdogRules,
+    pub watch: WatchRules,
     pub household: HouseholdRules,
 }
 
@@ -223,6 +249,10 @@ impl WatchdogRules {
                 "watchdog.repeat_cooldown_seconds",
                 self.repeat_cooldown_seconds,
             ),
+            (
+                "watchdog.urgent_repeat_cooldown_seconds",
+                self.urgent_repeat_cooldown_seconds,
+            ),
         ])?;
         validate_non_empty_strings(
             "watchdog.garage_cover_entities",
@@ -232,6 +262,40 @@ impl WatchdogRules {
             "watchdog.skip_flatline_substrings",
             &self.skip_flatline_substrings,
         )?;
+        Ok(())
+    }
+}
+
+impl WatchRules {
+    /// Validate numeric invariants on `log_watch` promotion thresholds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RulesError::InvalidValue`] if any threshold or count is invalid.
+    pub fn validate(&self) -> Result<(), RulesError> {
+        validate_positive(&[
+            (
+                "watch.persist_promote_seconds",
+                self.persist_promote_seconds,
+            ),
+            ("watch.repeat_window_seconds", self.repeat_window_seconds),
+            (
+                "watch.active_context_ttl_seconds",
+                self.active_context_ttl_seconds,
+            ),
+        ])?;
+        if self.repeat_promote_count < 2 {
+            return Err(RulesError::InvalidValue {
+                field: "watch.repeat_promote_count",
+                reason: format!("expected >= 2, got {}", self.repeat_promote_count),
+            });
+        }
+        if self.max_active_context == 0 {
+            return Err(RulesError::InvalidValue {
+                field: "watch.max_active_context",
+                reason: "expected >= 1, got 0".to_owned(),
+            });
+        }
         Ok(())
     }
 }
@@ -298,6 +362,7 @@ impl MonitorRules {
     pub fn validate(&self) -> Result<(), RulesError> {
         self.filter.validate()?;
         self.watchdog.validate()?;
+        self.watch.validate()?;
         validate_non_empty_strings(
             "household.non_security_cover_suffixes",
             &self.household.non_security_cover_suffixes,

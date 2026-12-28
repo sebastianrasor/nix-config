@@ -23,6 +23,8 @@ const MAX_STATUS_RESP_BYTES: u64 = 256 * 1024;
 pub struct Tier1Counts {
     pub ignore: u64,
     pub log_watch: u64,
+    #[serde(default)]
+    pub watch_promoted: u64,
     pub escalate: u64,
     pub suppressed_benign: u64,
     pub suppressed_inflight: u64,
@@ -38,6 +40,8 @@ pub struct DaemonStatus {
     pub alias_count: usize,
     pub in_flight_tier2: usize,
     pub queued_episode_events: usize,
+    #[serde(default)]
+    pub pending_watches: usize,
     pub tier1_counts: Tier1Counts,
     pub active_alerts: Vec<String>,
     pub active_clearances: Vec<String>,
@@ -55,20 +59,22 @@ impl fmt::Display for DaemonStatus {
         writeln!(
             f,
             "ha-monitor status: ws={ws} uptime={}s entities={} aliases={} in_flight_tier2={}\n\
-             tier1: ignore={} log_watch={} escalate={} suppressed_benign={} suppressed_inflight={} errors={}\n\
-             alerts={} clearances={} watchdog_cooldowns={} queued_events={}",
+             tier1: ignore={} log_watch={} watch_promoted={} escalate={} suppressed_benign={} suppressed_inflight={} errors={}\n\
+             alerts={} clearances={} pending_watches={} watchdog_cooldowns={} queued_events={}",
             self.uptime_seconds,
             self.entity_count,
             self.alias_count,
             self.in_flight_tier2,
             c.ignore,
             c.log_watch,
+            c.watch_promoted,
             c.escalate,
             c.suppressed_benign,
             c.suppressed_inflight,
             c.errors,
             self.active_alerts.len(),
             self.active_clearances.len(),
+            self.pending_watches,
             self.watchdog_active_cooldowns,
             self.queued_episode_events,
         )?;
@@ -400,9 +406,11 @@ mod tests {
                             alias_count: 80,
                             in_flight_tier2: 1,
                             queued_episode_events: 0,
+                            pending_watches: 1,
                             tier1_counts: Tier1Counts {
                                 ignore: 10,
                                 log_watch: 2,
+                                watch_promoted: 1,
                                 escalate: 1,
                                 ..Tier1Counts::default()
                             },

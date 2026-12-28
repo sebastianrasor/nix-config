@@ -8,16 +8,18 @@ use ha_monitor::alerts::AlertManager;
 use ha_monitor::coalescer::EpisodeCoalescer;
 use ha_monitor::config::MonitorConfig;
 use ha_monitor::daemon::{
-    CompletionClock, EpisodeProcessor, FlushedEpisode, StateEngine, run_audit_with,
+    CompletionClock, EpisodeProcessor, FlushedEpisode, StateEngine, WorkerItem, run_audit_with,
     run_baseline_review_with,
 };
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::journal::{JournalEntry, JournalEventRef};
 use ha_monitor::ops::LiveAuditContext;
+use ha_monitor::rules::WatchRules;
 use ha_monitor::state::{EntitiesEvent, EntityState, ShadowState};
 use ha_monitor::storage::MonitorStore;
 use ha_monitor::tier1::{Tier1Action, Tier1Error, Tier1Evaluator, Tier1Verdict};
 use ha_monitor::tier2::{Tier2Error, Tier2Runner, Tier2Verdict};
+use ha_monitor::watch_tracker::WatchTracker;
 use ha_monitor::ws_client::SyncPhase;
 use ha_monitor::{Severity, build_http_client};
 use regex::Regex;
@@ -391,7 +393,9 @@ async fn state_engine_flushes_at_exact_coalescer_deadline_without_polling() {
         SyncPhase::Live,
     );
 
-    let batch = ep_rx.recv().await.unwrap();
+    let WorkerItem::Episode(batch) = ep_rx.recv().await.unwrap() else {
+        panic!("expected coalesced Episode item");
+    };
     assert_eq!(batch.events.len(), 1);
     assert_eq!(batch.events[0].entity_id, "lock.back_door");
     assert!(batch.events[0].urgent);
@@ -908,4 +912,251 @@ async fn run_baseline_review_rolls_over_curator_on_project_change() {
         *stub.seen_conv_ids.lock().unwrap(),
         vec![None, Some("workspace-curator-1".to_owned())]
     );
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end watch persistence, ignore-eviction immunity, and Tier-2 promotion test"
+)]
+async fn log_watch_persisting_auto_promotes_and_survives_ignore_eviction() {
+    let tmp = tempdir().unwrap();
+    let cfg = Arc::new(test_config(tmp.path()));
+    let mut shadow = ShadowState::new();
+    shadow.insert_entity(EntityState::new("binary_sensor.unfamiliar_door", "on"));
+
+    let tier1 = Arc::new(StubTier1 {
+        verdict: Tier1Verdict {
+            action: Tier1Action::LogWatch,
+            reason: "Door open for 12 minutes".to_owned(),
+            note: "Keep an eye on it".to_owned(),
+            entities_of_interest: vec!["binary_sensor.unfamiliar_door".to_owned()],
+            raw_content: String::new(),
+        },
+        seen_contexts: Mutex::new(Vec::new()),
+    });
+    let tier2 = Arc::new(BlockingTier2 {
+        started: AsyncGate::new(),
+        release: AsyncGate::new(),
+        calls: Mutex::new(Vec::new()),
+    });
+    tier2.release.set();
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_ws_tx, ws_rx) = watch::channel(true);
+    let engine = StateEngine::new(alerts.clone(), ws_rx)
+        .with_shadow(shadow)
+        .with_watch_tracker(WatchTracker::with_rules(WatchRules {
+            persist_promote_seconds: 60.0,
+            ..WatchRules::default()
+        }));
+    let (handle, mut item_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
+
+    let processor = EpisodeProcessor::new(
+        Arc::clone(&cfg),
+        handle.clone(),
+        Arc::clone(&tier1),
+        Arc::clone(&tier2),
+        alerts.clone(),
+        None,
+    )
+    .with_completion_clock(CompletionClock::FlushTimestamp);
+
+    // Tier 1 emits log_watch on the unfamiliar entity.
+    let now = Utc::now();
+    processor
+        .process_episode(
+            FlushedEpisode {
+                events: vec![SemanticEvent {
+                    timestamp: now,
+                    entity_id: "binary_sensor.unfamiliar_door".to_owned(),
+                    friendly_name: "Unfamiliar Door".to_owned(),
+                    kind: EventKind::DwellExceeded,
+                    old_state: Some("on".to_owned()),
+                    new_state: "on".to_owned(),
+                    detail: "open for 12 min".to_owned(),
+                    urgent: true,
+                    aliases: vec![],
+                }],
+                context_summary: "sleep_state=Awake".to_owned(),
+                flush_ts: now,
+            },
+            None,
+        )
+        .await;
+    assert_eq!(tier2.calls.lock().unwrap().len(), 0);
+
+    // 6 unrelated [ignore] episodes do NOT evict the active [log_watch] from Tier-1 context.
+    let ignore_t1 = Arc::new(StubTier1 {
+        verdict: Tier1Verdict {
+            action: Tier1Action::Ignore,
+            reason: "routine".to_owned(),
+            note: String::new(),
+            entities_of_interest: vec![],
+            raw_content: String::new(),
+        },
+        seen_contexts: Mutex::new(Vec::new()),
+    });
+    let ignore_proc = EpisodeProcessor::new(
+        Arc::clone(&cfg),
+        handle.clone(),
+        ignore_t1,
+        Arc::clone(&tier2),
+        alerts.clone(),
+        None,
+    );
+    for i in 0..6 {
+        ignore_proc
+            .process_episode(
+                FlushedEpisode {
+                    events: vec![SemanticEvent {
+                        timestamp: now,
+                        entity_id: format!("binary_sensor.motion_{i}"),
+                        friendly_name: "Motion".to_owned(),
+                        kind: EventKind::StateChange,
+                        old_state: Some("off".to_owned()),
+                        new_state: "on".to_owned(),
+                        detail: "off -> on".to_owned(),
+                        urgent: false,
+                        aliases: vec![],
+                    }],
+                    context_summary: "sleep_state=Awake".to_owned(),
+                    flush_ts: now,
+                },
+                None,
+            )
+            .await;
+    }
+    let ctx = handle
+        .tier1_context(now + Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        ctx.recent_episodes
+            .iter()
+            .any(|s| s == "[log_watch] Door open for 12 minutes"),
+        "expected active watch to survive >5 ignore episodes, got: {:?}",
+        ctx.recent_episodes
+    );
+
+    // Advance virtual clock to the 60s persistence deadline -> engine emits PromotedWatch.
+    let promoted = item_rx.recv().await.unwrap();
+    let WorkerItem::PromotedWatch {
+        ref batch,
+        ref verdict,
+        ..
+    } = promoted
+    else {
+        panic!("expected PromotedWatch item, got: {promoted:?}");
+    };
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(batch.events[0].kind, EventKind::WatchPersisted);
+    assert_eq!(batch.events[0].entity_id, "binary_sensor.unfamiliar_door");
+    assert_eq!(verdict.action, Tier1Action::Escalate);
+    assert!(verdict.reason.contains("Auto-promoted log_watch"));
+
+    // Worker dispatches promoted watch directly to Tier-2 without re-running Tier-1.
+    let t1_calls_before = tier1.seen_contexts.lock().unwrap().len();
+    processor.process_item(promoted, None).await;
+    assert_eq!(tier1.seen_contexts.lock().unwrap().len(), t1_calls_before);
+    assert_eq!(tier2.calls.lock().unwrap().len(), 1);
+
+    let status = handle.daemon_status().await.unwrap();
+    assert_eq!(status.tier1_counts.watch_promoted, 1);
+    assert_eq!(status.pending_watches, 0);
+
+    let _ = stop_tx.send(true);
+    engine_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn log_watch_cancels_when_entity_resolves_before_deadline() {
+    let tmp = tempdir().unwrap();
+    let cfg = Arc::new(test_config(tmp.path()));
+    let tier1 = Arc::new(StubTier1 {
+        verdict: Tier1Verdict {
+            action: Tier1Action::LogWatch,
+            reason: "Door open for 12 minutes".to_owned(),
+            note: "Watch".to_owned(),
+            entities_of_interest: vec!["binary_sensor.unfamiliar_door".to_owned()],
+            raw_content: String::new(),
+        },
+        seen_contexts: Mutex::new(Vec::new()),
+    });
+    let tier2 = Arc::new(BlockingTier2 {
+        started: AsyncGate::new(),
+        release: AsyncGate::new(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_ws_tx, ws_rx) = watch::channel(true);
+    let engine = StateEngine::new(alerts.clone(), ws_rx).with_watch_tracker(
+        WatchTracker::with_rules(WatchRules {
+            persist_promote_seconds: 60.0,
+            ..WatchRules::default()
+        }),
+    );
+    let (handle, mut item_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
+
+    assert!(
+        handle
+            .send_ws_event(
+                ev(json!({"a": {"binary_sensor.unfamiliar_door": {"s": "on", "lc": 100.0}}})),
+                SyncPhase::Initial,
+            )
+            .await
+    );
+
+    let processor = EpisodeProcessor::new(cfg, handle.clone(), tier1, tier2, alerts, None);
+    let now = Utc::now();
+    processor
+        .process_episode(
+            FlushedEpisode {
+                events: vec![SemanticEvent {
+                    timestamp: now,
+                    entity_id: "binary_sensor.unfamiliar_door".to_owned(),
+                    friendly_name: "Unfamiliar Door".to_owned(),
+                    kind: EventKind::DwellExceeded,
+                    old_state: Some("on".to_owned()),
+                    new_state: "on".to_owned(),
+                    detail: "open for 12 min".to_owned(),
+                    urgent: true,
+                    aliases: vec![],
+                }],
+                context_summary: "sleep_state=Awake".to_owned(),
+                flush_ts: now,
+            },
+            None,
+        )
+        .await;
+
+    // Entity resolves to "off" before the 60s deadline -> watch cancels cleanly.
+    assert!(
+        handle
+            .send_ws_event(
+                ev(json!({"c": {"binary_sensor.unfamiliar_door": {"+": {"s": "off", "lc": 110.0}}}})),
+                SyncPhase::Live,
+            )
+            .await
+    );
+
+    // Drain the coalesced "on -> off" episode, then confirm no PromotedWatch fires past 60s.
+    let first = item_rx.recv().await.unwrap();
+    assert!(matches!(first, WorkerItem::Episode(_)));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(90), item_rx.recv())
+            .await
+            .is_err(),
+        "resolved watch should not promote"
+    );
+
+    let status = handle.daemon_status().await.unwrap();
+    assert_eq!(status.tier1_counts.watch_promoted, 0);
+    assert_eq!(status.pending_watches, 0);
+
+    let _ = stop_tx.send(true);
+    engine_task.await.unwrap();
 }

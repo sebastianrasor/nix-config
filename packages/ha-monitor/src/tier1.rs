@@ -26,7 +26,7 @@ pub const SYSTEM_PROMPT_HEADER: &str = "\
 You are Tier 1 of a two-tier Home Assistant anomaly monitor running continuously on local hardware.
 Your job is to inspect each episode of state changes in context and decide:
 - \"ignore\": ordinary, expected household operation (the default when there is a normal physical, device, or scheduled cause).
-- \"log_watch\": mildly unusual or worth noting in the daily audit, but NOT urgent enough to investigate now.
+- \"log_watch\": ambiguous or mildly unusual — wait and see (auto-promotes to Tier 2 if the state persists or repeats).
 - \"escalate\": genuinely anomalous, contradictory, unexplained fault, safety concern, or unusual cross-domain pattern that warrants immediate Tier-2 investigation using HA history/logs.
 
 Reasoning guidelines:

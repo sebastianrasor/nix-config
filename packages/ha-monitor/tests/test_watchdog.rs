@@ -123,6 +123,8 @@ fn dwell_and_flatline_detection_and_cooldown() {
 
     assert_eq!(wd.scan(&shadow, now + Duration::from_secs(60)), []);
 
+    // At +2800s: bathroom humidity crosses 45-min dwell, AND the urgent fridge door passes its
+    // 30-min urgent repeat cooldown (while non-urgent flatlined temperature remains suppressed).
     let later = wd.scan(&shadow, now + Duration::from_secs(2800));
     let later_kinds: HashSet<(EventKind, &str)> = later
         .iter()
@@ -130,10 +132,16 @@ fn dwell_and_flatline_detection_and_cooldown() {
         .collect();
     assert_eq!(
         later_kinds,
-        HashSet::from([(
-            EventKind::DwellExceeded,
-            "sensor.bathroom_1_temp_hmd_sensor_humidity"
-        )])
+        HashSet::from([
+            (
+                EventKind::DwellExceeded,
+                "sensor.bathroom_1_temp_hmd_sensor_humidity"
+            ),
+            (
+                EventKind::DwellExceeded,
+                "binary_sensor.kitchen_bosch_fridge_fridge_door"
+            ),
+        ])
     );
 
     let vac_later = wd.scan(&shadow, now + Duration::from_secs(10_000));
@@ -143,7 +151,13 @@ fn dwell_and_flatline_detection_and_cooldown() {
         .collect();
     assert_eq!(
         vac_kinds,
-        HashSet::from([(EventKind::DwellExceeded, "vacuum.laundry_room_vacuum_robot")])
+        HashSet::from([
+            (EventKind::DwellExceeded, "vacuum.laundry_room_vacuum_robot"),
+            (
+                EventKind::DwellExceeded,
+                "binary_sensor.kitchen_bosch_fridge_fridge_door"
+            ),
+        ])
     );
 
     shadow

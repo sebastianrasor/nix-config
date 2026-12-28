@@ -4,7 +4,7 @@
 //! `EpisodeCoalescer`, `SyntheticWatchdog`, and `BenignClearanceTracker` (no hot-path mutexes
 //! and no 500 ms polling loop), fed by bounded channels with explicit backpressure.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use crate::alerts::{AlertError, AlertManager};
 use crate::clearance::{BenignClearanceTracker, is_never_suppress_domain};
 use crate::coalescer::EpisodeCoalescer;
 use crate::config::{ConfigError, MonitorConfig};
-use crate::filter::{SemanticEvent, TelemetryFilter};
+use crate::filter::{EventKind, SemanticEvent, TelemetryFilter};
 use crate::journal::{
     DEFAULT_AUDIT_JOURNAL_MAX_BYTES, JournalEntry, JournalEventRef, VerdictJournal,
 };
@@ -39,6 +39,7 @@ use crate::tier2::{
     ProcessRunner, Tier2Error, Tier2Investigator, Tier2Runner, Tier2Verdict,
     archive_and_clean_conversation, is_valid_conversation_id, sync_readonly_mcp_config,
 };
+use crate::watch_tracker::{PromotionTrigger, WatchPromotion, WatchTracker};
 use crate::watchdog::SyntheticWatchdog;
 use crate::ws_client::{SyncPhase, WsLoopConfig, run_websocket_loop};
 use crate::{
@@ -49,6 +50,7 @@ const ENGINE_CHANNEL_CAPACITY: usize = 256;
 const EPISODE_CHANNEL_CAPACITY: usize = 32;
 const MAX_BACKPRESSURE_EVENTS: usize = 200;
 const RULES_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+const WATCH_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_TIER2: usize = 2;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -91,6 +93,19 @@ pub struct FlushedEpisode {
     pub events: Vec<SemanticEvent>,
     pub context_summary: String,
     pub flush_ts: DateTime<Utc>,
+}
+
+/// Work item emitted by [`StateEngine`] to the Tier-1/Tier-2 worker.
+#[derive(Debug, Clone)]
+pub enum WorkerItem {
+    /// New coalesced episode awaiting Tier-1 triage.
+    Episode(FlushedEpisode),
+    /// Previously `log_watch`ed anomaly promoted directly to Tier-2 after persisting or repeating.
+    PromotedWatch {
+        batch: FlushedEpisode,
+        verdict: Tier1Verdict,
+        recent_episodes: Vec<String>,
+    },
 }
 
 /// Snapshot of recent context requested by the worker immediately before Tier-1 evaluation.
@@ -141,7 +156,12 @@ pub enum EngineMsg {
         summary: String,
     },
     RecordWatch {
-        label: String,
+        entities_of_interest: Vec<String>,
+        event_entities: Vec<String>,
+        urgent_entities: BTreeSet<String>,
+        reason: String,
+        note: String,
+        now: DateTime<Utc>,
     },
     AdmitEscalation {
         has_urgent: bool,
@@ -330,12 +350,13 @@ fn spawn_db_writer(
     })
 }
 
-/// Single-owner actor holding all live entity, filter, coalescer, watchdog, and clearance state.
+/// Single-owner actor holding all live entity, filter, coalescer, watchdog, watch, and clearance state.
 pub struct StateEngine {
     shadow: ShadowState,
     filter: TelemetryFilter,
     coalescer: EpisodeCoalescer,
     watchdog: SyntheticWatchdog,
+    watch_tracker: WatchTracker,
     clearances: BenignClearanceTracker,
     persist_clearances: bool,
     persist_watchdog: bool,
@@ -355,6 +376,7 @@ impl std::fmt::Debug for StateEngine {
             .field("entity_count", &self.shadow.entity_count())
             .field("alias_count", &self.shadow.alias_count())
             .field("queued_events", &self.coalescer.len())
+            .field("pending_watches", &self.watch_tracker.pending_count())
             .field("in_flight_entities", &self.in_flight_entities)
             .field("tier1_counts", &self.tier1_counts)
             .field("recent_cap", &self.recent_cap)
@@ -372,6 +394,7 @@ impl StateEngine {
             filter: TelemetryFilter::new(),
             coalescer: EpisodeCoalescer::default(),
             watchdog: SyntheticWatchdog::new(),
+            watch_tracker: WatchTracker::new(),
             clearances: BenignClearanceTracker::default(),
             persist_clearances: false,
             persist_watchdog: false,
@@ -416,6 +439,12 @@ impl StateEngine {
     }
 
     #[must_use]
+    pub fn with_watch_tracker(mut self, watch_tracker: WatchTracker) -> Self {
+        self.watch_tracker = watch_tracker;
+        self
+    }
+
+    #[must_use]
     pub fn with_clearances(mut self, clearances: BenignClearanceTracker) -> Self {
         self.clearances = clearances;
         self
@@ -427,11 +456,12 @@ impl StateEngine {
         self
     }
 
-    /// Apply hot-reloaded [`MonitorRules`] across shadow state, filter, and watchdog.
+    /// Apply hot-reloaded [`MonitorRules`] across shadow state, filter, watchdog, and watch tracker.
     pub fn apply_rules(&mut self, rules: MonitorRules) {
         self.shadow.apply_rules(rules.household);
         self.filter.apply_rules(rules.filter);
         self.watchdog.apply_rules(rules.watchdog);
+        self.watch_tracker.apply_rules(rules.watch);
     }
 
     fn run_watchdog_tick(&mut self, db_tx: &mpsc::UnboundedSender<DbWrite>) {
@@ -459,7 +489,7 @@ impl StateEngine {
         }
     }
 
-    /// Spawn the actor onto the Tokio runtime and return its handle, flushed-episode receiver,
+    /// Spawn the actor onto the Tokio runtime and return its handle, worker item receiver,
     /// and join handle.
     #[must_use]
     pub fn spawn(
@@ -468,7 +498,7 @@ impl StateEngine {
         mut stop_rx: watch::Receiver<bool>,
     ) -> (
         EngineHandle,
-        mpsc::Receiver<FlushedEpisode>,
+        mpsc::Receiver<WorkerItem>,
         tokio::task::JoinHandle<Self>,
     ) {
         let (tx, mut rx) = mpsc::channel(ENGINE_CHANNEL_CAPACITY);
@@ -503,6 +533,12 @@ impl StateEngine {
                         None => std::future::pending::<()>().await,
                     }
                 };
+                let watch_sleep = async {
+                    match self.watch_tracker.next_deadline() {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 let sd_tick = async {
                     match sd_watchdog.as_mut() {
                         Some(tick) => {
@@ -521,10 +557,17 @@ impl StateEngine {
                     Some(released) = release_rx.recv() => self.release_in_flight(&released),
                     msg = rx.recv() => {
                         let Some(msg) = msg else { break; };
-                        self.handle_message(msg, &db_tx).await;
+                        if !self.handle_message(msg, &db_tx, &episode_tx).await {
+                            break;
+                        }
                     }
                     () = flush_sleep => {
                         if !self.flush_to_worker(&episode_tx) {
+                            break;
+                        }
+                    }
+                    () = watch_sleep => {
+                        if !self.promote_due_watches(&episode_tx) {
                             break;
                         }
                     }
@@ -565,6 +608,16 @@ impl StateEngine {
         self.recent_episodes.push_back(entry);
     }
 
+    fn combined_recent_episodes(&mut self, now: DateTime<Utc>) -> Vec<String> {
+        let mut combined = self.watch_tracker.active_summaries(now);
+        for item in &self.recent_episodes {
+            if !combined.contains(item) {
+                combined.push(item.clone());
+            }
+        }
+        combined
+    }
+
     fn release_in_flight(&mut self, entities: &[String]) {
         for eid in entities {
             if let Some(count) = self.in_flight_entities.get_mut(eid) {
@@ -594,7 +647,7 @@ impl StateEngine {
     }
 
     /// Returns `false` when the downstream worker channel is closed and the actor should exit.
-    fn flush_to_worker(&mut self, episode_tx: &mpsc::Sender<FlushedEpisode>) -> bool {
+    fn flush_to_worker(&mut self, episode_tx: &mpsc::Sender<WorkerItem>) -> bool {
         let now_mono = Instant::now();
         if !self.coalescer.should_flush(now_mono) {
             return true;
@@ -610,9 +663,9 @@ impl StateEngine {
             context_summary,
             flush_ts: now_wall,
         };
-        match episode_tx.try_send(batch) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(returned)) => {
+        match episode_tx.try_send(WorkerItem::Episode(batch)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(WorkerItem::PromotedWatch { .. })) => true,
+            Err(mpsc::error::TrySendError::Full(WorkerItem::Episode(returned))) => {
                 warn!(
                     event_count = returned.events.len(),
                     cap = MAX_BACKPRESSURE_EVENTS,
@@ -629,11 +682,122 @@ impl StateEngine {
         }
     }
 
+    fn promote_due_watches(&mut self, episode_tx: &mpsc::Sender<WorkerItem>) -> bool {
+        let now_mono = Instant::now();
+        let due = self.watch_tracker.drain_due(now_mono, &self.shadow);
+        if due.is_empty() {
+            return true;
+        }
+        self.dispatch_watch_promotions(due, Utc::now(), now_mono, episode_tx)
+    }
+
+    fn dispatch_watch_promotions(
+        &mut self,
+        promotions: Vec<WatchPromotion>,
+        now_wall: DateTime<Utc>,
+        now_mono: Instant,
+        episode_tx: &mpsc::Sender<WorkerItem>,
+    ) -> bool {
+        let mut grouped: BTreeMap<u64, Vec<WatchPromotion>> = BTreeMap::new();
+        for promo in promotions {
+            grouped.entry(promo.watch_id).or_default().push(promo);
+        }
+
+        let recent_episodes = self.combined_recent_episodes(now_wall);
+        let context_summary = self.shadow.build_context_summary(now_wall);
+
+        for group in grouped.into_values() {
+            let mut events = Vec::with_capacity(group.len());
+            let mut entities_of_interest = Vec::with_capacity(group.len());
+            for promo in &group {
+                let (friendly_name, aliases) = self.shadow.entity(&promo.entity_id).map_or_else(
+                    || (promo.entity_id.clone(), Vec::new()),
+                    |e| (e.friendly_name().into_owned(), e.aliases.clone()),
+                );
+                let elapsed_mins =
+                    ((now_wall - promo.watched_since).as_seconds_f64() / 60.0).max(0.0);
+                let detail = match promo.trigger {
+                    PromotionTrigger::Persisted => format!(
+                        "still '{}' {:.0} min after earlier log_watch",
+                        promo.observed_state, elapsed_mins
+                    ),
+                    PromotionTrigger::Repeated { count } => format!(
+                        "watched {count}x in window while '{}' (first watched {:.0} min ago)",
+                        promo.observed_state, elapsed_mins
+                    ),
+                };
+                entities_of_interest.push(promo.entity_id.clone());
+                events.push(SemanticEvent {
+                    timestamp: now_wall,
+                    entity_id: promo.entity_id.clone(),
+                    friendly_name,
+                    kind: EventKind::WatchPersisted,
+                    old_state: Some(promo.observed_state.clone()),
+                    new_state: promo.observed_state.clone(),
+                    detail,
+                    urgent: promo.urgent,
+                    aliases,
+                });
+            }
+
+            let first = &group[0];
+            let orig_label = if first.reason.is_empty() {
+                first.note.as_str()
+            } else {
+                first.reason.as_str()
+            };
+            let trigger_desc = match first.trigger {
+                PromotionTrigger::Persisted => "persisted in watched state".to_owned(),
+                PromotionTrigger::Repeated { count } => format!("repeated {count}x"),
+            };
+            let verdict = Tier1Verdict {
+                action: Tier1Action::Escalate,
+                reason: format!("Auto-promoted log_watch ({trigger_desc}): {orig_label}"),
+                note: first.note.clone(),
+                entities_of_interest,
+                raw_content: String::new(),
+            };
+            let item = WorkerItem::PromotedWatch {
+                batch: FlushedEpisode {
+                    events,
+                    context_summary: context_summary.clone(),
+                    flush_ts: now_wall,
+                },
+                verdict,
+                recent_episodes: recent_episodes.clone(),
+            };
+
+            match episode_tx.try_send(item) {
+                Ok(()) => {
+                    self.tier1_counts.watch_promoted += 1;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    warn!(
+                        entity_count = group.len(),
+                        "Worker channel full; re-arming promoted watch"
+                    );
+                    self.watch_tracker
+                        .requeue_promotions(group, now_mono + WATCH_RETRY_BACKOFF);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    error!("Episode worker channel closed; initiating daemon shutdown");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "central single-owner actor message dispatch"
     )]
-    async fn handle_message(&mut self, msg: EngineMsg, db_tx: &mpsc::UnboundedSender<DbWrite>) {
+    async fn handle_message(
+        &mut self,
+        msg: EngineMsg,
+        db_tx: &mpsc::UnboundedSender<DbWrite>,
+        episode_tx: &mpsc::Sender<WorkerItem>,
+    ) -> bool {
         match msg {
             EngineMsg::AliasesLoaded(aliases) => {
                 let count = aliases.len();
@@ -645,7 +809,7 @@ impl StateEngine {
             }
             EngineMsg::GetTier1Context { now, reply } => {
                 let ctx = Tier1Context {
-                    recent_episodes: self.recent_episodes.iter().cloned().collect(),
+                    recent_episodes: self.combined_recent_episodes(now),
                     cleared_notes: self.clearances.active_notes(now),
                 };
                 let _ = reply.send(ctx);
@@ -657,9 +821,37 @@ impl StateEngine {
                 self.tier1_counts.ignore += 1;
                 self.push_recent(summary);
             }
-            EngineMsg::RecordWatch { label } => {
+            EngineMsg::RecordWatch {
+                entities_of_interest,
+                event_entities,
+                urgent_entities,
+                reason,
+                note,
+                now,
+            } => {
                 self.tier1_counts.log_watch += 1;
+                let label = if reason.is_empty() {
+                    note.as_str()
+                } else {
+                    reason.as_str()
+                };
                 self.push_recent(format!("[log_watch] {label}"));
+                let now_mono = Instant::now();
+                let immediate = self.watch_tracker.record_watch(
+                    &entities_of_interest,
+                    &event_entities,
+                    &urgent_entities,
+                    &reason,
+                    &note,
+                    &self.shadow,
+                    now,
+                    now_mono,
+                );
+                if !immediate.is_empty()
+                    && !self.dispatch_watch_promotions(immediate, now, now_mono, episode_tx)
+                {
+                    return false;
+                }
             }
             EngineMsg::AdmitEscalation {
                 has_urgent,
@@ -695,6 +887,8 @@ impl StateEngine {
                             .into_iter()
                             .filter(|eid| !eid.is_empty())
                             .collect();
+                        let cleared_list: Vec<String> = cleared.iter().cloned().collect();
+                        self.watch_tracker.clear_entities(&cleared_list);
                         let clearance_note = if !suggested_baseline_note.is_empty() {
                             suggested_baseline_note
                         } else if !title.is_empty() {
@@ -728,6 +922,7 @@ impl StateEngine {
                             alias_count: self.shadow.alias_count(),
                             in_flight_tier2: self.in_flight_entities.values().sum(),
                             queued_episode_events: self.coalescer.len(),
+                            pending_watches: self.watch_tracker.pending_count(),
                             tier1_counts: self.tier1_counts.clone(),
                             active_alerts: Vec::new(),
                             active_clearances: self.clearances.active_notes(now),
@@ -755,6 +950,7 @@ impl StateEngine {
                 }
             }
         }
+        true
     }
 
     async fn handle_ws_event(
@@ -771,6 +967,7 @@ impl StateEngine {
         let changes = self.shadow.apply_event(event, Some(now_wall));
         let ctx = self.shadow.household_context();
         if phase == SyncPhase::Initial {
+            self.watch_tracker.reconcile_with_shadow(&self.shadow);
             for ch in &changes {
                 if let Some(entity) = self.shadow.entity(&ch.entity_id) {
                     let _ = self.filter.process(ch, entity, &ctx, |id| {
@@ -789,6 +986,10 @@ impl StateEngine {
 
         let mut feedback_fps = Vec::new();
         for ch in &changes {
+            if ch.old_state.as_deref() != Some(ch.new_state.as_str()) {
+                self.watch_tracker
+                    .on_entity_state_changed(&ch.entity_id, &ch.new_state);
+            }
             if ch.entity_id == self.shadow.feedback_entity()
                 && !ch.new_state.is_empty()
                 && ch.old_state.as_deref() != Some(ch.new_state.as_str())
@@ -858,6 +1059,7 @@ impl StateEngine {
         }
 
         self.tier1_counts.escalate += 1;
+        self.watch_tracker.clear_entities(&event_entities);
         for eid in &event_entities {
             *self.in_flight_entities.entry(eid.clone()).or_insert(0) += 1;
         }
@@ -945,11 +1147,22 @@ where
         t1: Tier1Verdict,
         now: DateTime<Utc>,
     ) {
+        let event_entities = unique_sorted_entities(&events);
+        let urgent_entities: BTreeSet<String> = events
+            .iter()
+            .filter(|ev| ev.urgent && !ev.entity_id.is_empty())
+            .map(|ev| ev.entity_id.clone())
+            .collect();
         let _ = self
             .engine
             .tx
             .send(EngineMsg::RecordWatch {
-                label: t1.label().to_owned(),
+                entities_of_interest: t1.entities_of_interest.clone(),
+                event_entities,
+                urgent_entities,
+                reason: t1.reason.clone(),
+                note: t1.note.clone(),
+                now,
             })
             .await;
         self.append_journal_blocking(now, move |alerts, ts| {
@@ -986,6 +1199,27 @@ where
             );
         })
         .await;
+    }
+
+    /// Process a [`WorkerItem`] emitted by [`StateEngine`], either triaging a new episode through
+    /// Tier-1 or dispatching a persisted/repeated watch promotion directly to Tier-2.
+    pub async fn process_item(&self, item: WorkerItem, tier2_tasks: Option<&mut JoinSet<()>>) {
+        match item {
+            WorkerItem::Episode(batch) => self.process_episode(batch, tier2_tasks).await,
+            WorkerItem::PromotedWatch {
+                batch,
+                verdict,
+                recent_episodes,
+            } => {
+                info!(
+                    event_count = batch.events.len(),
+                    reason = %verdict.reason,
+                    "Promoting persisted/repeated log_watch directly to Tier-2"
+                );
+                self.handle_escalation(batch, verdict, recent_episodes, tier2_tasks)
+                    .await;
+            }
+        }
     }
 
     /// Process a single flushed episode: run Tier-1 triage, consult the state actor for
@@ -1478,6 +1712,7 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
         .with_filter(TelemetryFilter::with_rules(initial_rules.filter))
         .with_coalescer(coalescer)
         .with_watchdog(watchdog)
+        .with_watch_tracker(WatchTracker::with_rules(initial_rules.watch))
         .with_clearances(clearances)
         .with_rules_loader(rules_loader);
     let (engine_handle, mut episode_rx, engine_task) =
@@ -1573,7 +1808,7 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
                 }
                 received = episode_rx.recv() => received,
             };
-            let Some(batch) = item else {
+            let Some(item) = item else {
                 break;
             };
             // Cancel in-flight Tier-1 HTTP immediately on shutdown.
@@ -1583,7 +1818,7 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
                         break;
                     }
                 }
-                () = processor.process_episode(batch, Some(&mut tier2_tasks)) => {}
+                () = processor.process_item(item, Some(&mut tier2_tasks)) => {}
             }
         }
         tier2_tasks.abort_all();

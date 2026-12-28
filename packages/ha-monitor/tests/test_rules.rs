@@ -29,7 +29,12 @@ fn partial_json_overrides_preserve_defaults_and_reject_unknown_or_invalid_values
             },
             "watchdog": {
                 "door_dwell_seconds": 900.0,
+                "urgent_repeat_cooldown_seconds": 1200.0,
                 "skip_flatline_substrings": ["custom_sensor"]
+            },
+            "watch": {
+                "persist_promote_seconds": 600.0,
+                "repeat_promote_count": 4
             },
             "household": {
                 "sleep_state_entity": "input_select.custom_sleep"
@@ -41,6 +46,9 @@ fn partial_json_overrides_preserve_defaults_and_reject_unknown_or_invalid_values
     assert!((custom.filter.branch_power_deadband - 250.0).abs() < f64::EPSILON);
     assert!((custom.filter.temp_deadband - 2.0).abs() < f64::EPSILON);
     assert!((custom.watchdog.door_dwell_seconds - 900.0).abs() < f64::EPSILON);
+    assert!((custom.watchdog.urgent_repeat_cooldown_seconds - 1200.0).abs() < f64::EPSILON);
+    assert!((custom.watch.persist_promote_seconds - 600.0).abs() < f64::EPSILON);
+    assert_eq!(custom.watch.repeat_promote_count, 4);
     assert_eq!(
         custom.household.sleep_state_entity,
         "input_select.custom_sleep"
@@ -50,12 +58,21 @@ fn partial_json_overrides_preserve_defaults_and_reject_unknown_or_invalid_values
     let unknown = MonitorRules::from_json_str(r#"{"filter": {"typo_key": 1}}"#).unwrap_err();
     assert!(matches!(unknown, RulesError::Json(_)));
 
-    // Non-positive deadband is rejected.
+    // Non-positive deadband and invalid watch repeat count are rejected.
     let invalid = MonitorRules::from_json_str(r#"{"filter": {"temp_deadband": 0}}"#).unwrap_err();
     assert!(matches!(
         invalid,
         RulesError::InvalidValue {
             field: "filter.temp_deadband",
+            ..
+        }
+    ));
+    let invalid_watch =
+        MonitorRules::from_json_str(r#"{"watch": {"repeat_promote_count": 1}}"#).unwrap_err();
+    assert!(matches!(
+        invalid_watch,
+        RulesError::InvalidValue {
+            field: "watch.repeat_promote_count",
             ..
         }
     ));

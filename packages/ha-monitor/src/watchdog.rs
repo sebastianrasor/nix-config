@@ -313,7 +313,7 @@ impl SyntheticWatchdog {
     ) {
         let key = (kind, eid.to_owned());
         ctx.active_keys.insert(key.clone());
-        if self.should_emit(key, ctx.now) {
+        if self.should_emit(key, urgent, ctx.now) {
             ctx.events.push(SemanticEvent {
                 timestamp: ctx.now,
                 entity_id: eid.to_owned(),
@@ -328,9 +328,14 @@ impl SyntheticWatchdog {
         }
     }
 
-    fn should_emit(&mut self, key: (EventKind, String), now: DateTime<Utc>) -> bool {
+    fn should_emit(&mut self, key: (EventKind, String), urgent: bool, now: DateTime<Utc>) -> bool {
+        let cooldown = if urgent {
+            self.rules.urgent_repeat_cooldown_seconds
+        } else {
+            self.rules.repeat_cooldown_seconds
+        };
         if let Some(prev) = self.last_emitted.get(&key)
-            && (now - *prev).as_seconds_f64() < self.rules.repeat_cooldown_seconds
+            && (now - *prev).as_seconds_f64() < cooldown
         {
             return false;
         }
