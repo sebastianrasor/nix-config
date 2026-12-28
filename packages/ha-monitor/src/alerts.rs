@@ -1,8 +1,8 @@
 //! Alert cooldown tracking, baseline suggestions, notification actions, and webhook delivery.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use crate::config::MonitorConfig;
 use crate::journal::{JournalEntry, summarize_audit_journal};
 use crate::storage::{ActiveAlertRecord, MonitorStore, StorageError};
 use crate::tier2::Tier2Verdict;
-use crate::{Severity, entity_domain, normalize_whitespace, truncate_chars};
+use crate::{Severity, entity_domain, normalize_whitespace, truncate_chars, write_atomic};
 
 pub const SAFE_REMEDIATION_SERVICES: &[&str] = &[
     "cover.close_cover",
@@ -36,11 +36,18 @@ pub const MAX_ACTION_TITLE_LEN: usize = 24;
 #[derive(Debug, thiserror::Error)]
 pub enum AlertError {
     #[error("HTTP webhook error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Storage error: {0}")]
     Storage(#[from] StorageError),
+}
+
+impl From<reqwest::Error> for AlertError {
+    fn from(err: reqwest::Error) -> Self {
+        // Strip the request URL so secret webhook bearer tokens never leak into logs.
+        Self::Http(err.without_url())
+    }
 }
 
 /// Home Assistant `mobile_app` actionable notification button.
@@ -63,12 +70,38 @@ struct WebhookPayload<'a> {
 }
 
 fn sanitize_token_segment(value: &str, max_len: usize) -> String {
-    let collapsed = value
-        .replace('|', "_")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("_");
+    let cleaned: String = value
+        .chars()
+        .map(|c| {
+            if c == '|' || c == '`' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join("_");
     truncate_chars(&collapsed, max_len).to_owned()
+}
+
+fn lock_file_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    path.with_file_name(format!(".{name}.lock"))
+}
+
+fn has_matching_note(existing: &str, cleaned_note: &str) -> bool {
+    existing.lines().any(|raw_line| {
+        let Some(bullet) = raw_line.trim().strip_prefix("- ") else {
+            return false;
+        };
+        let body = bullet
+            .strip_prefix('`')
+            .and_then(|rest| rest.split_once("`: "))
+            .map_or(bullet, |(_, text)| text);
+        normalize_whitespace(body) == cleaned_note
+    })
 }
 
 /// Build validated HA `mobile_app` notification actions (max 2 safe actions + 1 learn button).
@@ -277,7 +310,7 @@ impl AlertManager {
         summarize_audit_journal(&lines, max_bytes)
     }
 
-    fn locked_append_file(
+    fn locked_update_file(
         &self,
         path: &Path,
         build: impl FnOnce(&str) -> Option<String>,
@@ -288,16 +321,29 @@ impl AlertManager {
         {
             fs::create_dir_all(parent)?;
         }
-        let existing = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_file_path(path))?;
+        lock_file.lock()?;
+        let (existing, existing_mode) = match fs::read_to_string(path) {
+            Ok(text) => {
+                let mode = fs::metadata(path)
+                    .ok()
+                    .map(|m| m.permissions().mode() & 0o777);
+                (text, mode)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
             Err(err) => return Err(err),
         };
         let Some(chunk) = build(&existing) else {
             return Ok(false);
         };
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(chunk.as_bytes())?;
+        let mut updated = existing;
+        updated.push_str(&chunk);
+        write_atomic(path, updated.as_bytes(), existing_mode)?;
         Ok(true)
     }
 
@@ -311,9 +357,15 @@ impl AlertManager {
         if cleaned.is_empty() {
             return false;
         }
+        let safe_fp = sanitize_token_segment(fingerprint, 80);
+        let fp_label = if safe_fp.is_empty() {
+            "unknown"
+        } else {
+            safe_fp.as_str()
+        };
         let path = &self.inner.paths.suggested_notes_file;
-        match self.locked_append_file(path, |existing| {
-            if existing.contains(&cleaned) {
+        match self.locked_update_file(path, |existing| {
+            if has_matching_note(existing, &cleaned) {
                 return None;
             }
             let header = if existing.is_empty() {
@@ -321,7 +373,7 @@ impl AlertManager {
             } else {
                 ""
             };
-            Some(format!("{header}- `{fingerprint}`: {cleaned}\n"))
+            Some(format!("{header}- `{fp_label}`: {cleaned}\n"))
         }) {
             Ok(written) => written,
             Err(err) => {
@@ -339,23 +391,44 @@ impl AlertManager {
     #[must_use]
     pub fn read_suggested_notes(&self) -> Vec<String> {
         let _guard = self.inner.file_lock.lock().expect("file mutex poisoned");
-        fs::read_to_string(&self.inner.paths.suggested_notes_file).map_or_default(|text| {
-            text.lines()
+        let path = &self.inner.paths.suggested_notes_file;
+        let lock_file = match File::open(lock_file_path(path)) {
+            Ok(f) => Some(f),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "Failed to open notes lock file");
+                None
+            }
+        };
+        if let Some(ref f) = lock_file
+            && let Err(err) = f.lock_shared()
+        {
+            warn!(path = %path.display(), error = %err, "Failed to lock notes file for reading");
+        }
+        match fs::read_to_string(path) {
+            Ok(text) => text
+                .lines()
                 .map(str::trim)
                 .filter(|line| line.starts_with("- "))
                 .map(str::to_owned)
-                .collect()
-        })
+                .collect(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "Failed to read suggested baseline notes");
+                Vec::new()
+            }
+        }
     }
 
     #[must_use]
     pub fn last_reviewed_notes_hash(&self) -> String {
-        self.inner
-            .store
-            .get_meta("last_reviewed_notes_hash")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        match self.inner.store.get_meta("last_reviewed_notes_hash") {
+            Ok(opt) => opt.unwrap_or_default(),
+            Err(err) => {
+                warn!(error = %err, "Failed to read last reviewed notes hash");
+                String::new()
+            }
+        }
     }
 
     pub fn record_reviewed_notes_hash(&self, digest: &str) {
@@ -418,8 +491,8 @@ impl AlertManager {
         if cleaned.is_empty() {
             return None;
         }
-        if let Err(err) = self.locked_append_file(baseline_path, |existing| {
-            if existing.contains(&cleaned) {
+        if let Err(err) = self.locked_update_file(baseline_path, |existing| {
+            if has_matching_note(existing, &cleaned) {
                 return None;
             }
             let sep = if !existing.is_empty() && !existing.ends_with('\n') {
@@ -451,7 +524,7 @@ impl AlertManager {
         &self,
         url: &str,
         payload: &WebhookPayload<'_>,
-    ) -> Result<u16, AlertError> {
+    ) -> Result<bool, AlertError> {
         let timeout = self
             .inner
             .options
@@ -465,7 +538,18 @@ impl AlertManager {
             .json(payload)
             .send()
             .await?;
-        Ok(resp.status().as_u16())
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(true);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let body_preview = truncate_chars(&body, 400);
+        warn!(
+            status = status.as_u16(),
+            body = %body_preview,
+            "Webhook returned non-2xx status"
+        );
+        Ok(false)
     }
 
     /// Deliver an informational nudge notification (used after baseline curation).
@@ -479,7 +563,15 @@ impl AlertManager {
         title: &str,
         message: &str,
     ) -> Result<bool, AlertError> {
-        let Some(webhook_url) = read_webhook_url(&self.inner.paths.webhook_url_file) else {
+        let webhook_path = self.inner.paths.webhook_url_file.clone();
+        let webhook_url = tokio::task::spawn_blocking(move || read_webhook_url(&webhook_path))
+            .await
+            .map_err(|err| AlertError::Io(std::io::Error::other(err)))?;
+        let Some(webhook_url) = webhook_url else {
+            warn!(
+                path = %self.inner.paths.webhook_url_file.display(),
+                "Webhook URL file missing or empty; skipping info nudge"
+            );
             return Ok(false);
         };
         let payload = WebhookPayload {
@@ -491,7 +583,7 @@ impl AlertManager {
             evidence: &[],
             actions: &[],
         };
-        Ok((200..300).contains(&self.post_webhook(&webhook_url, &payload).await?))
+        self.post_webhook(&webhook_url, &payload).await
     }
 
     /// Record any baseline note and deliver an alert webhook when cooldown rules permit.
@@ -506,13 +598,34 @@ impl AlertManager {
         valid_entities: Option<&BTreeSet<String>>,
     ) -> Result<bool, AlertError> {
         if !verdict.suggested_baseline_note.is_empty() {
-            self.record_baseline_note(&verdict.suggested_baseline_note, &verdict.fingerprint);
+            let mgr = self.clone();
+            let note = verdict.suggested_baseline_note.clone();
+            let fp = verdict.fingerprint.clone();
+            let _ = tokio::task::spawn_blocking(move || mgr.record_baseline_note(&note, &fp)).await;
         }
         let _dispatch_guard = self.inner.dispatch_lock.lock().await;
-        if !self.should_notify(verdict, now) {
+        let should_and_url = {
+            let mgr = self.clone();
+            let v = verdict.clone();
+            tokio::task::spawn_blocking(move || {
+                if !mgr.should_notify(&v, now) {
+                    return None;
+                }
+                let url = read_webhook_url(&mgr.inner.paths.webhook_url_file);
+                Some(url)
+            })
+            .await
+            .map_err(|err| AlertError::Io(std::io::Error::other(err)))?
+        };
+        let Some(maybe_url) = should_and_url else {
             return Ok(false);
-        }
-        let Some(webhook_url) = read_webhook_url(&self.inner.paths.webhook_url_file) else {
+        };
+        let Some(webhook_url) = maybe_url else {
+            warn!(
+                path = %self.inner.paths.webhook_url_file.display(),
+                fingerprint = %verdict.fingerprint,
+                "Webhook URL file missing or empty; skipping alert notification"
+            );
             return Ok(false);
         };
         let actions =
@@ -526,8 +639,7 @@ impl AlertManager {
             evidence: &verdict.evidence,
             actions: &actions,
         };
-        let status = self.post_webhook(&webhook_url, &payload).await?;
-        if !(200..300).contains(&status) {
+        if !self.post_webhook(&webhook_url, &payload).await? {
             return Ok(false);
         }
         let safe_fp = sanitize_token_segment(&verdict.fingerprint, 80);
@@ -549,12 +661,18 @@ impl AlertManager {
             summary: truncate_chars(&verdict.message, 240).to_owned(),
             title: verdict.title.clone(),
         };
-        self.inner.store.upsert_active_alert(
-            &verdict.fingerprint,
-            &record,
-            (!safe_fp.is_empty()).then_some(safe_fp.as_str()),
-            (!learned_note.is_empty()).then_some(learned_note.as_str()),
-        )?;
+        let store = self.inner.store.clone();
+        let fp = verdict.fingerprint.clone();
+        tokio::task::spawn_blocking(move || {
+            store.upsert_active_alert(
+                &fp,
+                &record,
+                (!safe_fp.is_empty()).then_some(safe_fp.as_str()),
+                (!learned_note.is_empty()).then_some(learned_note.as_str()),
+            )
+        })
+        .await
+        .map_err(|err| AlertError::Io(std::io::Error::other(err)))??;
         Ok(true)
     }
 }

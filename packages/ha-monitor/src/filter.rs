@@ -78,6 +78,11 @@ pub const IGNORED_SUBSTRINGS: &[&str] = &[
     "_esphome_version",
 ];
 
+/// Substrings that indicate telemetry noise on `sensor` entities without suppressing
+/// fault/alert entities in discrete domains (e.g., `binary_sensor.ups_current_fault`).
+const SENSOR_SCOPED_IGNORED_SUBSTRINGS: &[&str] =
+    &["_battery", "_current", "_active_current", "_pressure"];
+
 pub const FAULT_STATES: &[&str] = &[
     "unavailable",
     "unknown",
@@ -156,7 +161,7 @@ fn is_fridge_power(entity_id: &str) -> bool {
 }
 
 fn parse_float(value: &str) -> Option<f64> {
-    value.trim().parse::<f64>().ok()
+    value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn format_with_unit(value: Option<&str>, unit: &str) -> String {
@@ -187,8 +192,23 @@ fn format_sensor_value(value: Option<&str>, device_class: &str, unit: &str) -> S
     }
 }
 
-fn build_matcher(patterns: &[String]) -> AhoCorasick {
-    AhoCorasick::new(patterns).expect("valid literal substring matcher")
+fn build_matchers(patterns: &[String]) -> (AhoCorasick, AhoCorasick) {
+    let mut general = Vec::new();
+    let mut sensor_only = Vec::new();
+    for pat in patterns {
+        if pat.is_empty() {
+            continue;
+        }
+        if SENSOR_SCOPED_IGNORED_SUBSTRINGS.contains(&pat.as_str()) {
+            sensor_only.push(pat.as_str());
+        } else {
+            general.push(pat.as_str());
+        }
+    }
+    (
+        AhoCorasick::new(general).expect("valid literal substring matcher"),
+        AhoCorasick::new(sensor_only).expect("valid sensor substring matcher"),
+    )
 }
 
 /// Strips config chatter and numeric micro-jitter without dropping real events.
@@ -196,6 +216,7 @@ fn build_matcher(patterns: &[String]) -> AhoCorasick {
 pub struct TelemetryFilter {
     rules: FilterRules,
     ignored_matcher: AhoCorasick,
+    sensor_ignored_matcher: AhoCorasick,
     last_emitted_numeric: HashMap<String, f64>,
 }
 
@@ -213,17 +234,20 @@ impl TelemetryFilter {
 
     #[must_use]
     pub fn with_rules(rules: FilterRules) -> Self {
-        let ignored_matcher = build_matcher(&rules.ignored_substrings);
+        let (ignored_matcher, sensor_ignored_matcher) = build_matchers(&rules.ignored_substrings);
         Self {
             rules,
             ignored_matcher,
+            sensor_ignored_matcher,
             last_emitted_numeric: HashMap::new(),
         }
     }
 
     /// Hot-swap filter rules while preserving tracked numeric baselines.
     pub fn apply_rules(&mut self, rules: FilterRules) {
-        self.ignored_matcher = build_matcher(&rules.ignored_substrings);
+        let (ignored_matcher, sensor_ignored_matcher) = build_matchers(&rules.ignored_substrings);
+        self.ignored_matcher = ignored_matcher;
+        self.sensor_ignored_matcher = sensor_ignored_matcher;
         self.rules = rules;
     }
 
@@ -274,7 +298,10 @@ impl TelemetryFilter {
         if IGNORED_DOMAINS.contains(&dom) || self.ignored_matcher.is_match(eid) {
             return None;
         }
-        if eid.contains("_voltage") && !self.is_phase_voltage(eid) {
+        if dom == "sensor"
+            && (self.sensor_ignored_matcher.is_match(eid)
+                || (eid.contains("_voltage") && !self.is_phase_voltage(eid)))
+        {
             return None;
         }
 

@@ -73,6 +73,17 @@ impl BenignClearanceTracker {
         }
     }
 
+    /// Return `true` if a SQLite store is attached for persistence.
+    #[must_use]
+    pub const fn has_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Detach the SQLite store handle so callers can persist snapshots off the async runtime.
+    pub fn detach_store(&mut self) {
+        self.store = None;
+    }
+
     fn persist(&self) {
         if let Some(store) = &self.store
             && let Err(err) = store.save_benign_clearances(&self.snapshot())
@@ -95,9 +106,14 @@ impl BenignClearanceTracker {
         let cooldown_exp = now + self.cooldown;
         let note_exp = now + self.context_ttl;
         let mut recorded_entities = BTreeSet::new();
+        let mut saw_never_suppress = false;
         for eid in entities {
             let clean_eid = eid.as_ref().trim();
-            if !clean_eid.contains('.') || is_never_suppress_domain(clean_eid) {
+            if !clean_eid.contains('.') {
+                continue;
+            }
+            if is_never_suppress_domain(clean_eid) {
+                saw_never_suppress = true;
                 continue;
             }
             self.entity_cooldowns
@@ -106,7 +122,9 @@ impl BenignClearanceTracker {
         }
 
         let cleaned_note = normalize_whitespace(note);
-        if !cleaned_note.is_empty() {
+        let skip_note =
+            cleaned_note.is_empty() || (saw_never_suppress && recorded_entities.is_empty());
+        if !skip_note {
             self.notes.retain(|(_, ents, existing)| {
                 existing != &cleaned_note
                     && (recorded_entities.is_empty() || ents != &recorded_entities)
@@ -122,19 +140,19 @@ impl BenignClearanceTracker {
 
     pub fn is_suppressed(&mut self, events: &[SemanticEvent], now: DateTime<Utc>) -> bool {
         let has_urgent = events.iter().any(|ev| ev.urgent);
-        let entities: Vec<String> = events
+        let entities: Vec<&str> = events
             .iter()
             .filter(|ev| !ev.entity_id.is_empty())
-            .map(|ev| ev.entity_id.clone())
+            .map(|ev| ev.entity_id.as_str())
             .collect();
         self.is_suppressed_entities(has_urgent, &entities, now)
     }
 
     /// Check suppression directly from unique entity IDs and urgency flag without cloning events.
-    pub fn is_suppressed_entities(
+    pub fn is_suppressed_entities<S: AsRef<str>>(
         &mut self,
         has_urgent: bool,
-        entities: &[String],
+        entities: &[S],
         now: DateTime<Utc>,
     ) -> bool {
         self.prune(now);
@@ -142,9 +160,10 @@ impl BenignClearanceTracker {
             return false;
         }
         entities.iter().all(|eid| {
+            let eid = eid.as_ref();
             !eid.is_empty()
                 && !is_never_suppress_domain(eid)
-                && self.entity_cooldowns.contains_key(eid.as_str())
+                && self.entity_cooldowns.contains_key(eid)
         })
     }
 

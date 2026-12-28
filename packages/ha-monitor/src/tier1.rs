@@ -1,6 +1,7 @@
 //! Tier-1 local semantic watcher backed by llama.cpp OpenAI-compatible HTTP API.
 
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
@@ -10,13 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
+use tracing::warn;
 use url::Url;
 
 use crate::filter::{EventKind, SemanticEvent};
 use crate::{
-    build_http_client, format_bullets, format_local_time, format_str_list, json_scalar_to_str,
-    truncate_chars,
+    append_url_path, build_http_client, format_bullets, format_local_time, format_str_list,
+    json_scalar_to_str, truncate_chars,
 };
+
+const DEFAULT_MISSING_BASELINE: &str = "(No home baseline file found yet.)";
 
 pub const SYSTEM_PROMPT_HEADER: &str = "\
 You are Tier 1 of a two-tier Home Assistant anomaly monitor running continuously on local hardware.
@@ -63,9 +67,15 @@ static FENCED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, thiserror::Error)]
 pub enum Tier1Error {
     #[error("HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("Tier-1 HTTP error {status}: {body}")]
     HttpStatus { status: u16, body: String },
+}
+
+impl From<reqwest::Error> for Tier1Error {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err.without_url())
+    }
 }
 
 /// Valid Tier-1 triage actions.
@@ -263,6 +273,7 @@ pub trait Tier1Evaluator: Send + Sync {
 #[derive(Debug)]
 struct BaselineCache {
     mtime: Option<SystemTime>,
+    loaded: bool,
     content: String,
 }
 
@@ -272,16 +283,59 @@ fn map_trimmed(map: &Map<String, Value>, key: &str) -> String {
         .map_or_else(String::new, |v| json_scalar_to_str(v).trim().to_owned())
 }
 
-fn completions_endpoint(llama_url: &Url) -> Url {
-    let mut endpoint = llama_url.clone();
-    endpoint.set_query(None);
-    endpoint.set_fragment(None);
-    let path = format!(
-        "{}/v1/chat/completions",
-        endpoint.path().trim_end_matches('/')
-    );
-    endpoint.set_path(&path);
-    endpoint
+/// Parse a `llama-server` response envelope, falling back to `log_watch` on malformed output.
+#[must_use]
+pub fn parse_response(body: &Value) -> Tier1Verdict {
+    let fallback = |reason: &str, raw_text: &str, raw_content: String| Tier1Verdict {
+        action: Tier1Action::LogWatch,
+        reason: reason.to_owned(),
+        note: truncate_chars(raw_text, 240).to_owned(),
+        entities_of_interest: Vec::new(),
+        raw_content,
+    };
+    let Some(content_val) = body.pointer("/choices/0/message/content") else {
+        return fallback(
+            "Malformed llama-server response envelope",
+            &body.to_string(),
+            String::new(),
+        );
+    };
+    let content = match content_val {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let Some(parsed) = extract_json_object(&content) else {
+        return fallback(
+            "Failed to parse JSON verdict from Tier 1",
+            &content,
+            content.clone(),
+        );
+    };
+    let Some(action_raw) = parsed.get("action").and_then(Value::as_str) else {
+        return fallback(
+            "Tier-1 JSON verdict missing 'action' field",
+            &content,
+            content.clone(),
+        );
+    };
+    let action = Tier1Action::parse_lossy(action_raw);
+    let entities_of_interest = parsed
+        .get("entities_of_interest")
+        .and_then(Value::as_array)
+        .map_or_default(|items| {
+            items
+                .iter()
+                .map(|item| json_scalar_to_str(item).into_owned())
+                .collect()
+        });
+    Tier1Verdict {
+        action,
+        reason: map_trimmed(&parsed, "reason"),
+        note: map_trimmed(&parsed, "note"),
+        entities_of_interest,
+        raw_content: content,
+    }
 }
 
 /// Calls local `llama-server` with a KV-cache-friendly stable system prompt.
@@ -321,13 +375,14 @@ impl Tier1Watcher {
         client: reqwest::Client,
     ) -> Self {
         Self {
-            endpoint: completions_endpoint(llama_url),
+            endpoint: append_url_path(llama_url, "/v1/chat/completions"),
             baseline_file: baseline_file.into(),
             timeout,
             client,
             cache: Arc::new(Mutex::new(BaselineCache {
                 mtime: None,
-                content: "(No home baseline file found yet.)".to_owned(),
+                loaded: false,
+                content: DEFAULT_MISSING_BASELINE.to_owned(),
             })),
         }
     }
@@ -341,15 +396,46 @@ impl Tier1Watcher {
     #[must_use]
     pub async fn load_baseline(&self) -> String {
         let mut guard = self.cache.lock().await;
-        let Ok(meta) = tokio::fs::metadata(&self.baseline_file).await else {
-            return guard.content.clone();
+        let meta = match tokio::fs::metadata(&self.baseline_file).await {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if guard.loaded || guard.content != DEFAULT_MISSING_BASELINE {
+                    guard.mtime = None;
+                    guard.loaded = false;
+                    DEFAULT_MISSING_BASELINE.clone_into(&mut guard.content);
+                }
+                return guard.content.clone();
+            }
+            Err(err) => {
+                warn!(
+                    path = %self.baseline_file.display(),
+                    error = %err,
+                    "Failed to stat home baseline file; keeping cached copy"
+                );
+                return guard.content.clone();
+            }
         };
         let modified = meta.modified().ok();
-        if guard.mtime != modified
-            && let Ok(text) = tokio::fs::read_to_string(&self.baseline_file).await
-        {
-            text.trim().clone_into(&mut guard.content);
-            guard.mtime = modified;
+        if !guard.loaded || modified.is_none() || guard.mtime != modified {
+            match tokio::fs::read_to_string(&self.baseline_file).await {
+                Ok(text) => {
+                    text.trim().clone_into(&mut guard.content);
+                    guard.mtime = modified;
+                    guard.loaded = true;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    guard.mtime = None;
+                    guard.loaded = false;
+                    DEFAULT_MISSING_BASELINE.clone_into(&mut guard.content);
+                }
+                Err(err) => {
+                    warn!(
+                        path = %self.baseline_file.display(),
+                        error = %err,
+                        "Failed to read home baseline file; keeping cached copy"
+                    );
+                }
+            }
         }
         guard.content.clone()
     }
@@ -395,57 +481,6 @@ impl Tier1Watcher {
         }
     }
 
-    /// Parse a `llama-server` response envelope, falling back to `log_watch` on malformed output.
-    #[must_use]
-    pub fn parse_response(&self, body: &Value) -> Tier1Verdict {
-        let fallback = |reason: &str, raw_text: &str, raw_content: String| Tier1Verdict {
-            action: Tier1Action::LogWatch,
-            reason: reason.to_owned(),
-            note: truncate_chars(raw_text, 240).to_owned(),
-            entities_of_interest: Vec::new(),
-            raw_content,
-        };
-        let Some(content_val) = body.pointer("/choices/0/message/content") else {
-            return fallback(
-                "Malformed llama-server response envelope",
-                &body.to_string(),
-                String::new(),
-            );
-        };
-        let content = match content_val {
-            Value::Null => String::new(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        let Some(parsed) = extract_json_object(&content) else {
-            return fallback(
-                "Failed to parse JSON verdict from Tier 1",
-                &content,
-                content.clone(),
-            );
-        };
-        let action = parsed
-            .get("action")
-            .and_then(Value::as_str)
-            .map_or(Tier1Action::LogWatch, Tier1Action::parse_lossy);
-        let entities_of_interest = parsed
-            .get("entities_of_interest")
-            .and_then(Value::as_array)
-            .map_or_default(|items| {
-                items
-                    .iter()
-                    .map(|item| json_scalar_to_str(item).into_owned())
-                    .collect()
-            });
-        Tier1Verdict {
-            action,
-            reason: map_trimmed(&parsed, "reason"),
-            note: map_trimmed(&parsed, "note"),
-            entities_of_interest,
-            raw_content: content,
-        }
-    }
-
     /// Evaluate an episode against the configured `llama-server` endpoint.
     ///
     /// # Errors
@@ -483,7 +518,7 @@ impl Tier1Watcher {
                 body: truncate_chars(&text, 400).to_owned(),
             });
         }
-        Ok(self.parse_response(&resp.json::<Value>().await?))
+        Ok(parse_response(&resp.json::<Value>().await?))
     }
 }
 

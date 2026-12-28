@@ -8,10 +8,36 @@ use std::time::Duration;
 use serde::Deserialize;
 use url::Url;
 
-const DEFAULT_MONITOR_DIR: &str = "/var/lib/antigravity/home/ha-monitor";
+pub const DEFAULT_MONITOR_DIR: &str = "/var/lib/antigravity/home/ha-monitor";
 const DEFAULT_LLAMA_URL: &str = "http://172.30.0.1:11435";
 /// Maximum allowed config duration (100 years), keeping `chrono::DateTime<Utc>` arithmetic overflow-free.
 const MAX_CONFIG_DURATION_SECS: f64 = 100.0 * 365.0 * 86_400.0;
+
+const KNOWN_ENV_KEYS: &[&str] = &[
+    "HA_BASE_URL",
+    "LLAMA_URL",
+    "HA_MONITOR_DIR",
+    "HOME",
+    "HA_TOKEN_FILE",
+    "NOTIFY_WEBHOOK_URL_FILE",
+    "GLOBAL_MCP_CONFIG_FILE",
+    "TIER2_MODEL",
+    "AUDIT_MODEL",
+    "CURATOR_MODEL",
+    "AGY_BIN",
+    "EPISODE_QUIET_SECONDS",
+    "EPISODE_MAX_SECONDS",
+    "URGENT_FLUSH_SECONDS",
+    "WATCHDOG_INTERVAL_SECONDS",
+    "ALERT_COOLDOWN_SECONDS",
+    "TIER2_BENIGN_COOLDOWN_SECONDS",
+    "TIER2_CLEARANCE_TTL_SECONDS",
+    "TIER1_TIMEOUT_SECONDS",
+    "TIER2_TIMEOUT_SECONDS",
+    "AUDIT_TIMEOUT_SECONDS",
+    "JOURNAL_MAX_ROWS",
+    "MAX_SAVED_TRANSCRIPTS",
+];
 
 /// Errors produced when loading or validating [`MonitorConfig`].
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +54,12 @@ pub enum ConfigError {
     UnsupportedScheme(String),
     #[error("Invalid duration seconds for {key}: {value}")]
     InvalidDuration { key: &'static str, value: f64 },
+    #[error("Invalid count for {key}: {value} (must be >= 1)")]
+    InvalidCount { key: &'static str, value: usize },
+    #[error("EPISODE_QUIET_SECONDS ({quiet:?}) must not exceed EPISODE_MAX_SECONDS ({max:?})")]
+    InvalidDurationOrder { quiet: Duration, max: Duration },
+    #[error("Environment variable {key} contains non-UTF-8 data")]
+    NonUtf8Env { key: String },
     #[error("Environment parsing error: {0}")]
     Env(#[from] envy::Error),
 }
@@ -55,7 +87,6 @@ struct RawEnvConfig {
     tier1_timeout_seconds: Option<f64>,
     tier2_timeout_seconds: Option<f64>,
     audit_timeout_seconds: Option<f64>,
-    journal_max_bytes: Option<u64>,
     journal_max_rows: Option<usize>,
     max_saved_transcripts: Option<usize>,
 }
@@ -83,7 +114,6 @@ pub struct MonitorConfig {
     pub tier1_timeout: Duration,
     pub tier2_timeout: Duration,
     pub audit_timeout: Duration,
-    pub journal_max_bytes: u64,
     pub journal_max_rows: usize,
     pub max_saved_transcripts: usize,
 }
@@ -110,6 +140,80 @@ fn parse_positive_duration(
     Duration::try_from_secs_f64(value).map_err(|_| ConfigError::InvalidDuration { key, value })
 }
 
+const fn validate_positive_count(key: &'static str, value: usize) -> Result<usize, ConfigError> {
+    if value == 0 {
+        return Err(ConfigError::InvalidCount { key, value });
+    }
+    Ok(value)
+}
+
+fn apply_duration_overrides(
+    cfg: &mut MonitorConfig,
+    raw: &RawEnvConfig,
+) -> Result<(), ConfigError> {
+    for (key, value, slot) in [
+        (
+            "EPISODE_QUIET_SECONDS",
+            raw.episode_quiet_seconds,
+            &mut cfg.episode_quiet,
+        ),
+        (
+            "EPISODE_MAX_SECONDS",
+            raw.episode_max_seconds,
+            &mut cfg.episode_max,
+        ),
+        (
+            "URGENT_FLUSH_SECONDS",
+            raw.urgent_flush_seconds,
+            &mut cfg.urgent_flush,
+        ),
+        (
+            "WATCHDOG_INTERVAL_SECONDS",
+            raw.watchdog_interval_seconds,
+            &mut cfg.watchdog_interval,
+        ),
+        (
+            "ALERT_COOLDOWN_SECONDS",
+            raw.alert_cooldown_seconds,
+            &mut cfg.alert_cooldown,
+        ),
+        (
+            "TIER2_BENIGN_COOLDOWN_SECONDS",
+            raw.tier2_benign_cooldown_seconds,
+            &mut cfg.tier2_benign_cooldown,
+        ),
+        (
+            "TIER2_CLEARANCE_TTL_SECONDS",
+            raw.tier2_clearance_ttl_seconds,
+            &mut cfg.tier2_clearance_ttl,
+        ),
+        (
+            "TIER1_TIMEOUT_SECONDS",
+            raw.tier1_timeout_seconds,
+            &mut cfg.tier1_timeout,
+        ),
+        (
+            "TIER2_TIMEOUT_SECONDS",
+            raw.tier2_timeout_seconds,
+            &mut cfg.tier2_timeout,
+        ),
+        (
+            "AUDIT_TIMEOUT_SECONDS",
+            raw.audit_timeout_seconds,
+            &mut cfg.audit_timeout,
+        ),
+    ] {
+        *slot = parse_positive_duration(key, value, *slot)?;
+    }
+    if cfg.episode_quiet > cfg.episode_max {
+        return Err(ConfigError::InvalidDurationOrder {
+            quiet: cfg.episode_quiet,
+            max: cfg.episode_max,
+        });
+    }
+    Ok(())
+}
+
 impl MonitorConfig {
     /// Construct a configuration with standard defaults derived from `monitor_dir`.
     ///
@@ -125,7 +229,7 @@ impl MonitorConfig {
             llama_url: Url::parse(DEFAULT_LLAMA_URL).expect("valid default LLAMA_URL"),
             ha_token_file: secrets.join("ha-token"),
             notify_webhook_url_file: secrets.join("notify-webhook-url"),
-            global_mcp_config_file: PathBuf::from(".gemini/config/mcp_config.json"),
+            global_mcp_config_file: PathBuf::new(),
             monitor_dir: dir,
             tier2_model: "gemini-4-neon-medium".to_owned(),
             audit_model: "gemini-4-neon-high".to_owned(),
@@ -141,7 +245,6 @@ impl MonitorConfig {
             tier1_timeout: Duration::from_secs(60),
             tier2_timeout: Duration::from_secs(180),
             audit_timeout: Duration::from_secs(600),
-            journal_max_bytes: 5 * 1024 * 1024,
             journal_max_rows: 10_000,
             max_saved_transcripts: 100,
         }
@@ -153,10 +256,20 @@ impl MonitorConfig {
     ///
     /// Returns [`ConfigError`] if `HA_BASE_URL` is missing/invalid or any variable fails parsing.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_env_iter(
-            std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
-        )
+        let mut vars = Vec::new();
+        for (raw_key, raw_val) in std::env::vars_os() {
+            let Ok(key) = raw_key.into_string() else {
+                continue;
+            };
+            match raw_val.into_string() {
+                Ok(val) => vars.push((key, val)),
+                Err(_) if KNOWN_ENV_KEYS.contains(&key.as_str()) => {
+                    return Err(ConfigError::NonUtf8Env { key });
+                }
+                Err(_) => {}
+            }
+        }
+        Self::from_env_iter(vars)
     }
 
     /// Load configuration from an explicit map without mutating process environment variables.
@@ -182,21 +295,27 @@ impl MonitorConfig {
             .into_iter()
             .map(|(k, v)| (k, v.trim().to_owned()))
             .filter(|(_, v)| !v.is_empty());
-        let raw: RawEnvConfig = envy::from_iter(non_empty)?;
+        let mut raw: RawEnvConfig = envy::from_iter(non_empty)?;
 
-        let ha_raw = raw.ha_base_url.ok_or(ConfigError::MissingHaBaseUrl)?;
+        let ha_raw = raw
+            .ha_base_url
+            .take()
+            .ok_or(ConfigError::MissingHaBaseUrl)?;
         let monitor_dir = raw
             .ha_monitor_dir
+            .take()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_MONITOR_DIR));
         let mut cfg = Self::with_defaults(parse_http_url("HA_BASE_URL", &ha_raw)?, monitor_dir);
+        apply_duration_overrides(&mut cfg, &raw)?;
 
         if let Some(llama_raw) = raw.llama_url {
             cfg.llama_url = parse_http_url("LLAMA_URL", &llama_raw)?;
         }
-        let home_dir = raw.home.unwrap_or_else(|| PathBuf::from("."));
-        cfg.global_mcp_config_file = raw
-            .global_mcp_config_file
-            .unwrap_or_else(|| home_dir.join(".gemini/config/mcp_config.json"));
+        cfg.global_mcp_config_file = raw.global_mcp_config_file.unwrap_or_else(|| {
+            raw.home.map_or_else(PathBuf::new, |home| {
+                home.join(".gemini/config/mcp_config.json")
+            })
+        });
         cfg.ha_token_file = raw.ha_token_file.unwrap_or(cfg.ha_token_file);
         cfg.notify_webhook_url_file = raw
             .notify_webhook_url_file
@@ -205,66 +324,15 @@ impl MonitorConfig {
         cfg.audit_model = raw.audit_model.unwrap_or(cfg.audit_model);
         cfg.curator_model = raw.curator_model.unwrap_or(cfg.curator_model);
         cfg.agy_bin = raw.agy_bin.unwrap_or(cfg.agy_bin);
-        cfg.journal_max_bytes = raw.journal_max_bytes.unwrap_or(cfg.journal_max_bytes);
-        cfg.journal_max_rows = raw.journal_max_rows.unwrap_or(cfg.journal_max_rows);
-        cfg.max_saved_transcripts = raw
-            .max_saved_transcripts
-            .unwrap_or(cfg.max_saved_transcripts);
-
-        for (key, value, slot) in [
-            (
-                "EPISODE_QUIET_SECONDS",
-                raw.episode_quiet_seconds,
-                &mut cfg.episode_quiet,
-            ),
-            (
-                "EPISODE_MAX_SECONDS",
-                raw.episode_max_seconds,
-                &mut cfg.episode_max,
-            ),
-            (
-                "URGENT_FLUSH_SECONDS",
-                raw.urgent_flush_seconds,
-                &mut cfg.urgent_flush,
-            ),
-            (
-                "WATCHDOG_INTERVAL_SECONDS",
-                raw.watchdog_interval_seconds,
-                &mut cfg.watchdog_interval,
-            ),
-            (
-                "ALERT_COOLDOWN_SECONDS",
-                raw.alert_cooldown_seconds,
-                &mut cfg.alert_cooldown,
-            ),
-            (
-                "TIER2_BENIGN_COOLDOWN_SECONDS",
-                raw.tier2_benign_cooldown_seconds,
-                &mut cfg.tier2_benign_cooldown,
-            ),
-            (
-                "TIER2_CLEARANCE_TTL_SECONDS",
-                raw.tier2_clearance_ttl_seconds,
-                &mut cfg.tier2_clearance_ttl,
-            ),
-            (
-                "TIER1_TIMEOUT_SECONDS",
-                raw.tier1_timeout_seconds,
-                &mut cfg.tier1_timeout,
-            ),
-            (
-                "TIER2_TIMEOUT_SECONDS",
-                raw.tier2_timeout_seconds,
-                &mut cfg.tier2_timeout,
-            ),
-            (
-                "AUDIT_TIMEOUT_SECONDS",
-                raw.audit_timeout_seconds,
-                &mut cfg.audit_timeout,
-            ),
-        ] {
-            *slot = parse_positive_duration(key, value, *slot)?;
-        }
+        cfg.journal_max_rows = validate_positive_count(
+            "JOURNAL_MAX_ROWS",
+            raw.journal_max_rows.unwrap_or(cfg.journal_max_rows),
+        )?;
+        cfg.max_saved_transcripts = validate_positive_count(
+            "MAX_SAVED_TRANSCRIPTS",
+            raw.max_saved_transcripts
+                .unwrap_or(cfg.max_saved_transcripts),
+        )?;
         Ok(cfg)
     }
 
@@ -336,13 +404,9 @@ impl MonitorConfig {
             "http" => "ws",
             other => return Err(ConfigError::UnsupportedScheme(other.to_owned())),
         };
-        let mut ws = self.ha_base_url.clone();
+        let mut ws = crate::append_url_path(&self.ha_base_url, "/api/websocket");
         ws.set_scheme(ws_scheme)
             .map_err(|()| ConfigError::UnsupportedScheme(ws_scheme.to_owned()))?;
-        ws.set_query(None);
-        ws.set_fragment(None);
-        let ws_path = format!("{}/api/websocket", ws.path().trim_end_matches('/'));
-        ws.set_path(&ws_path);
         Ok(ws)
     }
 }

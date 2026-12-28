@@ -29,6 +29,7 @@ use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::Builder;
+use url::Url;
 
 /// Strongly-typed alert severity ordered from least to most severe.
 #[derive(
@@ -193,6 +194,17 @@ pub(crate) fn normalize_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub(crate) const DERIVED_TEMP_SUBSTRINGS: &[&str] = &[
+    "dew_point",
+    "heat_index",
+    "wind_chill",
+    "apparent_temperature",
+];
+
+pub(crate) fn is_fridge_or_freezer_door(entity_id: &str) -> bool {
+    entity_id.ends_with("_fridge_door") || entity_id.ends_with("_freezer_door")
+}
+
 pub(crate) fn entity_domain(entity_id: &str) -> &str {
     entity_id.split_once('.').map_or(entity_id, |(dom, _)| dom)
 }
@@ -220,6 +232,15 @@ pub(crate) fn format_str_list(items: &[String], empty: &str) -> String {
     }
 }
 
+pub(crate) fn append_url_path(base: &Url, suffix: &str) -> Url {
+    let mut url = base.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    let path = format!("{}{suffix}", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    url
+}
+
 /// Atomically write `contents` to `path` via a sibling [`tempfile::NamedTempFile`].
 pub(crate) fn write_atomic(
     path: impl AsRef<Path>,
@@ -240,6 +261,7 @@ pub(crate) fn write_atomic(
     let mut tmp = builder.tempfile_in(dir)?;
     tmp.write_all(contents)?;
     tmp.flush()?;
+    tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|err| err.error)?;
     Ok(())
 }

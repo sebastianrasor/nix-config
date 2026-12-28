@@ -1,7 +1,9 @@
 //! SQLite WAL persistence for multi-process alert state, journal, clearances, and watchdog state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, BufRead, BufReader};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -75,6 +77,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Unsupported database schema version {0} (max supported: 1)")]
+    UnsupportedSchemaVersion(i64),
 }
 
 /// Persisted active alert cooldown record.
@@ -145,6 +149,10 @@ impl MonitorStore {
             conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > 1 {
+            return Err(StorageError::UnsupportedSchemaVersion(version));
+        }
         conn.execute_batch(SCHEMA_SQL)?;
         conn.pragma_update(None, "user_version", 1i64)?;
         Ok(Self {
@@ -174,15 +182,20 @@ impl MonitorStore {
     /// Open (or initialize) a WAL-mode SQLite database at `db_path`.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on directory creation or SQLite failure.
+    /// Returns [`StorageError`] on directory creation, permission enforcement, or SQLite failure.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let db_path = db_path.as_ref();
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
-        Self::init(Connection::open(db_path)?, true)
+        let conn = Connection::open(db_path)?;
+        fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))?;
+        Self::init(conn, true)
     }
 
     /// Open an in-memory SQLite store for unit tests.
@@ -223,58 +236,89 @@ impl MonitorStore {
             if migrated.is_some() {
                 return Ok(());
             }
-            if let Some(path) = legacy_state.filter(|p| p.is_file()) {
-                if let Some(legacy) = fs::read_to_string(path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<LegacyAlertState>(&s).ok())
-                {
-                    for (fp, e) in legacy.active_alerts {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO active_alerts \
-                             (fingerprint, last_sent_ts, severity, suggested_baseline_note, summary, title) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![fp, e.last_sent_ts, e.severity, e.suggested_baseline_note, e.summary, e.title],
-                        )?;
+            let mut all_ok = true;
+            if let Some(path) = legacy_state {
+                match fs::read_to_string(path) {
+                    Ok(raw) => match serde_json::from_str::<LegacyAlertState>(&raw) {
+                        Ok(legacy) => {
+                            for (fp, e) in legacy.active_alerts {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO active_alerts \
+                                     (fingerprint, last_sent_ts, severity, suggested_baseline_note, summary, title) \
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                    params![fp, e.last_sent_ts, e.severity, e.suggested_baseline_note, e.summary, e.title],
+                                )?;
+                            }
+                            for (fp, note) in legacy.pending_baseline_notes {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO pending_baseline_notes (fingerprint, note) VALUES (?1, ?2)",
+                                    params![fp, note],
+                                )?;
+                            }
+                            if let Some(hash) = legacy.last_reviewed_notes_hash {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO metadata (key, value) VALUES ('last_reviewed_notes_hash', ?1)",
+                                    params![hash],
+                                )?;
+                            }
+                        }
+                        Err(err) => {
+                            all_ok = false;
+                            warn!(path = %path.display(), error = %err, "Failed to parse legacy state file; will retry migration");
+                        }
+                    },
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        all_ok = false;
+                        warn!(path = %path.display(), error = %err, "Failed to read legacy state file; will retry migration");
                     }
-                    for (fp, note) in legacy.pending_baseline_notes {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO pending_baseline_notes (fingerprint, note) VALUES (?1, ?2)",
-                            params![fp, note],
-                        )?;
-                    }
-                    if let Some(hash) = legacy.last_reviewed_notes_hash {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO metadata (key, value) VALUES ('last_reviewed_notes_hash', ?1)",
-                            params![hash],
-                        )?;
-                    }
-                } else {
-                    warn!(path = %path.display(), "Skipping unreadable legacy state file");
                 }
             }
-            if let Some(path) = legacy_journal.filter(|p| p.is_file())
-                && let Ok(text) = fs::read_to_string(path)
-            {
-                let mut stmt =
-                    tx.prepare("INSERT INTO journal (ts, source, payload) VALUES (?1, ?2, ?3)")?;
-                for trimmed in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    let (ts, source) = match serde_json::from_str::<Value>(trimmed) {
-                        Ok(Value::Object(m)) => (
-                            m.get("ts").and_then(Value::as_f64).unwrap_or(0.0),
-                            m.get("source")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown")
-                                .to_owned(),
-                        ),
-                        _ => (0.0, "raw".to_owned()),
-                    };
-                    stmt.execute(params![ts, source, trimmed])?;
+            if let Some(path) = legacy_journal {
+                match File::open(path) {
+                    Ok(file) => {
+                        let mut stmt = tx.prepare(
+                            "INSERT INTO journal (ts, source, payload) VALUES (?1, ?2, ?3)",
+                        )?;
+                        for line_res in BufReader::new(file).lines() {
+                            let line = match line_res {
+                                Ok(l) => l,
+                                Err(err) => {
+                                    all_ok = false;
+                                    warn!(path = %path.display(), error = %err, "Failed reading legacy journal line; will retry migration");
+                                    break;
+                                }
+                            };
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let (ts, source) = match serde_json::from_str::<Value>(trimmed) {
+                                Ok(Value::Object(m)) => (
+                                    m.get("ts").and_then(Value::as_f64).unwrap_or(0.0),
+                                    m.get("source")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown")
+                                        .to_owned(),
+                                ),
+                                _ => (0.0, "raw".to_owned()),
+                            };
+                            stmt.execute(params![ts, source, trimmed])?;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        all_ok = false;
+                        warn!(path = %path.display(), error = %err, "Failed to open legacy journal file; will retry migration");
+                    }
                 }
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO metadata (key, value) VALUES ('legacy_migrated', '1')",
-                [],
-            )?;
+            if all_ok {
+                tx.execute(
+                    "INSERT OR REPLACE INTO metadata (key, value) VALUES ('legacy_migrated', '1')",
+                    [],
+                )?;
+            }
             Ok(())
         })
     }
@@ -421,12 +465,14 @@ impl MonitorStore {
         safe_fp: &str,
     ) -> Result<(), StorageError> {
         self.with_tx(|tx| {
-            for table in ["active_alerts", "pending_baseline_notes"] {
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE fingerprint = ?1 OR fingerprint = ?2"),
-                    params![safe_fp, fingerprint],
-                )?;
-            }
+            tx.execute(
+                "DELETE FROM active_alerts WHERE fingerprint = ?1 OR fingerprint = ?2",
+                params![safe_fp, fingerprint],
+            )?;
+            tx.execute(
+                "DELETE FROM pending_baseline_notes WHERE fingerprint = ?1 OR fingerprint = ?2",
+                params![safe_fp, fingerprint],
+            )?;
             Ok(())
         })
     }
@@ -477,7 +523,9 @@ impl MonitorStore {
                 "INSERT INTO journal (ts, source, payload) VALUES (?1, ?2, ?3)",
                 params![unix_secs(ts), source, payload_json],
             )?;
-            if max_rows > 0 {
+            if max_rows == 0 {
+                tx.execute("DELETE FROM journal", [])?;
+            } else {
                 let max_i64 = i64::try_from(max_rows).unwrap_or(i64::MAX);
                 tx.execute(
                     "DELETE FROM journal WHERE id <= \
@@ -531,11 +579,11 @@ impl MonitorStore {
             let notes = stmt
                 .query_map(params![now_ts], |r| {
                     let json: String = r.get(1)?;
-                    Ok((
-                        from_unix(r.get(0)?),
-                        serde_json::from_str(&json).unwrap_or_default(),
-                        r.get(2)?,
-                    ))
+                    let entities = serde_json::from_str(&json).unwrap_or_else(|err| {
+                        warn!(error = %err, "Ignoring corrupt entities_json in benign_clearance_notes");
+                        BTreeSet::new()
+                    });
+                    Ok((from_unix(r.get(0)?), entities, r.get(2)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(BenignClearanceSnapshot {
@@ -590,10 +638,13 @@ impl MonitorStore {
                     ))
                 })?
                 .filter_map(|res| match res {
-                    Ok((k, eid, ts)) => k
-                        .parse::<EventKind>()
-                        .ok()
-                        .map(|kind| Ok(((kind, eid), from_unix(ts)))),
+                    Ok((k, eid, ts)) => match k.parse::<EventKind>() {
+                        Ok(kind) => Some(Ok(((kind, eid), from_unix(ts)))),
+                        Err(err) => {
+                            warn!(entity_id = %eid, error = %err, "Ignoring corrupt event kind in watchdog_cooldowns");
+                            None
+                        }
+                    },
                     Err(err) => Some(Err(err)),
                 })
                 .collect::<Result<HashMap<_, _>, _>>()?;

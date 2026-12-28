@@ -1,14 +1,20 @@
 //! Externalized, hot-reloadable telemetry filter, watchdog, and household rules.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::filter::IGNORED_SUBSTRINGS;
 use crate::watchdog::SKIP_FLATLINE_SUBSTRINGS;
+
+pub(crate) const DEFAULT_NON_SECURITY_COVER_SUFFIXES: &[&str] = &["_desk"];
+pub(crate) const DEFAULT_PHASE_VOLTAGE_PREFIX: &str = "sensor.garage_power_monitor_phase_";
+/// Upper bound on numeric rule thresholds to reject extreme finite floats like `1e300`.
+const MAX_RULE_VALUE: f64 = 1e9;
 
 /// Errors produced when loading or validating [`MonitorRules`].
 #[derive(Debug, thiserror::Error)]
@@ -58,7 +64,7 @@ impl Default for FilterRules {
             outlet_active_watts: 15.0,
             main_active_watts: 200.0,
             ignored_substrings: owned_strings(IGNORED_SUBSTRINGS),
-            phase_voltage_prefix: "sensor.garage_power_monitor_phase_".to_owned(),
+            phase_voltage_prefix: DEFAULT_PHASE_VOLTAGE_PREFIX.to_owned(),
             total_power_entity: "sensor.garage_power_monitor_total_power".to_owned(),
             main_power_entities: owned_strings(&[
                 "sensor.garage_power_monitor_total_power",
@@ -66,7 +72,7 @@ impl Default for FilterRules {
                 "sensor.garage_power_monitor_phase_b_power",
             ]),
             branch_power_prefix: "sensor.garage_power_monitor_ct_clamp_".to_owned(),
-            non_security_cover_suffixes: owned_strings(&["_desk"]),
+            non_security_cover_suffixes: owned_strings(DEFAULT_NON_SECURITY_COVER_SUFFIXES),
             non_urgent_fault_domains: owned_strings(&["media_player"]),
         }
     }
@@ -119,7 +125,7 @@ impl Default for HouseholdRules {
         Self {
             sleep_state_entity: "input_select.sleep_state".to_owned(),
             feedback_entity: "input_text.ha_monitor_feedback".to_owned(),
-            non_security_cover_suffixes: owned_strings(&["_desk"]),
+            non_security_cover_suffixes: owned_strings(DEFAULT_NON_SECURITY_COVER_SUFFIXES),
         }
     }
 }
@@ -135,22 +141,32 @@ pub struct MonitorRules {
 
 fn validate_positive(fields: &[(&'static str, f64)]) -> Result<(), RulesError> {
     for &(field, value) in fields {
-        if !value.is_finite() || value <= 0.0 {
+        if !value.is_finite() || value <= 0.0 || value > MAX_RULE_VALUE {
             return Err(RulesError::InvalidValue {
                 field,
-                reason: format!("expected positive finite number, got {value}"),
+                reason: format!("expected positive finite number <= {MAX_RULE_VALUE}, got {value}"),
             });
         }
     }
     Ok(())
 }
 
+fn validate_non_empty_strings(field: &'static str, items: &[String]) -> Result<(), RulesError> {
+    if items.iter().any(|s| s.trim().is_empty()) {
+        return Err(RulesError::InvalidValue {
+            field,
+            reason: "entries must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl FilterRules {
-    /// Validate numeric invariants on filter thresholds.
+    /// Validate numeric invariants and substring lists on filter thresholds.
     ///
     /// # Errors
     ///
-    /// Returns [`RulesError::InvalidValue`] if any threshold is non-finite or non-positive.
+    /// Returns [`RulesError::InvalidValue`] if any threshold is invalid or any pattern is empty.
     pub fn validate(&self) -> Result<(), RulesError> {
         validate_positive(&[
             ("filter.temp_deadband", self.temp_deadband),
@@ -161,16 +177,27 @@ impl FilterRules {
             ("filter.voltage_deadband", self.voltage_deadband),
             ("filter.outlet_active_watts", self.outlet_active_watts),
             ("filter.main_active_watts", self.main_active_watts),
-        ])
+        ])?;
+        validate_non_empty_strings("filter.ignored_substrings", &self.ignored_substrings)?;
+        validate_non_empty_strings("filter.main_power_entities", &self.main_power_entities)?;
+        validate_non_empty_strings(
+            "filter.non_security_cover_suffixes",
+            &self.non_security_cover_suffixes,
+        )?;
+        validate_non_empty_strings(
+            "filter.non_urgent_fault_domains",
+            &self.non_urgent_fault_domains,
+        )?;
+        Ok(())
     }
 }
 
 impl WatchdogRules {
-    /// Validate numeric invariants on watchdog thresholds.
+    /// Validate numeric invariants and string lists on watchdog thresholds.
     ///
     /// # Errors
     ///
-    /// Returns [`RulesError::InvalidValue`] if any threshold is non-finite or non-positive.
+    /// Returns [`RulesError::InvalidValue`] if any threshold is invalid or any pattern is empty.
     pub fn validate(&self) -> Result<(), RulesError> {
         validate_positive(&[
             ("watchdog.door_dwell_seconds", self.door_dwell_seconds),
@@ -196,18 +223,59 @@ impl WatchdogRules {
                 "watchdog.repeat_cooldown_seconds",
                 self.repeat_cooldown_seconds,
             ),
-        ])
+        ])?;
+        validate_non_empty_strings(
+            "watchdog.garage_cover_entities",
+            &self.garage_cover_entities,
+        )?;
+        validate_non_empty_strings(
+            "watchdog.skip_flatline_substrings",
+            &self.skip_flatline_substrings,
+        )?;
+        Ok(())
     }
 }
 
 impl MonitorRules {
+    /// Keep the duplicated `non_security_cover_suffixes` field consistent across filter and
+    /// household rules while retaining backwards compatibility with existing JSON files.
+    fn sync_cover_suffixes(&mut self) -> Result<(), RulesError> {
+        let default = owned_strings(DEFAULT_NON_SECURITY_COVER_SUFFIXES);
+        let filter_custom = self.filter.non_security_cover_suffixes != default;
+        let household_custom = self.household.non_security_cover_suffixes != default;
+        match (filter_custom, household_custom) {
+            (true, false) => {
+                self.household
+                    .non_security_cover_suffixes
+                    .clone_from(&self.filter.non_security_cover_suffixes);
+            }
+            (false, true) => {
+                self.filter
+                    .non_security_cover_suffixes
+                    .clone_from(&self.household.non_security_cover_suffixes);
+            }
+            (true, true)
+                if self.filter.non_security_cover_suffixes
+                    != self.household.non_security_cover_suffixes =>
+            {
+                return Err(RulesError::InvalidValue {
+                    field: "non_security_cover_suffixes",
+                    reason: "filter.non_security_cover_suffixes and household.non_security_cover_suffixes differ".to_owned(),
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Parse and validate rules from JSON text.
     ///
     /// # Errors
     ///
-    /// Returns [`RulesError`] on JSON parse failure, unknown keys, or invalid numeric thresholds.
+    /// Returns [`RulesError`] on JSON parse failure, unknown keys, or invalid rule values.
     pub fn from_json_str(raw: &str) -> Result<Self, RulesError> {
-        let rules: Self = serde_json::from_str(raw)?;
+        let mut rules: Self = serde_json::from_str(raw)?;
+        rules.sync_cover_suffixes()?;
         rules.validate()?;
         Ok(rules)
     }
@@ -222,23 +290,28 @@ impl MonitorRules {
         Self::from_json_str(&text)
     }
 
-    /// Validate numeric invariants on all rule thresholds.
+    /// Validate numeric invariants and pattern lists across all rule sections.
     ///
     /// # Errors
     ///
-    /// Returns [`RulesError::InvalidValue`] if any threshold is non-finite or non-positive.
+    /// Returns [`RulesError::InvalidValue`] if any threshold or pattern list is invalid.
     pub fn validate(&self) -> Result<(), RulesError> {
         self.filter.validate()?;
         self.watchdog.validate()?;
+        validate_non_empty_strings(
+            "household.non_security_cover_suffixes",
+            &self.household.non_security_cover_suffixes,
+        )?;
         Ok(())
     }
 }
 
-/// mtime-based hot-reloader for `monitor-rules.json`.
+/// Content-hash-based hot-reloader for `monitor-rules.json`.
 #[derive(Debug, Clone)]
 pub struct RulesLoader {
     path: PathBuf,
-    last_mtime: Option<SystemTime>,
+    last_hash: Option<[u8; 32]>,
+    had_file: bool,
 }
 
 impl RulesLoader {
@@ -246,7 +319,8 @@ impl RulesLoader {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            last_mtime: None,
+            last_hash: None,
+            had_file: false,
         }
     }
 
@@ -255,29 +329,64 @@ impl RulesLoader {
         &self.path
     }
 
-    fn load_logged(&self, msg: &str) -> Option<MonitorRules> {
-        MonitorRules::from_file(&self.path)
+    fn parse_bytes(&self, bytes: &[u8], msg: &str) -> Option<MonitorRules> {
+        std::str::from_utf8(bytes)
+            .map_err(|err| {
+                RulesError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("rules file is not valid UTF-8: {err}"),
+                ))
+            })
+            .and_then(MonitorRules::from_json_str)
             .inspect_err(|err| warn!(path = %self.path.display(), error = %err, "{msg}"))
             .ok()
     }
 
     /// Load rules at startup, falling back to built-in defaults if missing or invalid.
     pub fn load_initial(&mut self) -> MonitorRules {
-        let Ok(meta) = fs::metadata(&self.path) else {
-            return MonitorRules::default();
-        };
-        self.last_mtime = meta.modified().ok();
-        self.load_logged("Failed to load rules; using built-in defaults")
-            .unwrap_or_default()
+        match fs::read(&self.path) {
+            Ok(bytes) => {
+                self.had_file = true;
+                self.last_hash = Some(Sha256::digest(&bytes).into());
+                self.parse_bytes(&bytes, "Failed to load rules; using built-in defaults")
+                    .unwrap_or_default()
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.had_file = false;
+                self.last_hash = None;
+                MonitorRules::default()
+            }
+            Err(err) => {
+                warn!(path = %self.path.display(), error = %err, "Failed to read rules; using built-in defaults");
+                MonitorRules::default()
+            }
+        }
     }
 
-    /// Reload rules if the backing file's mtime changed since the last load.
+    /// Reload rules if the backing file was created, modified, or deleted since the last check.
     pub fn reload_if_changed(&mut self) -> Option<MonitorRules> {
-        let modified = fs::metadata(&self.path).ok()?.modified().ok();
-        if modified == self.last_mtime {
+        let bytes = match fs::read(&self.path) {
+            Ok(data) => data,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if self.had_file {
+                    warn!(path = %self.path.display(), "Rules file deleted; reverting to built-in defaults");
+                    self.had_file = false;
+                    self.last_hash = None;
+                    return Some(MonitorRules::default());
+                }
+                return None;
+            }
+            Err(err) => {
+                warn!(path = %self.path.display(), error = %err, "Failed to read rules file for reload");
+                return None;
+            }
+        };
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+        if self.had_file && self.last_hash.as_ref() == Some(&hash) {
             return None;
         }
-        self.last_mtime = modified;
-        self.load_logged("Ignoring invalid rules update")
+        self.had_file = true;
+        self.last_hash = Some(hash);
+        self.parse_bytes(&bytes, "Ignoring invalid rules update")
     }
 }

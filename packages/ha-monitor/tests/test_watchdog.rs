@@ -239,3 +239,82 @@ fn watchdog_cooldowns_and_humidity_dwell_survive_restarts() {
         "sensor.bathroom_1_temp_hmd_sensor_humidity"
     );
 }
+
+#[test]
+fn rejects_non_finite_states_preserves_window_cooldown_and_prunes_removed_humidity() {
+    let mut shadow = ShadowState::new();
+    let now = ts(300_000);
+    shadow.insert_entity(make_entity(
+        "sensor.bathroom_1_humidity",
+        "inf",
+        &[("device_class", "humidity"), ("unit_of_measurement", "%")],
+        now - Duration::from_secs(40_000),
+        now - Duration::from_secs(40_000),
+    ));
+    shadow.insert_entity(make_entity(
+        "sensor.room_temp",
+        "NaN",
+        &[
+            ("device_class", "temperature"),
+            ("unit_of_measurement", "°F"),
+        ],
+        now - Duration::from_secs(40_000),
+        now - Duration::from_secs(40_000),
+    ));
+    let mut wd = SyntheticWatchdog::new();
+    assert_eq!(wd.scan(&shadow, now), []);
+
+    // Track a finite high-humidity sensor, then remove it and verify pruning.
+    shadow.insert_entity(make_entity(
+        "sensor.bathroom_2_humidity",
+        "82.0",
+        &[("device_class", "humidity"), ("unit_of_measurement", "%")],
+        now,
+        now,
+    ));
+    wd.scan(&shadow, now);
+    assert_eq!(wd.snapshot().high_humidity_since.len(), 1);
+    shadow.apply_event(
+        serde_json::from_value(serde_json::json!({"r": ["sensor.bathroom_2_humidity"]})).unwrap(),
+        Some(now + Duration::from_secs(60)),
+    );
+    wd.scan(&shadow, now + Duration::from_secs(60));
+    assert!(wd.snapshot().high_humidity_since.is_empty());
+
+    // Window-open cooldown survives HVAC heating -> idle -> heating short-cycling.
+    shadow.insert_entity(make_entity(
+        "climate.main",
+        "heat_cool",
+        &[("hvac_action", "heating")],
+        now,
+        now,
+    ));
+    shadow.insert_entity(make_entity(
+        "binary_sensor.bedroom_window",
+        "on",
+        &[("device_class", "window")],
+        now - Duration::from_mins(25),
+        now - Duration::from_mins(25),
+    ));
+    assert_eq!(wd.scan(&shadow, now + Duration::from_secs(120)).len(), 1);
+    shadow
+        .entity_mut("climate.main")
+        .unwrap()
+        .attributes
+        .insert("hvac_action".to_owned(), Value::String("idle".to_owned()));
+    assert_eq!(wd.scan(&shadow, now + Duration::from_secs(180)), []);
+    shadow
+        .entity_mut("climate.main")
+        .unwrap()
+        .attributes
+        .insert(
+            "hvac_action".to_owned(),
+            Value::String("heating".to_owned()),
+        );
+    assert_eq!(wd.scan(&shadow, now + Duration::from_secs(240)), []);
+    // Closing the window clears the cooldown so reopening fires after dwell.
+    let win = shadow.entity_mut("binary_sensor.bedroom_window").unwrap();
+    win.state = "off".to_owned();
+    wd.scan(&shadow, now + Duration::from_secs(300));
+    assert_eq!(wd.active_cooldown_count(), 0);
+}

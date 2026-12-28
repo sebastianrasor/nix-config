@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::tier1::{
     SYSTEM_PROMPT_HEADER, Tier1Action, Tier1Watcher, format_aliases, format_episode,
-    tier1_json_schema,
+    parse_response, tier1_json_schema,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -141,14 +141,7 @@ async fn real_http_post_to_mock_server() {
 
 #[test]
 fn malformed_json_falls_back_to_log_watch() {
-    let tmp = tempdir().unwrap();
-    let watcher = Tier1Watcher::new(
-        &Url::parse("http://127.0.0.1:11435").unwrap(),
-        tmp.path().join("missing.md"),
-        Duration::from_secs(60),
-    )
-    .unwrap();
-    let verdict = watcher.parse_response(&json!({
+    let verdict = parse_response(&json!({
         "choices": [{"message": {"content": "not valid json"}}]
     }));
     assert_eq!(verdict.action, Tier1Action::LogWatch);
@@ -156,13 +149,6 @@ fn malformed_json_falls_back_to_log_watch() {
 
 #[test]
 fn extract_json_strips_thinking_blocks() {
-    let tmp = tempdir().unwrap();
-    let watcher = Tier1Watcher::new(
-        &Url::parse("http://127.0.0.1:11435").unwrap(),
-        tmp.path().join("missing.md"),
-        Duration::from_secs(60),
-    )
-    .unwrap();
     let payload_json = json!({
         "reason": "Compressor started normally.",
         "action": "ignore",
@@ -177,7 +163,7 @@ fn extract_json_strips_thinking_blocks() {
         ),
         format!("<think>\nQuick check of fridge cycle.\n</think>\n```json\n{payload_json}\n```"),
     ] {
-        let verdict = watcher.parse_response(&json!({
+        let verdict = parse_response(&json!({
             "choices": [{"message": {"content": wrapped}}]
         }));
         assert_eq!(verdict.action, Tier1Action::Ignore);
@@ -298,4 +284,34 @@ fn format_aliases_and_episode_lines() {
     assert!(formatted[2].contains(
         "[sensor_flatlined] Power Monitor CT Clamp 1 Power [aka: Laundry Room Washer GFCI; Breaker 23] (sensor.garage_power_monitor_ct_clamp_1_power): unchanged"
     ));
+}
+
+#[tokio::test]
+async fn load_baseline_resets_on_delete_and_missing_action_reports_reason() {
+    let tmp = tempdir().unwrap();
+    let baseline = tmp.path().join("home-baseline.md");
+    fs::write(&baseline, "Initial baseline rule.").unwrap();
+    let watcher = Tier1Watcher::new(
+        &Url::parse("http://127.0.0.1:11435").unwrap(),
+        &baseline,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(watcher.load_baseline().await, "Initial baseline rule.");
+    fs::remove_file(&baseline).unwrap();
+    assert_eq!(
+        watcher.load_baseline().await,
+        "(No home baseline file found yet.)"
+    );
+
+    let missing_action = parse_response(&json!({
+        "choices": [{"message": {"content": json!({"reason": "no action key"}).to_string()}}]
+    }));
+    assert_eq!(missing_action.action, Tier1Action::LogWatch);
+    assert!(missing_action.reason.contains("missing 'action'"));
+
+    let unclosed_think = parse_response(&json!({
+        "choices": [{"message": {"content": "<think>truncated thought without close"}}]
+    }));
+    assert_eq!(unclosed_think.action, Tier1Action::LogWatch);
 }

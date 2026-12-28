@@ -23,7 +23,12 @@ pub const SKIP_FLATLINE_SUBSTRINGS: &[&str] = &[
 ];
 
 fn build_skip_matcher(patterns: &[String]) -> AhoCorasick {
-    AhoCorasick::new(patterns).expect("valid literal substring matcher")
+    let non_empty: Vec<&str> = patterns
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    AhoCorasick::new(non_empty).expect("valid literal substring matcher")
 }
 
 /// Emits `dwell_exceeded` and `sensor_flatlined` events from [`ShadowState`].
@@ -93,6 +98,18 @@ impl SyntheticWatchdog {
         self.last_emitted.len()
     }
 
+    /// Return `true` if a SQLite store is attached for persistence.
+    #[must_use]
+    pub const fn has_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Replace the persisted store attachment without reloading state (used by async actors
+    /// that persist snapshots off-thread).
+    pub fn detach_store(&mut self) {
+        self.store = None;
+    }
+
     pub fn scan(&mut self, shadow: &ShadowState, now: DateTime<Utc>) -> Vec<SemanticEvent> {
         let prev_snapshot = self.store.is_some().then(|| self.snapshot());
         let hvac_active = shadow.entities().values().any(|e| {
@@ -106,6 +123,8 @@ impl SyntheticWatchdog {
         let mut ctx = ScanCtx {
             now,
             active_keys: HashSet::new(),
+            open_windows: HashSet::new(),
+            seen_humidity_entities: HashSet::new(),
             events: Vec::new(),
         };
         let elapsed = |ts: DateTime<Utc>| {
@@ -116,6 +135,13 @@ impl SyntheticWatchdog {
             }
         };
         for (eid, entity) in shadow.entities() {
+            if entity.domain() == "binary_sensor"
+                && !eid.contains("_bypassable")
+                && entity.device_class() == "window"
+                && entity.state == "on"
+            {
+                ctx.open_windows.insert(eid.clone());
+            }
             self.check_dwell(
                 eid,
                 entity,
@@ -126,9 +152,15 @@ impl SyntheticWatchdog {
             self.check_flatline(eid, entity, elapsed(entity.last_updated), &mut ctx);
         }
 
-        // Clear cooldowns for conditions that have resolved so future occurrences fire promptly.
-        self.last_emitted
-            .retain(|key, _| ctx.active_keys.contains(key));
+        // Clear cooldowns once conditions resolve, but keep window-HVAC cooldowns while the window
+        // remains open so HVAC short-cycling does not trigger repeat alerts.
+        self.last_emitted.retain(|key, _| {
+            ctx.active_keys.contains(key)
+                || (key.0 == EventKind::DwellExceeded && ctx.open_windows.contains(&key.1))
+        });
+        // Prune humidity dwell trackers for entities removed or reclassified from ShadowState.
+        self.high_humidity_since
+            .retain(|eid, _| ctx.seen_humidity_entities.contains(eid));
         if let (Some(store), Some(prev)) = (&self.store, prev_snapshot) {
             let current = self.snapshot();
             if current != prev
@@ -146,8 +178,9 @@ impl SyntheticWatchdog {
         entity: &EntityState,
         hvac_active: bool,
         elapsed_changed: f64,
-        now: DateTime<Utc>,
+        ctx: &mut ScanCtx,
     ) -> Option<(String, bool)> {
+        let now = ctx.now;
         let (dom, dc, st) = (
             entity.domain(),
             entity.device_class(),
@@ -155,9 +188,8 @@ impl SyntheticWatchdog {
         );
         let r = &self.rules;
         if dom == "binary_sensor" && !eid.contains("_bypassable") && st == "on" {
-            let is_door = matches!(dc, "door" | "garage_door")
-                || eid.ends_with("_fridge_door")
-                || eid.ends_with("_freezer_door");
+            let is_door =
+                matches!(dc, "door" | "garage_door") || crate::is_fridge_or_freezer_door(eid);
             if is_door && elapsed_changed >= r.door_dwell_seconds {
                 return Some((format!("open for {:.0} min", elapsed_changed / 60.0), true));
             }
@@ -201,11 +233,12 @@ impl SyntheticWatchdog {
             && eid.contains("bathroom")
             && !eid.contains("mold")
         {
+            ctx.seen_humidity_entities.insert(eid.to_owned());
             if let Some(val) = st
                 .trim()
                 .parse::<f64>()
                 .ok()
-                .filter(|v| *v > r.humidity_threshold)
+                .filter(|v| v.is_finite() && *v > r.humidity_threshold)
             {
                 let since = *self
                     .high_humidity_since
@@ -238,7 +271,7 @@ impl SyntheticWatchdog {
         ctx: &mut ScanCtx,
     ) {
         if let Some((detail, urgent)) =
-            self.dwell_detail(eid, entity, hvac_active, elapsed_changed, ctx.now)
+            self.dwell_detail(eid, entity, hvac_active, elapsed_changed, ctx)
         {
             self.emit_synthetic(EventKind::DwellExceeded, eid, entity, detail, urgent, ctx);
         }
@@ -258,7 +291,7 @@ impl SyntheticWatchdog {
             && !matches!(st, "unavailable" | "unknown")
             && !self.skip_flatline_matcher.is_match(eid)
             && elapsed_updated >= self.rules.flatline_seconds
-            && st.trim().parse::<f64>().is_ok()
+            && st.trim().parse::<f64>().is_ok_and(f64::is_finite)
         {
             let detail = format!(
                 "unchanged at {st}{} for {:.1} h",
@@ -309,5 +342,7 @@ impl SyntheticWatchdog {
 struct ScanCtx {
     now: DateTime<Utc>,
     active_keys: HashSet<(EventKind, String)>,
+    open_windows: HashSet<String>,
+    seen_humidity_entities: HashSet<String>,
     events: Vec<SemanticEvent>,
 }

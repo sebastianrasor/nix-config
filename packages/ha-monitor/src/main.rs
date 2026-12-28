@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
-use ha_monitor::config::MonitorConfig;
+use ha_monitor::config::{DEFAULT_MONITOR_DIR, MonitorConfig};
 use ha_monitor::daemon::{run_audit, run_baseline_review, run_daemon};
 use ha_monitor::ops::query_daemon_status;
 use ha_monitor::tier2::sync_readonly_mcp_config;
@@ -74,10 +74,8 @@ struct Cli {
 
 async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     if let Command::Status { json } = cli.command {
-        let monitor_dir = std::env::var_os("HA_MONITOR_DIR").map_or_else(
-            || PathBuf::from("/var/lib/antigravity/home/ha-monitor"),
-            PathBuf::from,
-        );
+        let monitor_dir = std::env::var_os("HA_MONITOR_DIR")
+            .map_or_else(|| PathBuf::from(DEFAULT_MONITOR_DIR), PathBuf::from);
         let sock = monitor_dir.join("data").join("ha-monitor.sock");
         let status = query_daemon_status(&sock).await?;
         if json {
@@ -125,7 +123,7 @@ async fn main() -> ExitCode {
     match dispatch(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            error!(error = %err, "ha-monitor failed");
+            error!(error = format!("{err:#}"), "ha-monitor failed");
             ExitCode::FAILURE
         }
     }

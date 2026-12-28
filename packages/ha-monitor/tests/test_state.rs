@@ -345,3 +345,60 @@ fn climate_attribute_transitions_stopped_heating_desk_and_reset() {
             .contains("stopped_heating")
     );
 }
+
+#[test]
+fn handles_null_state_invalid_lc_phantom_diff_non_finite_and_cap_suffix() {
+    let mut shadow = ShadowState::new();
+    let changes = shadow.apply_event(
+        ev(json!({
+            "a": {
+                "sensor.null_state": {"s": null, "lc": 100.0},
+                "sensor.garage_power_monitor_phase_a_voltage": {
+                    "s": "unavailable",
+                    "a": {"device_class": "voltage"},
+                    "lc": 100.0,
+                },
+                "sensor.bad_temp": {"s": "NaN", "a": {"device_class": "temperature"}, "lc": 100.0},
+                "sensor.bad_power": {"s": "inf", "a": {"device_class": "power"}, "lc": 100.0},
+            },
+            "c": {
+                "sensor.phantom": {"-": {"a": ["foo"]}},
+            }
+        })),
+        Some(ts(200)),
+    );
+    assert_eq!(shadow.entity("sensor.null_state").unwrap().state, "");
+    assert!(shadow.entity("sensor.phantom").is_none());
+    assert!(!changes.iter().any(|c| c.entity_id == "sensor.phantom"));
+
+    // Invalid lc with lu omitted preserves previous last_changed.
+    shadow.apply_event(
+        ev(json!({"c": {"sensor.null_state": {"+": {"s": "ok", "lc": "bad"}}}})),
+        Some(ts(300)),
+    );
+    assert_eq!(
+        shadow.entity("sensor.null_state").unwrap().last_changed,
+        ts(100)
+    );
+
+    // >12 open items show "(+N more)" suffix; phase voltage unavailable appears; NaN/inf omitted.
+    for idx in 0..14 {
+        shadow.apply_event(
+            ev(json!({
+                "a": {
+                    format!("binary_sensor.door_{idx}"): {
+                        "s": "on",
+                        "a": {"device_class": "door"},
+                        "lc": 100.0,
+                    }
+                }
+            })),
+            Some(ts(300)),
+        );
+    }
+    let summary = shadow.build_context_summary(ts(300));
+    assert!(summary.contains("(+2 more)"));
+    assert!(summary.contains("sensor.garage_power_monitor_phase_a_voltage"));
+    assert!(!summary.contains("NaN"));
+    assert!(!summary.contains("inf"));
+}

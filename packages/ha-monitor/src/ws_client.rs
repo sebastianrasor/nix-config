@@ -1,25 +1,30 @@
 //! Home Assistant outbound WebSocket client using `subscribe_entities`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tracing::{info, warn};
 use url::Url;
 
 use crate::state::EntitiesEvent;
+use crate::truncate_chars;
 
 pub const ENTITY_REGISTRY_BATCH_SIZE: usize = 250;
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 pub const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+pub const HEALTHY_SESSION_THRESHOLD: Duration = Duration::from_secs(60);
 
 /// Distinguishes the initial `subscribe_entities` snapshot from subsequent live diffs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,7 +81,7 @@ pub enum WsFrame {
 }
 
 /// Outbound Home Assistant WebSocket command payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub enum WsCommand<'a> {
     #[serde(rename = "auth")]
@@ -91,6 +96,34 @@ pub enum WsCommand<'a> {
     EntityRegistryGetEntries { id: u64, entity_ids: &'a [String] },
 }
 
+impl fmt::Debug for WsCommand<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auth { .. } => f
+                .debug_struct("Auth")
+                .field("access_token", &"<redacted>")
+                .finish(),
+            Self::SubscribeEntities { id } => {
+                f.debug_struct("SubscribeEntities").field("id", id).finish()
+            }
+            Self::SubscribeEvents { id, event_type } => f
+                .debug_struct("SubscribeEvents")
+                .field("id", id)
+                .field("event_type", event_type)
+                .finish(),
+            Self::EntityRegistryList { id } => f
+                .debug_struct("EntityRegistryList")
+                .field("id", id)
+                .finish(),
+            Self::EntityRegistryGetEntries { id, entity_ids } => f
+                .debug_struct("EntityRegistryGetEntries")
+                .field("id", id)
+                .field("entity_ids", entity_ids)
+                .finish(),
+        }
+    }
+}
+
 /// Minimal async WebSocket session interface enabling deterministic unit tests.
 pub trait WsSession: Send {
     fn send_command(
@@ -100,13 +133,17 @@ pub trait WsSession: Send {
     fn recv_frame(&mut self) -> impl Future<Output = Result<Option<WsFrame>, WsError>> + Send;
 }
 
+fn deserialize_lossy_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct WsIncoming {
     #[serde(rename = "type", default)]
     msg_type: Option<String>,
     #[serde(default)]
     id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_bool")]
     success: bool,
     #[serde(default)]
     event: Option<Value>,
@@ -198,18 +235,40 @@ pub fn should_refresh_aliases(event: &Value) -> bool {
                 || data
                     .get("changes")
                     .and_then(Value::as_object)
-                    .is_some_and(|c| c.contains_key("aliases") || c.contains_key("entity_id"))
+                    .is_some_and(|c| {
+                        c.contains_key("aliases")
+                            || c.contains_key("entity_id")
+                            || c.contains_key("disabled_by")
+                    })
         }
         _ => false,
     }
 }
 
+fn effective_batch_size(batch_size: usize) -> usize {
+    if batch_size == 0 {
+        warn!(
+            default = ENTITY_REGISTRY_BATCH_SIZE,
+            "Entity registry batch_size was 0; falling back to default"
+        );
+        ENTITY_REGISTRY_BATCH_SIZE
+    } else {
+        batch_size
+    }
+}
+
+/// Return `true` if a subscribed session stayed healthy long enough to reset reconnect backoff.
+#[must_use]
+pub const fn should_reset_backoff(uptime: Duration, threshold: Duration) -> bool {
+    uptime.as_nanos() >= threshold.as_nanos()
+}
+
 fn chunk_entity_ids(entity_ids: &[String], batch_size: usize) -> VecDeque<Vec<String>> {
-    if batch_size == 0 || entity_ids.is_empty() {
+    if entity_ids.is_empty() {
         return VecDeque::new();
     }
     entity_ids
-        .chunks(batch_size)
+        .chunks(batch_size.max(1))
         .map(<[String]>::to_vec)
         .collect()
 }
@@ -310,44 +369,60 @@ impl SessionState {
         Ok(())
     }
 
-    async fn send_next_batch_or_finish<W, FA>(
+    async fn send_next_batch_or_finish<W, FA, AFut>(
         &mut self,
         ws: &mut W,
         on_aliases: Option<&mut FA>,
-    ) -> Result<(), WsError>
+    ) -> Result<bool, WsError>
     where
         W: WsSession,
-        FA: FnMut(HashMap<String, Vec<String>>) + Send,
+        FA: FnMut(HashMap<String, Vec<String>>) -> AFut + Send,
+        AFut: Future<Output = bool> + Send,
     {
         if let Some(chunk) = self.pending_remaining_chunks.pop_front() {
             let req_id = self.alloc_id();
             self.pending_batch_req_id = Some(req_id);
-            return ws
-                .send_command(&WsCommand::EntityRegistryGetEntries {
-                    id: req_id,
-                    entity_ids: &chunk,
-                })
-                .await;
+            ws.send_command(&WsCommand::EntityRegistryGetEntries {
+                id: req_id,
+                entity_ids: &chunk,
+            })
+            .await?;
+            return Ok(true);
         }
         let completed = std::mem::take(&mut self.pending_aliases_acc);
-        if let Some(cb) = on_aliases {
-            cb(completed);
+        if let Some(cb) = on_aliases
+            && !cb(completed).await
+        {
+            return Ok(false);
         }
-        self.maybe_flush_refresh_queue(ws).await
+        self.maybe_flush_refresh_queue(ws).await?;
+        Ok(true)
     }
 
-    async fn handle_text_frame<W, FE, FA>(
+    async fn handle_text_frame<W, FE, EFut, FA, AFut>(
         &mut self,
         ws: &mut W,
         text: &str,
         ctx: &mut FrameContext<'_, FE, FA>,
-    ) -> Result<(), WsError>
+    ) -> Result<bool, WsError>
     where
         W: WsSession,
-        FE: FnMut(EntitiesEvent, SyncPhase) + Send,
-        FA: FnMut(HashMap<String, Vec<String>>) + Send,
+        FE: FnMut(EntitiesEvent, SyncPhase) -> EFut + Send,
+        EFut: Future<Output = bool> + Send,
+        FA: FnMut(HashMap<String, Vec<String>>) -> AFut + Send,
+        AFut: Future<Output = bool> + Send,
     {
-        let msg: WsIncoming = serde_json::from_str(text)?;
+        let msg: WsIncoming = match serde_json::from_str(text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    frame = %truncate_chars(text, 400),
+                    "Ignoring malformed incoming WebSocket JSON frame"
+                );
+                return Ok(true);
+            }
+        };
         match (msg.msg_type.as_deref(), msg.id) {
             (Some("event"), Some(id)) if id == ctx.entities_sub_id => {
                 if let Some(ev_val) = msg.event.filter(Value::is_object) {
@@ -355,7 +430,9 @@ impl SessionState {
                     ctx.phase = SyncPhase::Live;
                     match serde_json::from_value::<EntitiesEvent>(ev_val) {
                         Ok(ev) => {
-                            (ctx.on_event)(ev, phase);
+                            if !(ctx.on_event)(ev, phase).await {
+                                return Ok(false);
+                            }
                         }
                         Err(err) => {
                             warn!(error = %err, "Ignoring malformed subscribe_entities event");
@@ -380,11 +457,15 @@ impl SessionState {
                     let (aliases, chunks) = Self::begin_alias_batches(res, ctx.batch_size);
                     self.pending_aliases_acc = aliases;
                     self.pending_remaining_chunks = chunks;
-                    self.send_next_batch_or_finish(ws, ctx.on_aliases.as_deref_mut())
-                        .await?;
+                    if !self
+                        .send_next_batch_or_finish(ws, ctx.on_aliases.as_deref_mut())
+                        .await?
+                    {
+                        return Ok(false);
+                    }
                 } else {
                     warn!(
-                        response = text,
+                        response = %truncate_chars(text, 400),
                         "config/entity_registry/list refresh failed"
                     );
                     self.maybe_flush_refresh_queue(ws).await?;
@@ -396,11 +477,15 @@ impl SessionState {
                 self.pending_batch_req_id = None;
                 if let Some(res) = is_entries_result(&msg) {
                     self.pending_aliases_acc.extend(extract_entity_aliases(res));
-                    self.send_next_batch_or_finish(ws, ctx.on_aliases.as_deref_mut())
-                        .await?;
+                    if !self
+                        .send_next_batch_or_finish(ws, ctx.on_aliases.as_deref_mut())
+                        .await?
+                    {
+                        return Ok(false);
+                    }
                 } else {
                     warn!(
-                        response = text,
+                        response = %truncate_chars(text, 400),
                         "config/entity_registry/get_entries refresh failed"
                     );
                     self.pending_remaining_chunks.clear();
@@ -410,11 +495,12 @@ impl SessionState {
             }
             _ => {}
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Authenticate, sync/watch entity registry aliases, and stream `subscribe_entities` diffs.
+/// Authenticate, sync/watch entity registry aliases, and stream `subscribe_entities` diffs with
+/// synchronous callbacks.
 ///
 /// # Errors
 ///
@@ -424,7 +510,7 @@ pub async fn drive_ws_session<W, FE, FA>(
     token: &str,
     mut on_event: FE,
     stop_rx: &mut watch::Receiver<bool>,
-    mut on_aliases: Option<&mut FA>,
+    on_aliases: Option<&mut FA>,
     batch_size: usize,
 ) -> Result<(), WsError>
 where
@@ -432,38 +518,119 @@ where
     FE: FnMut(EntitiesEvent, SyncPhase) + Send,
     FA: FnMut(HashMap<String, Vec<String>>) + Send,
 {
-    let mut state = SessionState::new(on_aliases.is_some());
-    let entities_sub_id = tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, async {
-        let (auth_prompt, prompt_raw) = recv_json_frame(ws).await?;
-        if auth_prompt.msg_type.as_deref() != Some("auth_required") {
-            return Err(WsError::UnexpectedGreeting(prompt_raw));
+    let mut async_aliases = on_aliases.map(|cb| {
+        move |aliases: HashMap<String, Vec<String>>| {
+            cb(aliases);
+            std::future::ready(true)
         }
-
-        ws.send_command(&WsCommand::Auth {
-            access_token: token,
-        })
-        .await?;
-        let (auth_reply, auth_raw) = recv_json_frame(ws).await?;
-        if auth_reply.msg_type.as_deref() != Some("auth_ok") {
-            return Err(WsError::AuthFailed(auth_raw));
-        }
-
-        sync_initial_aliases(&mut state, ws, on_aliases.as_deref_mut(), batch_size).await?;
-
-        let entities_sub_id = state.alloc_id();
-        ws.send_command(&WsCommand::SubscribeEntities {
-            id: entities_sub_id,
-        })
-        .await?;
-        let (sub_reply, sub_raw) = state.await_result(ws, entities_sub_id).await?;
-        if !sub_reply.success {
-            return Err(WsError::SubscribeFailed(sub_raw));
-        }
-        state.maybe_flush_refresh_queue(ws).await?;
-        Ok(entities_sub_id)
-    })
+    });
+    let mut subscribed_at = None;
+    drive_ws_session_async(
+        ws,
+        token,
+        move |ev, phase| {
+            on_event(ev, phase);
+            std::future::ready(true)
+        },
+        stop_rx,
+        async_aliases.as_mut(),
+        batch_size,
+        None,
+        &mut subscribed_at,
+    )
     .await
-    .map_err(|_| WsError::Timeout("initial auth/subscribe handshake".to_owned()))??;
+}
+
+/// Authenticate, sync/watch aliases, and stream diffs with async backpressured callbacks and
+/// delayed `connected_tx` signaling after `subscribe_entities` succeeds.
+///
+/// # Errors
+///
+/// Returns [`WsError`] if authentication, initial subscription, or transport fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal async WebSocket driver exposing status and stop signals for tests"
+)]
+pub async fn drive_ws_session_async<W, FE, EFut, FA, AFut>(
+    ws: &mut W,
+    token: &str,
+    mut on_event: FE,
+    stop_rx: &mut watch::Receiver<bool>,
+    mut on_aliases: Option<&mut FA>,
+    batch_size: usize,
+    connected_tx: Option<&watch::Sender<bool>>,
+    subscribed_at: &mut Option<Instant>,
+) -> Result<(), WsError>
+where
+    W: WsSession,
+    FE: FnMut(EntitiesEvent, SyncPhase) -> EFut + Send,
+    EFut: Future<Output = bool> + Send,
+    FA: FnMut(HashMap<String, Vec<String>>) -> AFut + Send,
+    AFut: Future<Output = bool> + Send,
+{
+    if *stop_rx.borrow() {
+        return Ok(());
+    }
+    let batch_size = effective_batch_size(batch_size);
+    let mut state = SessionState::new(on_aliases.is_some());
+    let handshake_deadline = Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
+    let entities_sub_id = {
+        let handshake = async {
+            let (auth_prompt, prompt_raw) = recv_json_frame(ws).await?;
+            if auth_prompt.msg_type.as_deref() != Some("auth_required") {
+                return Err(WsError::UnexpectedGreeting(prompt_raw));
+            }
+
+            ws.send_command(&WsCommand::Auth {
+                access_token: token,
+            })
+            .await?;
+            let (auth_reply, auth_raw) = recv_json_frame(ws).await?;
+            if auth_reply.msg_type.as_deref() != Some("auth_ok") {
+                return Err(WsError::AuthFailed(auth_raw));
+            }
+
+            if !sync_initial_aliases(&mut state, ws, on_aliases.as_deref_mut(), batch_size).await? {
+                return Ok(None);
+            }
+
+            let entities_sub_id = state.alloc_id();
+            ws.send_command(&WsCommand::SubscribeEntities {
+                id: entities_sub_id,
+            })
+            .await?;
+            let (sub_reply, sub_raw) = state.await_result(ws, entities_sub_id).await?;
+            if !sub_reply.success {
+                return Err(WsError::SubscribeFailed(sub_raw));
+            }
+            state.maybe_flush_refresh_queue(ws).await?;
+            Ok(Some(entities_sub_id))
+        };
+        tokio::pin!(handshake);
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        return Ok(());
+                    }
+                }
+                () = tokio::time::sleep_until(handshake_deadline) => {
+                    return Err(WsError::Timeout("initial auth/subscribe handshake".to_owned()));
+                }
+                res = &mut handshake => {
+                    match res? {
+                        Some(id) => break id,
+                        None => return Ok(()),
+                    }
+                }
+            }
+        }
+    };
+
+    *subscribed_at = Some(Instant::now());
+    if let Some(tx) = connected_tx {
+        let _ = tx.send(true);
+    }
 
     let mut ctx = FrameContext {
         entities_sub_id,
@@ -474,14 +641,23 @@ where
     };
     while !*stop_rx.borrow() {
         let frame_opt = tokio::select! {
-            _ = stop_rx.changed() => break,
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
             res = ws.recv_frame() => res?,
         };
         let Some(frame) = frame_opt else {
             break;
         };
         match frame {
-            WsFrame::Text(text) => state.handle_text_frame(ws, &text, &mut ctx).await?,
+            WsFrame::Text(text) => {
+                if !state.handle_text_frame(ws, &text, &mut ctx).await? {
+                    break;
+                }
+            }
             WsFrame::Closed => {
                 warn!("WebSocket closed");
                 break;
@@ -495,18 +671,19 @@ where
     Ok(())
 }
 
-async fn sync_initial_aliases<W, FA>(
+async fn sync_initial_aliases<W, FA, AFut>(
     state: &mut SessionState,
     ws: &mut W,
     on_aliases: Option<&mut FA>,
     batch_size: usize,
-) -> Result<(), WsError>
+) -> Result<bool, WsError>
 where
     W: WsSession,
-    FA: FnMut(HashMap<String, Vec<String>>) + Send,
+    FA: FnMut(HashMap<String, Vec<String>>) -> AFut + Send,
+    AFut: Future<Output = bool> + Send,
 {
     if !state.has_alias_cb {
-        return Ok(());
+        return Ok(true);
     }
     let list_id = state.alloc_id();
     ws.send_command(&WsCommand::EntityRegistryList { id: list_id })
@@ -529,18 +706,24 @@ where
                 aliases.extend(extract_entity_aliases(res));
             } else {
                 warn!(
-                    response = batch_raw,
+                    response = %truncate_chars(&batch_raw, 400),
                     "config/entity_registry/get_entries failed"
                 );
                 batches_ok = false;
                 break;
             }
         }
-        if batches_ok && let Some(cb) = on_aliases {
-            cb(aliases);
+        if batches_ok
+            && let Some(cb) = on_aliases
+            && !cb(aliases).await
+        {
+            return Ok(false);
         }
     } else {
-        warn!(response = list_raw, "config/entity_registry/list failed");
+        warn!(
+            response = %truncate_chars(&list_raw, 400),
+            "config/entity_registry/list failed"
+        );
     }
 
     let reg_sub_id = state.alloc_id();
@@ -553,12 +736,12 @@ where
     let (reg_reply, reg_raw) = state.await_result(ws, reg_sub_id).await?;
     if !reg_reply.success {
         warn!(
-            response = reg_raw,
+            response = %truncate_chars(&reg_raw, 400),
             "subscribe_events(entity_registry_updated) failed"
         );
         state.registry_sub_id = None;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn recv_json_frame<W: WsSession>(ws: &mut W) -> Result<(WsIncoming, String), WsError> {
@@ -615,9 +798,10 @@ impl<S: WsStream> TungsteniteSession<S> {
 
 impl<S: WsStream> WsSession for TungsteniteSession<S> {
     async fn send_command(&mut self, command: &WsCommand<'_>) -> Result<(), WsError> {
-        self.stream
-            .send(Message::Text(serde_json::to_string(command)?.into()))
-            .await?;
+        let payload = Message::Text(serde_json::to_string(command)?.into());
+        tokio::time::timeout(DEFAULT_SEND_TIMEOUT, self.stream.send(payload))
+            .await
+            .map_err(|_| WsError::Timeout("WebSocket send command".to_owned()))??;
         Ok(())
     }
 
@@ -635,7 +819,12 @@ impl<S: WsStream> WsSession for TungsteniteSession<S> {
                 }
                 _ = self.heartbeat.tick() => {
                     if self.pong_deadline.is_none() {
-                        self.stream.send(Message::Ping(Bytes::default())).await?;
+                        tokio::time::timeout(
+                            DEFAULT_SEND_TIMEOUT,
+                            self.stream.send(Message::Ping(Bytes::default())),
+                        )
+                        .await
+                        .map_err(|_| WsError::Timeout("heartbeat ping send".to_owned()))??;
                         self.pong_deadline = Some(tokio::time::Instant::now() + self.pong_timeout);
                     }
                 }
@@ -644,7 +833,11 @@ impl<S: WsStream> WsSession for TungsteniteSession<S> {
                     match item {
                         Some(Ok(Message::Text(text))) => return Ok(Some(WsFrame::Text(text.to_string()))),
                         Some(Ok(Message::Ping(payload))) => {
-                            let _ = self.stream.send(Message::Pong(payload)).await;
+                            let _ = tokio::time::timeout(
+                                DEFAULT_SEND_TIMEOUT,
+                                self.stream.send(Message::Pong(payload)),
+                            )
+                            .await;
                         }
                         Some(Ok(Message::Close(_))) | None => return Ok(Some(WsFrame::Closed)),
                         Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => {}
@@ -658,7 +851,7 @@ impl<S: WsStream> WsSession for TungsteniteSession<S> {
 
 /// Connect to Home Assistant WebSocket, authenticate, subscribe to entities, and reconnect with
 /// jittered exponential backoff via `backon`.
-pub async fn run_websocket_loop<FE, FA>(
+pub async fn run_websocket_loop<FE, EFut, FA, AFut>(
     ws_url: &Url,
     token: &str,
     cfg: WsLoopConfig,
@@ -667,8 +860,10 @@ pub async fn run_websocket_loop<FE, FA>(
     mut on_event: FE,
     mut on_aliases: Option<FA>,
 ) where
-    FE: FnMut(EntitiesEvent, SyncPhase) + Send,
-    FA: FnMut(HashMap<String, Vec<String>>) + Send,
+    FE: FnMut(EntitiesEvent, SyncPhase) -> EFut + Send,
+    EFut: Future<Output = bool> + Send,
+    FA: FnMut(HashMap<String, Vec<String>>) -> AFut + Send,
+    AFut: Future<Output = bool> + Send,
 {
     let builder = ExponentialBuilder::default()
         .with_min_delay(cfg.initial_backoff)
@@ -679,7 +874,12 @@ pub async fn run_websocket_loop<FE, FA>(
 
     while !*stop_rx.borrow() {
         let connect_result = tokio::select! {
-            _ = stop_rx.changed() => break,
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
             res = tokio::time::timeout(
                 DEFAULT_CONNECT_TIMEOUT,
                 tokio_tungstenite::connect_async(ws_url.as_str()),
@@ -689,21 +889,25 @@ pub async fn run_websocket_loop<FE, FA>(
         match connect_result {
             Ok(Ok((ws_stream, _))) => {
                 info!(url = %ws_url, "Connected to Home Assistant WebSocket");
-                if let Some(tx) = connected_tx {
-                    let _ = tx.send(true);
-                }
                 let mut session = TungsteniteSession::new(ws_stream);
-                match drive_ws_session(
+                let mut subscribed_at = None;
+                match drive_ws_session_async(
                     &mut session,
                     token,
                     &mut on_event,
                     stop_rx,
                     on_aliases.as_mut(),
                     cfg.batch_size,
+                    connected_tx,
+                    &mut subscribed_at,
                 )
                 .await
                 {
-                    Ok(()) => reset_backoff = true,
+                    Ok(()) => {
+                        reset_backoff = subscribed_at.is_some_and(|t| {
+                            should_reset_backoff(t.elapsed(), HEALTHY_SESSION_THRESHOLD)
+                        });
+                    }
                     Err(err) => warn!(error = %err, "WebSocket session ended with error"),
                 }
                 if let Some(tx) = connected_tx {
@@ -732,7 +936,11 @@ pub async fn run_websocket_loop<FE, FA>(
             "Scheduling WebSocket reconnect"
         );
         tokio::select! {
-            _ = stop_rx.changed() => break,
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
             () = tokio::time::sleep(delay) => {}
         }
     }

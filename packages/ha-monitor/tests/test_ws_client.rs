@@ -573,3 +573,143 @@ async fn drive_ws_session_isolates_malformed_entities_and_advances_initial_phase
         ]
     );
 }
+
+#[tokio::test]
+async fn ws_hardening_redacts_token_delays_connected_and_handles_null_success_and_malformed_frame()
+{
+    use std::time::Duration;
+
+    use ha_monitor::ws_client::{
+        HEALTHY_SESSION_THRESHOLD, drive_ws_session_async, should_reset_backoff,
+    };
+
+    // WsCommand::Auth Debug output redacts the access token.
+    let cmd = WsCommand::Auth {
+        access_token: "TOP_SECRET_HA_TOKEN",
+    };
+    assert!(!format!("{cmd:?}").contains("TOP_SECRET_HA_TOKEN"));
+
+    // Backoff resets only after healthy session uptime threshold.
+    assert!(!should_reset_backoff(
+        Duration::from_millis(1),
+        HEALTHY_SESSION_THRESHOLD
+    ));
+    assert!(!should_reset_backoff(
+        Duration::from_secs(59),
+        HEALTHY_SESSION_THRESHOLD
+    ));
+    assert!(should_reset_backoff(
+        HEALTHY_SESSION_THRESHOLD,
+        HEALTHY_SESSION_THRESHOLD
+    ));
+
+    // should_refresh_aliases triggers on disabled_by transitions.
+    assert!(should_refresh_aliases(&json!({
+        "data": {"action": "update", "changes": {"disabled_by": "user"}}
+    })));
+
+    // connected_tx stays false when subscribe_entities fails (including "success": null).
+    let fail_frames = vec![
+        text(&json!({"type": "auth_required"})),
+        text(&json!({"type": "auth_ok"})),
+        text(&json!({"id": 1, "type": "result", "success": null})),
+    ];
+    let mut fail_ws = FakeWebSocket::new(fail_frames, |_, _| {});
+    let (_stop_tx, mut stop_rx) = watch::channel(false);
+    let (conn_tx, conn_rx) = watch::channel(false);
+    let mut subscribed_at = None;
+    let err = drive_ws_session_async(
+        &mut fail_ws,
+        "tok",
+        |_, _| std::future::ready(true),
+        &mut stop_rx,
+        None::<&mut fn(HashMap<String, Vec<String>>) -> std::future::Ready<bool>>,
+        0,
+        Some(&conn_tx),
+        &mut subscribed_at,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, WsError::SubscribeFailed(_)));
+    assert!(!*conn_rx.borrow());
+    assert!(subscribed_at.is_none());
+
+    // Handshake is immediately interrupted by stop_rx.
+    let mut hanging_ws = HangingWs;
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let stop_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = cancel_tx.send(true);
+    });
+    let mut sub_cancel = None;
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        drive_ws_session_async(
+            &mut hanging_ws,
+            "tok",
+            |_, _| std::future::ready(true),
+            &mut cancel_rx,
+            None::<&mut fn(HashMap<String, Vec<String>>) -> std::future::Ready<bool>>,
+            250,
+            None,
+            &mut sub_cancel,
+        ),
+    )
+    .await
+    .expect("handshake should exit promptly on stop_rx");
+    assert!(res.is_ok());
+    stop_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_skips_malformed_json_and_handles_zero_batch_size() {
+    use ha_monitor::ws_client::drive_ws_session_async;
+
+    let list = json!([{"entity_id": "sensor.ct_1", "disabled_by": null}]);
+    let ok_frames = vec![
+        text(&json!({"type": "auth_required"})),
+        text(&json!({"type": "auth_ok"})),
+        text(&json!({"id": 1, "type": "result", "success": true, "result": list})),
+        text(&json!({
+            "id": 2,
+            "type": "result",
+            "success": true,
+            "result": {"sensor.ct_1": {"entity_id": "sensor.ct_1", "aliases": ["Fridge Power"]}},
+        })),
+        text(&json!({"id": 3, "type": "result", "success": true, "result": null})),
+        text(&json!({"id": 4, "type": "result", "success": true, "result": null})),
+        WsFrame::Text("not valid json".to_owned()),
+        text(&json!({"id": 4, "type": "event", "event": {"a": {"sensor.ct_1": {"s": "10"}}}})),
+        WsFrame::Closed,
+    ];
+    let mut ok_ws = FakeWebSocket::new(ok_frames, |_, _| {});
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (status_tx, status_rx) = watch::channel(false);
+    let mut got_aliases = Vec::new();
+    let mut got_events = Vec::new();
+    let mut subscribed_at = None;
+    let mut alias_cb = |a: HashMap<String, Vec<String>>| {
+        got_aliases.push(a);
+        std::future::ready(true)
+    };
+    drive_ws_session_async(
+        &mut ok_ws,
+        "tok",
+        |e, p| {
+            got_events.push((e, p));
+            std::future::ready(true)
+        },
+        &mut shutdown_rx,
+        Some(&mut alias_cb),
+        0,
+        Some(&status_tx),
+        &mut subscribed_at,
+    )
+    .await
+    .unwrap();
+    assert!(*status_rx.borrow());
+    assert!(subscribed_at.is_some());
+    assert_eq!(got_aliases.len(), 1);
+    assert_eq!(got_aliases[0]["sensor.ct_1"], vec!["Fridge Power"]);
+    assert_eq!(got_events.len(), 1);
+}

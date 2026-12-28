@@ -341,7 +341,7 @@ async fn archive_and_clean_conversation_copies_prunes_and_cleans() {
     assert!(old2.exists());
     assert_eq!(
         *cleaned_cmds.lock().unwrap(),
-        vec![vec!["agy", "conversations", "clean", "--yes", cid]]
+        vec![vec!["agy", "conversations", "clean", "--yes", "--", cid]]
     );
 }
 
@@ -383,12 +383,12 @@ async fn invoke_and_baseline_review_clamp_oversized_prompts() {
     let cap = captured.lock().unwrap();
     assert_eq!(cap.len(), 2);
     assert!(cap[0].contains("never call ha_manage_*"));
-    for prompt_arg in cap.iter() {
-        assert!(prompt_arg.len() <= MAX_ARGV_PROMPT_BYTES);
-        assert!(
-            prompt_arg.ends_with("[... prompt truncated to stay within OS argv size limit ...]")
-        );
-    }
+    assert!(cap[0].len() <= MAX_ARGV_PROMPT_BYTES);
+    assert!(cap[0].ends_with("[... prompt truncated to stay within OS argv size limit ...]"));
+    assert!(cap[1].len() <= MAX_ARGV_PROMPT_BYTES);
+    assert!(cap[1].contains("[... section truncated to fit OS argv size limit ...]"));
+    assert!(cap[1].contains("## Staged suggested-baseline-notes.md\n- `fp1`: example"));
+    drop(cap);
 }
 
 #[tokio::test]
@@ -414,6 +414,7 @@ async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
         entity_count: 42,
         context_summary: "Household: sebastian=home".to_owned(),
         active_clearances: vec!["CT 4 fridge cycle normal".to_owned()],
+        valid_entities: std::collections::BTreeSet::new(),
     };
     inv.run_deep_audit("sample", &[], Some(&live_ctx))
         .await
@@ -447,11 +448,11 @@ async fn run_deep_audit_uses_audit_timeout_and_config_env_map() {
     );
 
     base_env.insert("AUDIT_TIMEOUT_SECONDS".to_owned(), "720".to_owned());
-    base_env.insert("JOURNAL_MAX_BYTES".to_owned(), "1024".to_owned());
+    base_env.insert("JOURNAL_MAX_ROWS".to_owned(), "1024".to_owned());
     base_env.insert("MAX_SAVED_TRANSCRIPTS".to_owned(), "42".to_owned());
     let custom_cfg = MonitorConfig::from_env_map(&base_env).unwrap();
     assert_eq!(custom_cfg.audit_timeout, Duration::from_mins(12));
-    assert_eq!(custom_cfg.journal_max_bytes, 1024);
+    assert_eq!(custom_cfg.journal_max_rows, 1024);
     assert_eq!(custom_cfg.max_saved_transcripts, 42);
 
     // Empty numeric environment variables fall back to defaults instead of failing envy parsing.
@@ -556,4 +557,250 @@ async fn process_runner_times_out_and_kills_on_abort() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(exited, "child process {pid} was not killed on task abort");
+}
+
+#[tokio::test]
+async fn process_runner_kills_grandchild_process_group_on_timeout_and_abort() {
+    let tmp = tempdir().unwrap();
+    let runner = ProcessRunner;
+
+    // Timeout case: non-exec shell spawns a background sleep grandchild.
+    let gc_timeout_pid_file = tmp.path().join("gc_timeout.pid");
+    let timeout_args = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "sleep 30 & echo $! > {}; wait",
+            gc_timeout_pid_file.display()
+        ),
+    ];
+    let err = runner
+        .run(&timeout_args, tmp.path(), Duration::from_millis(250))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Tier2Error::Timeout(_)));
+    let gc_timeout_pid: u32 = fs::read_to_string(&gc_timeout_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut timeout_exited = false;
+    for _ in 0..50 {
+        if !Path::new("/proc").join(gc_timeout_pid.to_string()).exists() {
+            timeout_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        timeout_exited,
+        "grandchild {gc_timeout_pid} survived timeout"
+    );
+
+    // Task abort case: dropping the future kills the whole process group.
+    let gc_abort_pid_file = tmp.path().join("gc_abort.pid");
+    let abort_args = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("sleep 30 & echo $! > {}; wait", gc_abort_pid_file.display()),
+    ];
+    let dir = tmp.path().to_path_buf();
+    let handle =
+        tokio::spawn(async move { runner.run(&abort_args, &dir, Duration::from_secs(30)).await });
+    for _ in 0..50 {
+        if gc_abort_pid_file.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let gc_abort_pid: u32 = fs::read_to_string(&gc_abort_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    handle.abort();
+    let _ = handle.await;
+    let mut abort_exited = false;
+    for _ in 0..50 {
+        if !Path::new("/proc").join(gc_abort_pid.to_string()).exists() {
+            abort_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(abort_exited, "grandchild {gc_abort_pid} survived abort");
+}
+
+#[tokio::test]
+async fn conversation_id_validation_prompt_clamping_verdict_coercion_and_config_guards() {
+    use ha_monitor::tier2::is_valid_conversation_id;
+
+    for bad in ["", "../escape", "/etc/passwd", "--flag", "a b", "a/b"] {
+        assert!(!is_valid_conversation_id(bad), "should reject {bad:?}");
+    }
+    assert!(is_valid_conversation_id(
+        "12345678-aaaa-bbbb-cccc-1234567890ab"
+    ));
+
+    let tmp = tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let calls_clone = Arc::clone(&calls);
+    let runner = FnRunner(move |cmd: &[String], _cwd: &Path, _timeout: Duration| {
+        calls_clone.lock().unwrap().push(cmd.to_vec());
+        Ok(CommandOutput {
+            returncode: 1,
+            stdout: String::new(),
+            stderr: "quota exceeded".to_owned(),
+        })
+    });
+    assert!(
+        archive_and_clean_conversation(
+            "agy",
+            "../escape",
+            "fp",
+            tmp.path().join("transcripts"),
+            Some(tmp.path()),
+            2,
+            &runner,
+        )
+        .await
+        .is_none()
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    // Guarded --resume fallback does NOT retry on quota/auth errors.
+    let inv = make_inv(tmp.path(), runner);
+    let err = inv
+        .run_baseline_review("# Base", &["- `fp`: note".to_owned()], Some("cur-1"), "m")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Tier2Error::AgyFailed(_)));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // Oversized staged notes fail instead of silently truncating notes away.
+    let huge_notes = vec!["- `fp`: ".to_owned() + &"x".repeat(MAX_ARGV_PROMPT_BYTES)];
+    assert!(
+        inv.run_baseline_review("# Base", &huge_notes, None, "m")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn prompt_clamping_verdict_coercion_and_config_guards() {
+    let tmp = tempdir().unwrap();
+
+    // investigate_escalation preserves episode events even when context_summary is huge.
+    let captured_prompt = Arc::new(Mutex::new(String::new()));
+    let cap_clone = Arc::clone(&captured_prompt);
+    let ok_runner = FnRunner(move |cmd: &[String], _cwd: &Path, _timeout: Duration| {
+        let idx = cmd.iter().position(|a| a == "-p").unwrap();
+        cap_clone.lock().unwrap().clone_from(&cmd[idx + 1]);
+        Ok(CommandOutput {
+            returncode: 0,
+            stdout: ok_envelope("fp_ok"),
+            stderr: String::new(),
+        })
+    });
+    let ok_inv = make_inv(tmp.path(), ok_runner);
+    let huge_ctx = "context ".repeat(20_000);
+    let ev = SemanticEvent {
+        timestamp: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        entity_id: "lock.front_door".to_owned(),
+        friendly_name: "Front Door".to_owned(),
+        kind: EventKind::StateChange,
+        old_state: Some("locked".to_owned()),
+        new_state: "unlocked".to_owned(),
+        detail: "locked -> unlocked".to_owned(),
+        urgent: true,
+        aliases: vec![],
+    };
+    ok_inv
+        .investigate_escalation(
+            &[ev],
+            &huge_ctx,
+            &Tier1Verdict {
+                action: Tier1Action::Escalate,
+                reason: "Unexpected unlock".to_owned(),
+                note: "Check".to_owned(),
+                entities_of_interest: vec!["lock.front_door".to_owned()],
+                raw_content: String::new(),
+            },
+            &["old episode".to_owned()],
+        )
+        .await
+        .unwrap();
+    let seen_prompt = captured_prompt.lock().unwrap();
+    assert!(seen_prompt.len() <= MAX_ARGV_PROMPT_BYTES);
+    assert!(seen_prompt.contains("## Episode Events"));
+    assert!(seen_prompt.contains("lock.front_door"));
+    drop(seen_prompt);
+}
+
+#[test]
+fn verdict_coercion_and_config_guards() {
+    // Verdict coercion: string "true", missing alert, Severity::None promotion, unique fallback fp.
+    let coerced = parse_agy_output(
+        &json!({
+            "status": "SUCCESS",
+            "structured_output": {
+                "alert": "true",
+                "severity": "none",
+                "title": "Anomaly A",
+                "message": "Details A",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(coerced.alert);
+    assert_eq!(coerced.severity, Severity::Info);
+    assert!(coerced.fingerprint.starts_with("unlabeled_"));
+
+    let coerced_b = parse_agy_output(
+        &json!({
+            "status": "SUCCESS",
+            "structured_output": {
+                "alert": true,
+                "severity": "warning",
+                "title": "Anomaly B",
+                "message": "Details B",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_ne!(coerced.fingerprint, coerced_b.fingerprint);
+
+    assert!(
+        parse_agy_output(
+            &json!({"status": "SUCCESS", "structured_output": {"severity": "warning"}}).to_string()
+        )
+        .is_err()
+    );
+
+    // Config rejects 0 counts, quiet > max, and leaves global_mcp_config_file empty without HOME.
+    let base = HashMap::from([("HA_BASE_URL".to_owned(), "https://ha.invalid".to_owned())]);
+    assert!(
+        MonitorConfig::from_env_map(&base)
+            .unwrap()
+            .global_mcp_config_file
+            .as_os_str()
+            .is_empty()
+    );
+    for (k, v) in [("JOURNAL_MAX_ROWS", "0"), ("MAX_SAVED_TRANSCRIPTS", "0")] {
+        let mut env = base.clone();
+        env.insert(k.to_owned(), v.to_owned());
+        assert!(matches!(
+            MonitorConfig::from_env_map(&env).unwrap_err(),
+            ConfigError::InvalidCount { .. }
+        ));
+    }
+    let mut bad_order = base;
+    bad_order.insert("EPISODE_QUIET_SECONDS".to_owned(), "60".to_owned());
+    bad_order.insert("EPISODE_MAX_SECONDS".to_owned(), "30".to_owned());
+    assert!(matches!(
+        MonitorConfig::from_env_map(&bad_order).unwrap_err(),
+        ConfigError::InvalidDurationOrder { .. }
+    ));
 }

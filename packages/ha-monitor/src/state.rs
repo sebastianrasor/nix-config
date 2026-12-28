@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use tracing::warn;
 
-use crate::rules::HouseholdRules;
+use crate::filter::URGENT_DEVICE_CLASSES;
+use crate::rules::{DEFAULT_PHASE_VOLTAGE_PREFIX, HouseholdRules};
 use crate::{
-    datetime_from_unix_secs, entity_domain, entity_object_id, format_local_time,
-    json_scalar_to_str, truncate_with_ellipsis,
+    DERIVED_TEMP_SUBSTRINGS, datetime_from_unix_secs, entity_domain, entity_object_id,
+    format_local_time, is_fridge_or_freezer_door, json_scalar_to_str, truncate_with_ellipsis,
 };
 
 /// Snapshot of a single Home Assistant entity.
@@ -113,11 +114,26 @@ where
     D: serde::Deserializer<'de>,
     T: DeserializeOwned,
 {
-    let value = Value::deserialize(deserializer)?;
-    let mut out = BTreeMap::new();
-    match value {
-        Value::Object(map) => {
-            for (entity_id, entry) in map {
+    struct LossyMapVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: DeserializeOwned> Visitor<'de> for LossyMapVisitor<T> {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of entity_id to entity entry or null")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((entity_id, entry)) = map.next_entry::<String, Value>()? {
                 match T::deserialize(entry) {
                     Ok(parsed) => {
                         out.insert(entity_id, parsed);
@@ -131,16 +147,60 @@ where
                     }
                 }
             }
+            Ok(out)
         }
-        Value::Null => {}
-        other => {
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            warn!("Ignoring non-object array map field in subscribe_entities event");
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
             warn!(
-                kind = %other,
+                kind = v,
                 "Ignoring non-object map field in subscribe_entities event"
             );
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            warn!(
+                kind = v,
+                "Ignoring non-object map field in subscribe_entities event"
+            );
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            warn!(
+                kind = v,
+                "Ignoring non-object map field in subscribe_entities event"
+            );
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            warn!(
+                kind = v,
+                "Ignoring non-object map field in subscribe_entities event"
+            );
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            warn!(
+                kind = v,
+                "Ignoring non-object map field in subscribe_entities event"
+            );
+            Ok(BTreeMap::new())
         }
     }
-    Ok(out)
+
+    deserializer.deserialize_any(LossyMapVisitor(std::marker::PhantomData))
 }
 
 fn deserialize_lossy_strings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -283,8 +343,9 @@ fn apply_entity_patch(
     old_state: Option<&str>,
     ts: DateTime<Utc>,
 ) {
-    let state_patched = plus.s.is_some();
-    if let Some(s) = &plus.s {
+    let valid_s = plus.s.as_ref().filter(|v| !v.is_null());
+    let state_patched = valid_s.is_some();
+    if let Some(s) = valid_s {
         entity.state = json_scalar_to_str(s).into_owned();
     }
     let attrs_changed = plus.a.as_ref().is_some_and(|pa| !pa.is_empty());
@@ -297,12 +358,13 @@ fn apply_entity_patch(
             entity.last_updated = as_datetime(Some(lu), entity.last_changed);
         }
         (Some(lc), None) => {
-            let changed_ts = as_datetime(Some(lc), ts);
-            entity.last_changed = changed_ts;
-            entity.last_updated = changed_ts;
+            if let Some(changed_ts) = lc.as_f64().and_then(datetime_from_unix_secs) {
+                entity.last_changed = changed_ts;
+                entity.last_updated = changed_ts;
+            }
         }
         (None, Some(lu)) => {
-            entity.last_updated = as_datetime(Some(lu), ts);
+            entity.last_updated = as_datetime(Some(lu), entity.last_updated);
         }
         (None, None) => {
             if state_patched && old_state != Some(entity.state.as_str()) {
@@ -425,6 +487,7 @@ impl ShadowState {
             let state = raw
                 .s
                 .as_ref()
+                .filter(|v| !v.is_null())
                 .map_or_else(String::new, |v| json_scalar_to_str(v).into_owned());
             let aliases = self.aliases_for(&entity_id);
             let entity = EntityState {
@@ -462,6 +525,9 @@ impl ShadowState {
                     (entity, true, Some(old_state))
                 }
                 Entry::Vacant(entry) => {
+                    if diff.plus.is_none() {
+                        continue;
+                    }
                     let aliases = self
                         .entity_aliases
                         .get(&entity_id)
@@ -713,10 +779,9 @@ impl<'a> SummaryBuckets<'a> {
                     | "alarm_control_panel"
                     | "sensor"
             )
-            && (dom != "sensor" || matches!(dc, "temperature" | "humidity" | "power"))
-            && !["_battery", "_voltage", "_current"]
-                .iter()
-                .any(|s| eid.ends_with(s))
+            && (dom != "sensor" || matches!(dc, "temperature" | "humidity" | "power" | "voltage"))
+            && !["_battery", "_current"].iter().any(|s| eid.ends_with(s))
+            && (!eid.ends_with("_voltage") || eid.starts_with(DEFAULT_PHASE_VOLTAGE_PREFIX))
         {
             self.unavailable.push(eid);
         }
@@ -726,15 +791,10 @@ impl<'a> SummaryBuckets<'a> {
                 if eid.contains("_bypassable") || eid.contains("_fast") {
                     return;
                 }
-                if matches!(dc, "door" | "window" | "garage_door")
-                    || eid.ends_with("_fridge_door")
-                    || eid.ends_with("_freezer_door")
+                if matches!(dc, "door" | "window" | "garage_door") || is_fridge_or_freezer_door(eid)
                 {
                     self.open_items.push(entity_object_id(eid).to_owned());
-                } else if matches!(
-                    dc,
-                    "moisture" | "smoke" | "gas" | "problem" | "safety" | "tamper"
-                ) {
+                } else if URGENT_DEVICE_CLASSES.contains(&dc) {
                     self.active_alerts
                         .push(format!("{}=on", entity_object_id(eid)));
                 }
@@ -825,15 +885,11 @@ fn collect_sensor_summary(
     power_readings: &mut Vec<(f64, String)>,
 ) {
     if dc == "temperature" && !eid.contains("_battery") {
-        let skipped = [
-            "dew_point",
-            "heat_index",
-            "wind_chill",
-            "apparent_temperature",
-        ]
-        .iter()
-        .any(|sub| eid.contains(sub));
-        if !skipped && let Ok(val) = st.trim().parse::<f64>() {
+        let skipped = DERIVED_TEMP_SUBSTRINGS.iter().any(|sub| eid.contains(sub));
+        if !skipped
+            && let Ok(val) = st.trim().parse::<f64>()
+            && val.is_finite()
+        {
             let label = short_label(
                 eid,
                 &[
@@ -848,6 +904,7 @@ fn collect_sensor_summary(
         && !eid.contains("_dimmer_power")
         && !eid.contains("_opposite_phase_power")
         && let Ok(watts) = st.trim().parse::<f64>()
+        && watts.is_finite()
         && watts >= 10.0
     {
         let label = short_label(eid, &["_power_top", "_power"]);
@@ -862,10 +919,15 @@ fn collect_sensor_summary(
 }
 
 fn join_capped(items: &[String], max_items: usize) -> String {
-    items
+    let preview = items
         .iter()
         .take(max_items)
         .map(String::as_str)
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    if items.len() > max_items {
+        format!("{preview} (+{} more)", items.len() - max_items)
+    } else {
+        preview
+    }
 }

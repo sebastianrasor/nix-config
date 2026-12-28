@@ -7,7 +7,9 @@ use chrono::{DateTime, Utc};
 use ha_monitor::alerts::AlertManager;
 use ha_monitor::coalescer::EpisodeCoalescer;
 use ha_monitor::config::MonitorConfig;
-use ha_monitor::daemon::{EpisodeProcessor, FlushedEpisode, StateEngine, run_audit_with};
+use ha_monitor::daemon::{
+    CompletionClock, EpisodeProcessor, FlushedEpisode, StateEngine, run_audit_with,
+};
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::journal::{JournalEntry, JournalEventRef};
 use ha_monitor::ops::LiveAuditContext;
@@ -183,8 +185,9 @@ async fn flush_snapshot_nonblocking_tier2_and_inflight_dedup() {
         Arc::clone(&tier1),
         Arc::clone(&tier2),
         alerts.clone(),
-        Some(Arc::new(Semaphore::new(2))),
-    );
+        Some(Semaphore::new(2)),
+    )
+    .with_completion_clock(CompletionClock::FlushTimestamp);
     let mut tasks = JoinSet::new();
 
     let ev_non_urgent = SemanticEvent {
@@ -484,6 +487,7 @@ async fn run_audit_uses_compact_journal_summary() {
         entity_count: 100,
         context_summary: "Household: sebastian=home".to_owned(),
         active_clearances: vec![],
+        valid_entities: std::collections::BTreeSet::new(),
     };
     run_audit_with(&cfg, &stub, &alerts, Some(&live))
         .await
@@ -498,4 +502,324 @@ async fn run_audit_uses_compact_journal_summary() {
     let journal_raw = alerts.read_recent_journal(10);
     assert!(journal_raw.contains("\"source\":\"deep_audit\""));
     assert!(journal_raw.contains("\"fingerprint\":\"audit_clean\""));
+}
+
+#[tokio::test]
+async fn backpressure_closed_worker_supervisor_and_no_starvation() {
+    use ha_monitor::daemon::{DaemonError, supervise_tasks};
+
+    // H-6: send_ws_event delivers 300 events (> 256 channel capacity) without dropping Initial.
+    let tmp = tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_ws_tx, ws_rx) = watch::channel(true);
+    let engine = StateEngine::new(alerts, ws_rx).with_coalescer(EpisodeCoalescer::new(
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+    ));
+    let (handle, ep_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
+
+    assert!(
+        handle
+            .send_ws_event(
+                ev(json!({"a": {"sensor.init": {"s": "0", "lc": 100.0}}})),
+                SyncPhase::Initial,
+            )
+            .await
+    );
+    for idx in 1..=300 {
+        let eid = format!("binary_sensor.evt_{idx}");
+        assert!(
+            handle
+                .send_ws_event(
+                    ev(json!({"a": {eid: {"s": "off", "lc": 100.0}}})),
+                    SyncPhase::Live,
+                )
+                .await
+        );
+    }
+    let status = handle.daemon_status().await.unwrap();
+    assert_eq!(status.entity_count, 301);
+
+    // H-7 & H-8: dropping episode_rx stops the engine promptly on flush even with continuous traffic.
+    drop(ep_rx);
+    assert!(
+        handle
+            .send_ws_event(
+                ev(json!({"c": {"binary_sensor.evt_1": {"+": {"s": "on", "lc": 101.0}}}})),
+                SyncPhase::Live,
+            )
+            .await
+    );
+    let flood_handle = handle.clone();
+    let flood_task = tokio::spawn(async move {
+        for _ in 0..500 {
+            if !flood_handle
+                .send_ws_event(ev(json!({})), SyncPhase::Live)
+                .await
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), engine_task)
+        .await
+        .expect("engine should exit promptly when episode worker channel closes")
+        .unwrap();
+    flood_task.abort();
+    let _ = stop_tx.send(true);
+
+    // H-8: supervise_tasks propagates panics and unexpected early exits, setting stop_tx = true.
+    let (sup_stop_tx, _sup_stop_rx) = watch::channel(false);
+    let mut panic_set = JoinSet::new();
+    let panicker = tokio::spawn(async { panic!("boom") });
+    panic_set.spawn(async move { panicker.await.map(|()| "worker") });
+    let err = supervise_tasks(panic_set, &sup_stop_tx, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DaemonError::TaskFailed(msg) if msg.contains("panicked")));
+    assert!(*sup_stop_tx.borrow());
+
+    let (sup_stop_tx2, _sup_stop_rx2) = watch::channel(false);
+    let mut exit_set = JoinSet::new();
+    let quitter = tokio::spawn(async {});
+    exit_set.spawn(async move { quitter.await.map(|()| "ws") });
+    let err2 = supervise_tasks(exit_set, &sup_stop_tx2, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, DaemonError::TaskFailed(msg) if msg.contains("exited unexpectedly")));
+    assert!(*sup_stop_tx2.borrow());
+}
+
+#[tokio::test]
+async fn benign_clearance_ignores_unrelated_entities_of_interest() {
+    let tmp = tempdir().unwrap();
+    let cfg = Arc::new(test_config(tmp.path()));
+    let mut shadow = ShadowState::new();
+    shadow.insert_entity(EntityState::new("sensor.event_ent", "10"));
+    shadow.insert_entity(EntityState::new("sensor.unrelated_ent", "20"));
+
+    let tier1 = Arc::new(StubTier1 {
+        verdict: Tier1Verdict {
+            action: Tier1Action::Escalate,
+            reason: "Escalate event_ent".to_owned(),
+            note: "Check".to_owned(),
+            entities_of_interest: vec![
+                "sensor.event_ent".to_owned(),
+                "sensor.unrelated_ent".to_owned(),
+            ],
+            raw_content: String::new(),
+        },
+        seen_contexts: Mutex::new(Vec::new()),
+    });
+    let tier2 = Arc::new(BlockingTier2 {
+        started: AsyncGate::new(),
+        release: AsyncGate::new(),
+        calls: Mutex::new(Vec::new()),
+    });
+    tier2.release.set();
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_ws_tx, ws_rx) = watch::channel(true);
+    let engine = StateEngine::new(alerts.clone(), ws_rx).with_shadow(shadow);
+    let (handle, _ep_rx, engine_task) = engine.spawn(Duration::from_secs(300), stop_rx);
+
+    let processor = EpisodeProcessor::new(
+        Arc::clone(&cfg),
+        handle.clone(),
+        tier1,
+        tier2,
+        alerts.clone(),
+        None,
+    )
+    .with_completion_clock(CompletionClock::FlushTimestamp);
+    processor
+        .process_episode(
+            FlushedEpisode {
+                events: vec![SemanticEvent {
+                    timestamp: ts(100),
+                    entity_id: "sensor.event_ent".to_owned(),
+                    friendly_name: "Event".to_owned(),
+                    kind: EventKind::StateChange,
+                    old_state: Some("0".to_owned()),
+                    new_state: "10".to_owned(),
+                    detail: "0 -> 10".to_owned(),
+                    urgent: false,
+                    aliases: vec![],
+                }],
+                context_summary: "ok".to_owned(),
+                flush_ts: ts(100),
+            },
+            None,
+        )
+        .await;
+
+    // sensor.event_ent is cleared; unrelated entities_of_interest entry is NOT suppressed.
+    let admitted = handle
+        .admit_escalation(
+            false,
+            vec!["sensor.unrelated_ent".to_owned()],
+            "Unrelated".to_owned(),
+            ts(120),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        admitted,
+        ha_monitor::daemon::EscalationAdmission::Admitted { .. }
+    ));
+    let _ = stop_tx.send(true);
+    engine_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn run_audit_validates_actions_against_live_valid_entities() {
+    use ha_monitor::tier2::ProposedAction;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct ActionAuditTier2;
+    impl Tier2Runner for ActionAuditTier2 {
+        fn investigate_escalation(
+            &self,
+            _e: &[SemanticEvent],
+            _c: &str,
+            _t: &Tier1Verdict,
+            _r: &[String],
+        ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+            std::future::poll_fn(|_| unreachable!())
+        }
+        fn run_deep_audit(
+            &self,
+            _j: &str,
+            _a: &[String],
+            _l: Option<&LiveAuditContext>,
+        ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+            std::future::ready(Ok(Tier2Verdict {
+                alert: true,
+                severity: Severity::Warning,
+                fingerprint: "audit_action_check".to_owned(),
+                title: "Check actions".to_owned(),
+                message: "Proposed actions".to_owned(),
+                evidence: vec![],
+                suggested_baseline_note: String::new(),
+                proposed_actions: vec![
+                    ProposedAction {
+                        title: "Turn off real".to_owned(),
+                        service: "light.turn_off".to_owned(),
+                        entity_id: "light.real".to_owned(),
+                    },
+                    ProposedAction {
+                        title: "Turn off ghost".to_owned(),
+                        service: "light.turn_off".to_owned(),
+                        entity_id: "light.ghost".to_owned(),
+                    },
+                ],
+                raw_status: "SUCCESS".to_owned(),
+                conversation_id: String::new(),
+            }))
+        }
+        fn run_baseline_review(
+            &self,
+            _b: &str,
+            _s: &[String],
+            _c: Option<&str>,
+            _m: &str,
+        ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send
+        {
+            std::future::poll_fn(|_| unreachable!())
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let webhook = tmp.path().join("webhook");
+    std::fs::write(&webhook, format!("{}/hook\n", server.uri())).unwrap();
+    let audit_cfg = MonitorConfig {
+        notify_webhook_url_file: webhook,
+        ..test_config(tmp.path())
+    };
+    let audit_alerts = AlertManager::from_config(
+        &audit_cfg,
+        MonitorStore::open(tmp.path().join("audit.db")).unwrap(),
+        build_http_client().unwrap(),
+    );
+    let live = LiveAuditContext {
+        ws_connected: true,
+        entity_count: 1,
+        context_summary: "ok".to_owned(),
+        active_clearances: vec![],
+        valid_entities: std::collections::BTreeSet::from(["light.real".to_owned()]),
+    };
+    run_audit_with(&audit_cfg, &ActionAuditTier2, &audit_alerts, Some(&live))
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let actions = body["actions"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["action"].as_str().unwrap().contains("light.real"))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a["action"].as_str().unwrap().contains("light.ghost"))
+    );
+}
+
+#[tokio::test]
+async fn run_baseline_review_leaves_hash_unrecorded_when_nudge_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let tmp = tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let fake_agy = tmp.path().join("fake-agy.sh");
+    std::fs::write(
+        &fake_agy,
+        "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"conversation_id\":\"cur-1\",\"response\":\"ok\"}'\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_agy, perms).unwrap();
+
+    let webhook = tmp.path().join("hook");
+    std::fs::write(&webhook, format!("{}/hook\n", server.uri())).unwrap();
+    let cfg = MonitorConfig {
+        agy_bin: fake_agy,
+        notify_webhook_url_file: webhook,
+        ..test_config(tmp.path())
+    };
+    std::fs::create_dir_all(cfg.workspace_dir()).unwrap();
+    let alerts = AlertManager::from_config(
+        &cfg,
+        MonitorStore::open(cfg.db_file()).unwrap(),
+        build_http_client().unwrap(),
+    );
+    assert!(alerts.record_baseline_note("CT 4 cycles normally", "ct4_ok"));
+    ha_monitor::daemon::run_baseline_review(&cfg, false)
+        .await
+        .unwrap();
+    assert_eq!(alerts.last_reviewed_notes_hash(), "");
 }

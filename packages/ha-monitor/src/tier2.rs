@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
+use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -10,8 +12,11 @@ use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use regex::Regex;
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tracing::warn;
 
@@ -132,9 +137,45 @@ pub trait CommandRunner: Send + Sync {
     ) -> impl Future<Output = Result<CommandOutput, Tier2Error>> + Send;
 }
 
-/// Default [`CommandRunner`] backed by `tokio::process::Command` with `kill_on_drop(true)`.
+/// Default [`CommandRunner`] spawning each command in its own process group so timeouts and task
+/// aborts terminate grandchildren safely.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessRunner;
+
+struct ProcessGroupGuard {
+    pgid: Option<Pid>,
+    active: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(child_pid: Option<u32>) -> Self {
+        let pgid = child_pid
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw);
+        Self {
+            pgid,
+            active: pgid.is_some(),
+        }
+    }
+
+    fn kill_now(&self) {
+        if self.active
+            && let Some(pgid) = self.pgid
+        {
+            let _ = kill_process_group(pgid, Signal::KILL);
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
 
 impl CommandRunner for ProcessRunner {
     async fn run(
@@ -146,26 +187,53 @@ impl CommandRunner for ProcessRunner {
         let Some((program, rest)) = args.split_first() else {
             return Err(Tier2Error::AgyFailed("Empty command invocation".to_owned()));
         };
-        let child = Command::new(program)
+        let mut child = Command::new(program)
             .args(rest)
             .current_dir(cwd)
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
 
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
         let effective_timeout = timeout.max(Duration::from_millis(1));
-        let Ok(output_res) =
-            tokio::time::timeout(effective_timeout, child.wait_with_output()).await
-        else {
+        let wait_fut = async {
+            let read_out = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = stdout {
+                    r.read_to_end(&mut buf).await?;
+                }
+                Ok::<_, io::Error>(buf)
+            };
+            let read_err = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = stderr {
+                    r.read_to_end(&mut buf).await?;
+                }
+                Ok::<_, io::Error>(buf)
+            };
+            tokio::try_join!(read_out, read_err, child.wait())
+        };
+        let Ok(res) = tokio::time::timeout(effective_timeout, wait_fut).await else {
+            pg_guard.kill_now();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            pg_guard.disarm();
             return Err(Tier2Error::Timeout(timeout));
         };
-        let output = output_res?;
+        pg_guard.disarm();
+        let (stdout_bytes, stderr_bytes, status) = res?;
+        if let Some(sig) = status.signal() {
+            warn!(program = %program, signal = sig, "Tier-2 subprocess terminated by signal");
+        }
         Ok(CommandOutput {
-            returncode: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            returncode: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     }
 }
@@ -252,10 +320,15 @@ pub fn sync_readonly_mcp_config(
     workspace_mcp_path: impl AsRef<Path>,
 ) -> Result<bool, Tier2Error> {
     let global_mcp_path = global_mcp_path.as_ref();
-    if !global_mcp_path.is_file() {
+    if global_mcp_path.as_os_str().is_empty() {
         return Ok(false);
     }
-    let global: Value = serde_json::from_str(&fs::read_to_string(global_mcp_path)?)?;
+    let raw = match fs::read_to_string(global_mcp_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(Tier2Error::Io(err)),
+    };
+    let global: Value = serde_json::from_str(&raw)?;
     let Some(source) = global
         .pointer("/mcpServers/ha-mcp")
         .and_then(Value::as_object)
@@ -282,12 +355,61 @@ pub fn sync_readonly_mcp_config(
     Ok(true)
 }
 
+/// Validate an Antigravity conversation ID so it cannot traverse paths or inject CLI flags.
+#[must_use]
+pub fn is_valid_conversation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn parse_alert_bool(value: Option<&Value>) -> Result<bool, Tier2Error> {
+    match value {
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(Tier2Error::AgyFailed(format!(
+                "Invalid boolean string for 'alert': '{other}'"
+            ))),
+        },
+        _ => Err(Tier2Error::AgyFailed(
+            "Missing or non-boolean 'alert' field in Tier-2 verdict".to_owned(),
+        )),
+    }
+}
+
+fn derived_fallback_fingerprint(
+    title: &str,
+    message: &str,
+    evidence: &[String],
+    conversation_id: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(title.as_bytes());
+    hasher.update([0]);
+    hasher.update(message.as_bytes());
+    hasher.update([0]);
+    for item in evidence {
+        hasher.update(item.as_bytes());
+        hasher.update([0]);
+    }
+    hasher.update(conversation_id.as_bytes());
+    let digest = hasher.finalize();
+    let hex = format!("{digest:x}");
+    format!("unlabeled_{}", &hex[..12])
+}
+
 /// Parse the JSON envelope printed by `agy -p --output-format json`.
 ///
 /// # Errors
 ///
-/// Returns [`Tier2Error`] if JSON is invalid, `status != "SUCCESS"`, or no structured verdict object
-/// can be extracted.
+/// Returns [`Tier2Error`] if JSON is invalid, `status != "SUCCESS"`, `alert` is missing/invalid,
+/// or no structured verdict object can be extracted.
 pub fn parse_agy_output(raw_stdout: &str) -> Result<Tier2Verdict, Tier2Error> {
     let envelope = parse_agy_envelope(raw_stdout, "")?;
     let data = envelope
@@ -295,9 +417,13 @@ pub fn parse_agy_output(raw_stdout: &str) -> Result<Tier2Verdict, Tier2Error> {
         .or_else(|| extract_json_object(&opt_trimmed(envelope.response.as_ref())))
         .ok_or(Tier2Error::MissingStructuredJson)?;
 
-    let alert = data.get("alert").and_then(Value::as_bool).unwrap_or(false);
+    let alert = parse_alert_bool(data.get("alert"))?;
     let sev_raw = map_trimmed(&data, "severity");
-    let severity = Severity::parse_lossy(if sev_raw.is_empty() { "none" } else { &sev_raw }, alert);
+    let mut severity =
+        Severity::parse_lossy(if sev_raw.is_empty() { "none" } else { &sev_raw }, alert);
+    if alert && !severity.is_alertable() {
+        severity = Severity::Info;
+    }
     let or_default = |key: &str, fallback: &str| {
         let val = map_trimmed(&data, key);
         if val.is_empty() {
@@ -306,7 +432,7 @@ pub fn parse_agy_output(raw_stdout: &str) -> Result<Tier2Verdict, Tier2Error> {
             val
         }
     };
-    let evidence = data
+    let evidence: Vec<String> = data
         .get("evidence")
         .and_then(Value::as_array)
         .map_or_default(|items| {
@@ -338,17 +464,29 @@ pub fn parse_agy_output(raw_stdout: &str) -> Result<Tier2Verdict, Tier2Error> {
                     .collect()
             });
 
+    let title = or_default("title", "Home Assistant Anomaly");
+    let message = map_trimmed(&data, "message");
+    let conversation_id = opt_trimmed(envelope.conversation_id.as_ref());
+    let fingerprint = {
+        let raw_fp = map_trimmed(&data, "fingerprint");
+        if raw_fp.is_empty() {
+            derived_fallback_fingerprint(&title, &message, &evidence, &conversation_id)
+        } else {
+            raw_fp
+        }
+    };
+
     Ok(Tier2Verdict {
         alert,
         severity,
-        fingerprint: or_default("fingerprint", "unknown_anomaly"),
-        title: or_default("title", "Home Assistant Anomaly"),
-        message: map_trimmed(&data, "message"),
+        fingerprint,
+        title,
+        message,
         evidence,
         suggested_baseline_note: map_trimmed(&data, "suggested_baseline_note"),
         proposed_actions,
         raw_status: "SUCCESS".to_owned(),
-        conversation_id: opt_trimmed(envelope.conversation_id.as_ref()),
+        conversation_id,
     })
 }
 
@@ -362,21 +500,30 @@ pub async fn archive_and_clean_conversation(
     max_files: usize,
     runner: &impl CommandRunner,
 ) -> Option<PathBuf> {
-    if conversation_id.is_empty() {
+    if !is_valid_conversation_id(conversation_id) {
+        if !conversation_id.is_empty() {
+            warn!(
+                conversation_id,
+                "Refusing to archive or clean invalid conversation_id"
+            );
+        }
         return None;
     }
     let transcripts_dir = transcripts_dir.as_ref();
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let base_brain = brain_dir.map_or_else(
-        || home.join(".gemini/antigravity-cli/brain"),
-        Path::to_path_buf,
-    );
-    let src = base_brain
-        .join(conversation_id)
-        .join(".system_generated/logs/transcript.jsonl");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let base_brain = brain_dir.map(Path::to_path_buf).or_else(|| {
+        home.as_ref()
+            .map(|h| h.join(".gemini/antigravity-cli/brain"))
+    });
+    let src = base_brain.as_ref().map(|dir| {
+        dir.join(conversation_id)
+            .join(".system_generated/logs/transcript.jsonl")
+    });
 
     let mut saved_path: Option<PathBuf> = None;
-    if src.is_file() {
+    if let Some(src) = src
+        && src.is_file()
+    {
         if let Err(err) = tokio::fs::create_dir_all(transcripts_dir).await {
             warn!(
                 path = %transcripts_dir.display(),
@@ -413,14 +560,17 @@ pub async fn archive_and_clean_conversation(
 
     let cwd = if transcripts_dir.is_dir() {
         transcripts_dir.to_path_buf()
+    } else if let Some(h) = home {
+        h
     } else {
-        home
+        std::env::temp_dir()
     };
     let args = vec![
         agy_bin.as_ref().to_string_lossy().into_owned(),
         "conversations".to_owned(),
         "clean".to_owned(),
         "--yes".to_owned(),
+        "--".to_owned(),
         conversation_id.to_owned(),
     ];
     match runner.run(&args, &cwd, Duration::from_secs(30)).await {
@@ -441,9 +591,6 @@ pub async fn archive_and_clean_conversation(
 }
 
 async fn prune_transcripts(transcripts_dir: &Path, max_files: usize) {
-    if max_files == 0 {
-        return;
-    }
     let Ok(mut entries) = tokio::fs::read_dir(transcripts_dir).await else {
         return;
     };
@@ -481,6 +628,33 @@ pub fn clamp_prompt_bytes(prompt: &str, max_bytes: usize) -> String {
     }
     let trimmed = truncate_utf8_bytes(prompt, max_bytes - TRUNCATION_NOTICE.len()).trim_end();
     format!("{trimmed}{TRUNCATION_NOTICE}")
+}
+
+const SECTION_TRUNCATION_NOTICE: &str = "\n[... section truncated to fit OS argv size limit ...]";
+
+fn clamp_section_bytes(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_owned();
+    }
+    if budget <= SECTION_TRUNCATION_NOTICE.len() {
+        return truncate_utf8_bytes(SECTION_TRUNCATION_NOTICE, budget).to_owned();
+    }
+    let trimmed = truncate_utf8_bytes(text, budget - SECTION_TRUNCATION_NOTICE.len()).trim_end();
+    format!("{trimmed}{SECTION_TRUNCATION_NOTICE}")
+}
+
+fn is_missing_conversation_error(out: &CommandOutput) -> bool {
+    let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+    [
+        "not found",
+        "no such conversation",
+        "does not exist",
+        "unknown conversation",
+        "invalid conversation",
+        "stale conversation",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
 }
 
 fn clamp_prompt_with_warn(prompt: &str) -> String {
@@ -639,7 +813,7 @@ impl<R: CommandRunner> Tier2Investigator<R> {
         recent_episodes: &[String],
     ) -> Result<Tier2Verdict, Tier2Error> {
         let safe_services = SAFE_REMEDIATION_SERVICES.join(", ");
-        let prompt = format!(
+        let header = format!(
             "Investigate this Tier-1 Home Assistant escalation and determine whether it is a \
 real anomaly worth alerting the homeowner about.\n\
 First read `home-baseline.md` if needed, then verify using read-only ha-mcp tools \
@@ -657,15 +831,25 @@ taps 'Normal (Learn)'.\n\n\
 ## Tier-1 Escalation\n\
 - Reason: {}\n\
 - Note: {}\n\
-- Entities of interest: {}\n\n\
-## Current Home Snapshot\n{context_summary}\n\n\
-## Recent Episode Summaries\n{}\n\n\
-## Episode Events\n{}\n",
+- Entities of interest: {}\n\n",
             tier1_verdict.reason,
             tier1_verdict.note,
             format_str_list(&tier1_verdict.entities_of_interest, "none listed"),
-            format_bullets(recent_episodes),
-            format_episode(events)
+        );
+        let episode_section = format!("## Episode Events\n{}\n", format_episode(events));
+        let recent_raw = format_bullets(recent_episodes);
+        let fixed_overhead = header.len()
+            + episode_section.len()
+            + "## Current Home Snapshot\n\n\n## Recent Episode Summaries\n\n\n".len();
+        let remaining = MAX_ARGV_PROMPT_BYTES.saturating_sub(fixed_overhead);
+        let recent_budget = remaining.min(recent_raw.len()).min(remaining / 3);
+        let clamped_recent = clamp_section_bytes(&recent_raw, recent_budget);
+        let ctx_budget = remaining.saturating_sub(clamped_recent.len());
+        let clamped_ctx = clamp_section_bytes(context_summary, ctx_budget);
+        let prompt = format!(
+            "{header}## Current Home Snapshot\n{clamped_ctx}\n\n\
+## Recent Episode Summaries\n{clamped_recent}\n\n\
+{episode_section}"
         );
         self.invoke(&prompt, &self.tier2_model, None).await
     }
@@ -687,7 +871,7 @@ taps 'Normal (Learn)'.\n\n\
         } else {
             journal_excerpt
         };
-        let live_section = live_context
+        let raw_live_section = live_context
             .filter(|ctx| !ctx.context_summary.is_empty())
             .map_or_default(|ctx| {
                 format!(
@@ -699,7 +883,7 @@ taps 'Normal (Learn)'.\n\n\
                     format_bullets(&ctx.active_clearances),
                 )
             });
-        let prompt = format!(
+        let header = format!(
             "Run the scheduled deep audit of the Home Assistant installation.\n\
 Read `home-baseline.md`, inspect `ha_get_logs(source='system')`, \
 `ha_get_logs(source='error_log', structured=True)`, and relevant 7-day trends via \
@@ -711,10 +895,18 @@ In user-facing title and message text, refer to power circuits and devices by th
 Set alert=true (severity='info' for digest/recommendations, 'warning' for real issues needing attention) \
 only if there is something actionable to surface. Include `proposed_actions` (max 2, safe-direction \
 services only: {safe_services}) only if immediately helpful, else [].\n\n\
-## Active Monitor Alerts\n{}{live_section}\n\n\
-## Recent Watch Journal\n{excerpt}\n",
+## Active Monitor Alerts\n{}",
             format_str_list(active_alerts, "none"),
         );
+        let journal_section = format!("\n\n## Recent Watch Journal\n{excerpt}\n");
+        let live_budget = MAX_ARGV_PROMPT_BYTES
+            .saturating_sub(header.len().saturating_add(journal_section.len()));
+        let live_section = if raw_live_section.is_empty() {
+            String::new()
+        } else {
+            clamp_section_bytes(&raw_live_section, live_budget)
+        };
+        let prompt = format!("{header}{live_section}{journal_section}");
         self.invoke(&prompt, &self.audit_model, Some(self.audit_timeout))
             .await
     }
@@ -737,7 +929,7 @@ services only: {safe_services}) only if immediately helpful, else [].\n\n\
             baseline_text
         };
         let baseline_path = self.workspace_dir.join("home-baseline.md");
-        let prompt = format!(
+        let header = format!(
             "Review these newly staged Tier-2 Home Assistant baseline suggestions against the current \
 `home-baseline.md` below. Do NOT edit any files or call any tools during this automated pass.\n\
 Your job:\n\
@@ -747,15 +939,44 @@ Your job:\n\
 3. Present a concise numbered list of clean candidate rules ready to merge into \
 `{}`, and tell the user they can reply with which numbers to approve/merge \
 (e.g., `approve 1, 2; drop 3`) or `approve all`.\n\n\
-## Current home-baseline.md\n{baseline}\n\n\
-## Staged suggested-baseline-notes.md\n{}\n",
+## Current home-baseline.md\n",
             baseline_path.display(),
+        );
+        let notes_section = format!(
+            "\n\n## Staged suggested-baseline-notes.md\n{}\n",
             suggested_notes.join("\n"),
         );
+        let required_len = header.len().saturating_add(notes_section.len());
+        if required_len > MAX_ARGV_PROMPT_BYTES {
+            return Err(Tier2Error::AgyFailed(format!(
+                "Staged baseline notes ({required_len} bytes with header) exceed OS argv limit ({MAX_ARGV_PROMPT_BYTES} bytes)"
+            )));
+        }
+        let baseline_budget = MAX_ARGV_PROMPT_BYTES - required_len;
+        let clamped_baseline = clamp_section_bytes(baseline, baseline_budget);
+        if clamped_baseline.len() < baseline.len() {
+            warn!(
+                original_bytes = baseline.len(),
+                truncated_bytes = clamped_baseline.len(),
+                "Truncated home-baseline.md section to preserve staged notes in baseline review prompt"
+            );
+        }
+        let prompt = format!("{header}{clamped_baseline}{notes_section}");
         let safe_prompt = clamp_prompt_with_warn(&prompt);
 
+        let valid_resume_id = conversation_id.filter(|id| {
+            let valid = is_valid_conversation_id(id);
+            if !valid {
+                warn!(
+                    conversation_id = id,
+                    "Ignoring invalid curator conversation_id; starting fresh"
+                );
+            }
+            valid
+        });
+
         let mut cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout);
-        if let Some(id) = conversation_id {
+        if let Some(id) = valid_resume_id {
             cmd.extend(["--resume".to_owned(), id.to_owned()]);
         }
         let exec_timeout = self.timeout + Duration::from_secs(30);
@@ -763,7 +984,14 @@ Your job:\n\
             .runner
             .run(&cmd, &self.workspace_dir, exec_timeout)
             .await?;
-        if result.returncode != 0 && conversation_id.is_some() {
+        if result.returncode != 0
+            && valid_resume_id.is_some()
+            && is_missing_conversation_error(&result)
+        {
+            warn!(
+                conversation_id = valid_resume_id.unwrap_or_default(),
+                "Curator conversation missing or stale; retrying without --resume"
+            );
             let fresh_cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout);
             result = self
                 .runner
@@ -780,7 +1008,7 @@ Your job:\n\
         let envelope = parse_agy_envelope(&result.stdout, "agy baseline review failed: ")?;
         let returned_id = opt_trimmed(envelope.conversation_id.as_ref());
         let final_id = if returned_id.is_empty() {
-            conversation_id.unwrap_or_default().to_owned()
+            valid_resume_id.unwrap_or_default().to_owned()
         } else {
             returned_id
         };

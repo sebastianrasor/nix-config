@@ -202,3 +202,60 @@ fn rules_loader_hot_reloads_and_preserves_filter_and_watchdog_state() {
     drop(f2);
     assert!(loader.reload_if_changed().is_none());
 }
+
+#[test]
+fn validates_empty_substrings_extreme_floats_syncs_suffixes_and_reverts_on_delete() {
+    assert!(matches!(
+        MonitorRules::from_json_str(r#"{"filter":{"ignored_substrings":[""]}}"#).unwrap_err(),
+        RulesError::InvalidValue {
+            field: "filter.ignored_substrings",
+            ..
+        }
+    ));
+    assert!(matches!(
+        MonitorRules::from_json_str(r#"{"watchdog":{"skip_flatline_substrings":[""]}}"#)
+            .unwrap_err(),
+        RulesError::InvalidValue {
+            field: "watchdog.skip_flatline_substrings",
+            ..
+        }
+    ));
+    assert!(matches!(
+        MonitorRules::from_json_str(r#"{"filter":{"temp_deadband":1e300}}"#).unwrap_err(),
+        RulesError::InvalidValue {
+            field: "filter.temp_deadband",
+            ..
+        }
+    ));
+
+    let synced = MonitorRules::from_json_str(
+        r#"{"filter":{"non_security_cover_suffixes":["_desk","_shade"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        synced.household.non_security_cover_suffixes,
+        vec!["_desk", "_shade"]
+    );
+    assert!(
+        MonitorRules::from_json_str(
+            r#"{"filter":{"non_security_cover_suffixes":["_a"]},"household":{"non_security_cover_suffixes":["_b"]}}"#
+        )
+        .is_err()
+    );
+
+    // Deleting the rules file reverts to built-in defaults; same-tick rewrite reloads via hash.
+    let tmp = tempdir().unwrap();
+    let rules_path = tmp.path().join("monitor-rules.json");
+    fs::write(&rules_path, r#"{"filter":{"temp_deadband":9.0}}"#).unwrap();
+    let mut loader = RulesLoader::new(&rules_path);
+    assert!((loader.load_initial().filter.temp_deadband - 9.0).abs() < f64::EPSILON);
+
+    fs::write(&rules_path, r#"{"filter":{"temp_deadband":4.0}}"#).unwrap();
+    let updated = loader.reload_if_changed().unwrap();
+    assert!((updated.filter.temp_deadband - 4.0).abs() < f64::EPSILON);
+
+    fs::remove_file(&rules_path).unwrap();
+    let reverted = loader.reload_if_changed().unwrap();
+    assert_eq!(reverted, MonitorRules::default());
+    assert!(loader.reload_if_changed().is_none());
+}

@@ -421,3 +421,28 @@ fn fault_transitions_always_pass_and_urgency_rules() {
             .urgent
     );
 }
+
+#[test]
+fn rejects_non_finite_floats_and_preserves_discrete_fault_entities() {
+    let mut h = Harness::new("home", "Awake", "armed_home");
+    let temp = "sensor.kitchen_temp";
+    h.seed(temp, "70.0", "temperature", "°F", &[]);
+    for bad in ["NaN", "inf", "-inf"] {
+        assert!(h.sensor(temp, "70.0", bad, "temperature", "°F").is_none());
+    }
+    // Baseline was not poisoned by NaN/inf, so normal delta still fires.
+    assert!(
+        h.sensor(temp, "70.0", "73.0", "temperature", "°F")
+            .is_some()
+    );
+
+    // Sensor-scoped substrings must not drop discrete fault/alert entities.
+    assert!(
+        h.discrete("binary_sensor.ups_current_fault", "off", "on")
+            .is_some()
+    );
+    assert!(
+        h.discrete("alert.low_voltage_warning", "idle", "on")
+            .is_some()
+    );
+}

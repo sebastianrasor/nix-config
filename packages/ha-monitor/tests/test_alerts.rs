@@ -723,3 +723,186 @@ fn benign_clearance_tracker_persists_across_restarts() {
         ts(2000)
     ));
 }
+
+#[tokio::test]
+async fn webhook_error_redacts_secret_url_and_non_2xx_returns_false() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let secret = "SUPER_SECRET_WEBHOOK_TOKEN_987654";
+
+    // Bind and immediately drop a TCP listener to obtain a closed local port deterministically.
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let bad_webhook = root.join("bad-webhook");
+    fs::write(
+        &bad_webhook,
+        format!("http://127.0.0.1:{closed_port}/api/webhook/{secret}\n"),
+    )
+    .unwrap();
+    let mgr = make_mgr(
+        MonitorStore::open(root.join("ha-monitor.db")).unwrap(),
+        root,
+        bad_webhook,
+        None,
+        AlertOptions::default(),
+    );
+    let verdict = make_verdict(Severity::Warning, "fp_secret", "T", "M", vec![], "", vec![]);
+    let err = mgr.dispatch(&verdict, ts(1000), None).await.unwrap_err();
+    assert!(!err.to_string().contains(secret));
+    assert!(!format!("{err:?}").contains(secret));
+
+    // Non-2xx returns Ok(false) and does not record active cooldown.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/webhook/fail"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    let fail_webhook = root.join("fail-webhook");
+    fs::write(
+        &fail_webhook,
+        format!("{}/api/webhook/fail\n", server.uri()),
+    )
+    .unwrap();
+    let fail_mgr = make_mgr(
+        MonitorStore::open(root.join("fail.db")).unwrap(),
+        root,
+        fail_webhook,
+        None,
+        AlertOptions::default(),
+    );
+    assert!(!fail_mgr.dispatch(&verdict, ts(1000), None).await.unwrap());
+    assert_eq!(fail_mgr.active_fingerprints(ts(1000)), [] as [String; 0]);
+
+    // Missing webhook URL file returns Ok(false).
+    let missing_mgr = make_mgr(
+        MonitorStore::open(root.join("missing.db")).unwrap(),
+        root,
+        root.join("does-not-exist"),
+        None,
+        AlertOptions::default(),
+    );
+    assert!(
+        !missing_mgr
+            .send_info_nudge("fp", "title", "msg")
+            .await
+            .unwrap()
+    );
+}
+
+#[test]
+fn baseline_notes_structured_dedup_sanitization_and_concurrency() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let notes_path = root.join("notes.md");
+    fs::write(
+        &notes_path,
+        "# Suggested Baseline Notes\n\n- Do NOT ignore: garage door opens at 2am\n",
+    )
+    .unwrap();
+    let mgr = make_mgr(
+        MonitorStore::open(root.join("ha-monitor.db")).unwrap(),
+        root,
+        root.join("missing"),
+        None,
+        AlertOptions::default(),
+    );
+
+    // Substring of existing negated rule is NOT dropped.
+    assert!(mgr.record_baseline_note("garage door opens", "door_fp"));
+    // Exact duplicate IS dropped.
+    assert!(!mgr.record_baseline_note("garage door opens", "door_fp_2"));
+    // Backticks and newlines in fingerprint are sanitized into a single bullet line.
+    assert!(mgr.record_baseline_note("benign rule", "bad`\n- injected: true\n`"));
+    let lines = mgr.read_suggested_notes();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[2].starts_with("- `bad__-_injected:_true__`: benign rule"));
+
+    // Concurrent writers serialize cleanly without dropping or duplicating entries.
+    let shared_root = root.join("concurrent");
+    let shared_mgr = make_mgr(
+        MonitorStore::open(shared_root.join("ha-monitor.db")).unwrap(),
+        &shared_root,
+        shared_root.join("missing"),
+        None,
+        AlertOptions::default(),
+    );
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let m = shared_mgr.clone();
+            s.spawn(move || {
+                m.record_baseline_note("shared concurrent note", "conc_fp");
+            });
+        }
+    });
+    assert_eq!(shared_mgr.read_suggested_notes().len(), 1);
+}
+
+#[test]
+fn legacy_migration_retries_after_corrupt_state_and_enforces_db_perms() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let db_path = data_dir.join("ha-monitor.db");
+    let legacy_state = tmp.path().join("state.json");
+    fs::write(&legacy_state, "{not valid json").unwrap();
+
+    let store1 =
+        MonitorStore::open_with_legacy_migration(&db_path, Some(&legacy_state), None).unwrap();
+    assert_eq!(
+        fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(store1.get_meta("legacy_migrated").unwrap(), None);
+    drop(store1);
+
+    // Fixing state.json allows migration to succeed on next open.
+    fs::write(
+        &legacy_state,
+        json!({"last_reviewed_notes_hash": "recovered-hash"}).to_string(),
+    )
+    .unwrap();
+    let store2 =
+        MonitorStore::open_with_legacy_migration(&db_path, Some(&legacy_state), None).unwrap();
+    assert_eq!(
+        store2
+            .get_meta("last_reviewed_notes_hash")
+            .unwrap()
+            .as_deref(),
+        Some("recovered-hash")
+    );
+    assert_eq!(
+        store2.get_meta("legacy_migrated").unwrap().as_deref(),
+        Some("1")
+    );
+
+    // Future user_version is rejected.
+    let future_db = tmp.path().join("future.db");
+    let raw = rusqlite::Connection::open(&future_db).unwrap();
+    raw.pragma_update(None, "user_version", 99i64).unwrap();
+    drop(raw);
+    assert!(matches!(
+        MonitorStore::open(&future_db).unwrap_err(),
+        ha_monitor::storage::StorageError::UnsupportedSchemaVersion(99)
+    ));
+}
+
+#[test]
+fn benign_clearance_omits_prompt_note_for_never_suppress_only_entities() {
+    let mut tracker =
+        BenignClearanceTracker::new(Duration::from_hours(2), Duration::from_hours(6), 6);
+    tracker.record(
+        ["lock.front_door", "cover.garage_door"],
+        "Do not re-escalate front door unlock",
+        ts(1000),
+    );
+    assert_eq!(tracker.active_notes(ts(1100)), [] as [String; 0]);
+}
