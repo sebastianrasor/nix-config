@@ -28,7 +28,6 @@
             "hydra.sandbox"
           ];
           ports = [
-            config.sebastianrasor.harmonia.port
             config.sebastianrasor.hydra.readOnlyProxy.deployLogsPort
             config.sebastianrasor.hydra.readOnlyProxy.hydraPort
             config.sebastianrasor.llama-cpp.port
@@ -48,14 +47,6 @@
       mem = 8192;
       nix = {
         enable = true;
-        storeVolumeSize = 65536;
-        substituters = [
-          "http://${config.sebastianrasor.antigravity-sandbox.hostAddress}:${toString config.sebastianrasor.harmonia.port}"
-        ];
-        trustedPublicKeys = [
-          constants.binaryCachePublicKey
-        ];
-        varVolumeSize = 2048;
       };
       stateVolumeSize = 32768;
       vcpu = 4;
@@ -66,10 +57,7 @@
       endpointId = "be5292dfbd30bfa2d2ccee2d4cdc41d32061dec759782d97191237258b02f120";
       serverEndpointId = "5fec9267e05d61a7d08e7cfaaf892a51d5d6a23714828bc92a138e8d5eb5c5d1";
     };
-    harmonia = {
-      enable = true;
-      host = "0.0.0.0";
-    };
+    harmonia.enable = true;
     headscale.enable = true;
     homebox.enable = true;
     hydra = {

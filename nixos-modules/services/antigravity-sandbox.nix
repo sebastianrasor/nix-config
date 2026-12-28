@@ -1,6 +1,7 @@
 {
   constants,
   microvm,
+  nixpkgs,
   ...
 }:
 {
@@ -406,23 +407,6 @@ let
       mountPoint = "/var/lib/antigravity";
       size = cfg.stateVolumeSize;
     }
-  ]
-  ++ lib.optionals cfg.nix.enable [
-    {
-      image = "nix-store.img";
-      mountPoint = "/nix/.rw-store";
-      size = cfg.nix.storeVolumeSize;
-      # Default ext4 inode ratio (16 KiB/inode) exhausts inodes before blocks on Nix stores.
-      mkfsExtraArgs = [
-        "-i"
-        "8192"
-      ];
-    }
-    {
-      image = "nix-var.img";
-      mountPoint = "/nix/var/nix";
-      size = cfg.nix.varVolumeSize;
-    }
   ];
 
   prepareGuestVolumesScript = pkgs.writeShellApplication {
@@ -433,52 +417,8 @@ let
       pkgs.gawk
     ];
     text = ''
-      ${lib.optionalString cfg.nix.enable ''
-        reset_nix_overlay_if_needed() {
-          local store_img="nix-store.img"
-          local var_img="nix-var.img"
-          local threshold="${toString cfg.nix.resetThresholdPercent}"
-
-          if [ -f "$store_img" ] && [ ! -f "$var_img" ]; then
-            echo "nix-var.img missing alongside $store_img; resetting both overlay volumes" >&2
-            rm -f "$store_img" "$var_img"
-            return 0
-          fi
-
-          if [ ! -f "$store_img" ] && [ -f "$var_img" ]; then
-            echo "nix-store.img missing alongside $var_img; resetting both overlay volumes" >&2
-            rm -f "$store_img" "$var_img"
-            return 0
-          fi
-
-          if [ ! -f "$store_img" ]; then
-            return 0
-          fi
-
-          local dumpe2fs_out block_count free_blocks used_pct
-          dumpe2fs_out="$(LC_ALL=C dumpe2fs -h "$store_img" 2>/dev/null)" || {
-            echo "Failed to inspect $store_img; resetting Nix overlay volumes" >&2
-            rm -f "$store_img" "$var_img"
-            return 0
-          }
-          block_count="$(awk -F: '/^Block count:/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' <<< "$dumpe2fs_out")"
-          free_blocks="$(awk -F: '/^Free blocks:/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' <<< "$dumpe2fs_out")"
-
-          if [ -z "$block_count" ] || [ -z "$free_blocks" ] || [ "$block_count" -eq 0 ]; then
-            echo "Unreadable ext4 block counts in $store_img; resetting Nix overlay volumes" >&2
-            rm -f "$store_img" "$var_img"
-            return 0
-          fi
-
-          used_pct=$(( (block_count - free_blocks) * 100 / block_count ))
-          if [ "$used_pct" -ge "$threshold" ]; then
-            echo "Resetting $store_img and $var_img (usage ''${used_pct}% >= ''${threshold}%)" >&2
-            rm -f "$store_img" "$var_img"
-          fi
-        }
-
-        reset_nix_overlay_if_needed
-      ''}
+      # Reclaim obsolete writable overlay volumes replaced by the host nix-daemon vsock proxy.
+      rm -f nix-store.img nix-var.img
 
       grow_volume() {
         local image="$1"
@@ -622,36 +562,18 @@ in
       default = [ ];
     };
     nix = {
-      enable = lib.mkEnableOption "sandboxed Nix daemon and writable store overlay inside the MicroVM";
+      enable = lib.mkEnableOption "host nix-daemon access over AF_VSOCK with read-only /nix/store inside the MicroVM";
 
-      storeVolumeSize = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 16384;
-        description = "Size of the guest writable /nix/store overlay volume in MiB.";
+      vsockPort = lib.mkOption {
+        type = lib.types.port;
+        default = 8889;
+        description = "AF_VSOCK port bridging the guest nix-daemon socket to the host Nix daemon (must not conflict with cloud-hypervisor's notify port 8888).";
       };
 
-      varVolumeSize = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 1024;
-        description = "Size of the guest persistent /nix/var/nix volume in MiB.";
-      };
-
-      resetThresholdPercent = lib.mkOption {
-        type = lib.types.ints.between 1 99;
-        default = 80;
-        description = "Reset nix-store.img and nix-var.img during preStart when overlay usage reaches or exceeds this percentage.";
-      };
-
-      substituters = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        default = [ ];
-        description = "Additional binary cache substituters prepended ahead of cache.nixos.org for the sandboxed guest Nix daemon.";
-      };
-
-      trustedPublicKeys = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        default = [ ];
-        description = "Additional trusted binary cache public keys for the sandboxed guest Nix daemon.";
+      blockNixbldPrivateEgress = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Reject host nixbld Fixed-Output Derivation egress to private/LAN/Tailscale/loopback addresses (except systemd-resolved on 127.0.0.53:53).";
       };
     };
 
@@ -772,7 +694,28 @@ in
           assertion = tailscaleTargets == [ ] || config.services.tailscale.enable;
           message = "sebastianrasor.antigravity-sandbox: allowedTargets with viaTailscale = true require services.tailscale.enable = true.";
         }
+        {
+          assertion = !cfg.nix.enable || cfg.hypervisor == "cloud-hypervisor";
+          message = "sebastianrasor.antigravity-sandbox: nix.enable requires hypervisor = \"cloud-hypervisor\" for AF_VSOCK socket multiplexing.";
+        }
+        {
+          assertion = !cfg.nix.enable || cfg.nix.vsockPort != 8888;
+          message = "sebastianrasor.antigravity-sandbox: nix.vsockPort must not be 8888 (reserved for cloud-hypervisor systemd-notify).";
+        }
+        {
+          assertion = !cfg.nix.enable || config.nix.enable;
+          message = "sebastianrasor.antigravity-sandbox: nix.enable requires host config.nix.enable = true.";
+        }
       ];
+
+      users = lib.mkIf cfg.nix.enable {
+        groups."antigravity-nix-proxy" = { };
+        users."antigravity-nix-proxy" = {
+          isSystemUser = true;
+          group = "antigravity-nix-proxy";
+          description = "Unprivileged host nix-daemon socket proxy for Antigravity MicroVM";
+        };
+      };
 
       sebastianrasor.persistence.directories = [
         {
@@ -792,6 +735,24 @@ in
           linkConfig.RequiredForOnline = "no";
         };
 
+        sockets."microvm-nix-daemon-proxy-${cfg.vmName}" = lib.mkIf cfg.nix.enable {
+          description = "Host nix-daemon AF_VSOCK proxy socket for MicroVM '${cfg.vmName}'";
+          wantedBy = [ "sockets.target" ];
+          after = [ "microvm-prepare-${cfg.vmName}.service" ];
+          requires = [ "microvm-prepare-${cfg.vmName}.service" ];
+          before = [ "microvm@${cfg.vmName}.service" ];
+          unitConfig.RequiresMountsFor = [ "/var/lib/microvms" ];
+          listenStreams = [
+            "/var/lib/microvms/${cfg.vmName}/notify.vsock_${toString cfg.nix.vsockPort}"
+          ];
+          socketConfig = {
+            SocketUser = "microvm";
+            SocketGroup = "kvm";
+            SocketMode = "0660";
+            RemoveOnStop = true;
+          };
+        };
+
         services = {
           # On impermanence hosts, systemd-tmpfiles-resetup can run before var-lib-microvms.mount
           # is mounted on the first rebuild. Ensure the VM dir exists inside the mount before
@@ -801,11 +762,13 @@ in
             before = [
               "install-microvm-${cfg.vmName}.service"
               "microvm-set-booted@${cfg.vmName}.service"
-            ];
+            ]
+            ++ lib.optional cfg.nix.enable "microvm-nix-daemon-proxy-${cfg.vmName}.socket";
             requiredBy = [
               "install-microvm-${cfg.vmName}.service"
               "microvm-set-booted@${cfg.vmName}.service"
-            ];
+            ]
+            ++ lib.optional cfg.nix.enable "microvm-nix-daemon-proxy-${cfg.vmName}.socket";
             unitConfig.RequiresMountsFor = [ "/var/lib/microvms" ];
             serviceConfig = {
               Type = "oneshot";
@@ -816,11 +779,46 @@ in
             '';
           };
 
+          "microvm-nix-daemon-proxy-${cfg.vmName}" = lib.mkIf cfg.nix.enable {
+            description = "Unprivileged host nix-daemon socket proxy for MicroVM '${cfg.vmName}'";
+            requires = [
+              "microvm-nix-daemon-proxy-${cfg.vmName}.socket"
+              "nix-daemon.socket"
+            ];
+            after = [
+              "microvm-nix-daemon-proxy-${cfg.vmName}.socket"
+              "nix-daemon.socket"
+            ];
+            serviceConfig = {
+              User = "antigravity-nix-proxy";
+              Group = "antigravity-nix-proxy";
+              ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min /nix/var/nix/daemon-socket/socket";
+              CapabilityBoundingSet = "";
+              LockPersonality = true;
+              MemoryDenyWriteExecute = true;
+              NoNewPrivileges = true;
+              PrivateNetwork = true;
+              PrivateTmp = true;
+              ProtectHome = true;
+              ProtectSystem = "strict";
+              ReadWritePaths = [ "/nix/var/nix/daemon-socket" ];
+              RestrictAddressFamilies = [ "AF_UNIX" ];
+              RestrictNamespaces = true;
+              RestrictRealtime = true;
+              RestrictSUIDSGID = true;
+              SystemCallFilter = [ "@system-service" ];
+            };
+          };
+
           # microvm.nix only adds guest system.build.toplevel to restartTriggers, so host-side
           # runner changes (volume sizes, preStart, vcpu, mem) would not restart the VM on rebuild.
-          "microvm@${cfg.vmName}".restartTriggers = [
-            config.microvm.vms.${cfg.vmName}.config.config.microvm.declaredRunner
-          ];
+          "microvm@${cfg.vmName}" = {
+            wants = lib.optional cfg.nix.enable "microvm-nix-daemon-proxy-${cfg.vmName}.socket";
+            after = lib.optional cfg.nix.enable "microvm-nix-daemon-proxy-${cfg.vmName}.socket";
+            restartTriggers = [
+              config.microvm.vms.${cfg.vmName}.config.config.microvm.declaredRunner
+            ];
+          };
         };
       };
 
@@ -893,6 +891,35 @@ in
               iptables -w -t nat -D POSTROUTING -j agy-sandbox-ts-nat 2>/dev/null || true
               iptables -w -t nat -A POSTROUTING -j agy-sandbox-ts-nat
             ''}
+
+            ${lib.optionalString (cfg.nix.enable && cfg.nix.blockNixbldPrivateEgress) ''
+              # Block host nixbld Fixed-Output Derivations from reaching localhost, LAN, or tailnet
+              # services (allowing systemd-resolved DNS on 127.0.0.53:53).
+              iptables -w -N agy-sandbox-nixbld-out 2>/dev/null || iptables -w -F agy-sandbox-nixbld-out
+              iptables -w -A agy-sandbox-nixbld-out -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+              iptables -w -A agy-sandbox-nixbld-out -d 127.0.0.53/32 -p udp --dport 53 -j ACCEPT
+              iptables -w -A agy-sandbox-nixbld-out -d 127.0.0.53/32 -p tcp --dport 53 -j ACCEPT
+              iptables -w -A agy-sandbox-nixbld-out -d 10.0.0.0/8 -j REJECT
+              iptables -w -A agy-sandbox-nixbld-out -d 172.16.0.0/12 -j REJECT
+              iptables -w -A agy-sandbox-nixbld-out -d 192.168.0.0/16 -j REJECT
+              iptables -w -A agy-sandbox-nixbld-out -d 100.64.0.0/10 -j REJECT
+              iptables -w -A agy-sandbox-nixbld-out -d 169.254.0.0/16 -j REJECT
+              iptables -w -A agy-sandbox-nixbld-out -d 127.0.0.0/8 -j REJECT
+              iptables -w -A agy-sandbox-nixbld-out -d 224.0.0.0/4 -j REJECT
+              iptables -w -A agy-sandbox-nixbld-out -j RETURN
+              iptables -w -D OUTPUT -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out 2>/dev/null || true
+              iptables -w -I OUTPUT 1 -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out
+
+              ip6tables -w -N agy-sandbox-nixbld-out 2>/dev/null || ip6tables -w -F agy-sandbox-nixbld-out
+              ip6tables -w -A agy-sandbox-nixbld-out -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+              ip6tables -w -A agy-sandbox-nixbld-out -d ::1/128 -j REJECT
+              ip6tables -w -A agy-sandbox-nixbld-out -d fc00::/7 -j REJECT
+              ip6tables -w -A agy-sandbox-nixbld-out -d fe80::/10 -j REJECT
+              ip6tables -w -A agy-sandbox-nixbld-out -d ff00::/8 -j REJECT
+              ip6tables -w -A agy-sandbox-nixbld-out -j RETURN
+              ip6tables -w -D OUTPUT -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out 2>/dev/null || true
+              ip6tables -w -I OUTPUT 1 -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out
+            ''}
           '';
 
           extraStopCommands = ''
@@ -913,6 +940,14 @@ in
             iptables -w -t nat -D POSTROUTING -j agy-sandbox-ts-nat 2>/dev/null || true
             iptables -w -t nat -F agy-sandbox-ts-nat 2>/dev/null || true
             iptables -w -t nat -X agy-sandbox-ts-nat 2>/dev/null || true
+
+            iptables -w -D OUTPUT -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out 2>/dev/null || true
+            iptables -w -F agy-sandbox-nixbld-out 2>/dev/null || true
+            iptables -w -X agy-sandbox-nixbld-out 2>/dev/null || true
+
+            ip6tables -w -D OUTPUT -m owner --gid-owner nixbld -j agy-sandbox-nixbld-out 2>/dev/null || true
+            ip6tables -w -F agy-sandbox-nixbld-out 2>/dev/null || true
+            ip6tables -w -X agy-sandbox-nixbld-out 2>/dev/null || true
           '';
         };
       };
@@ -930,15 +965,15 @@ in
             balloon = true;
             preStart = lib.getExe prepareGuestVolumesScript;
             vsock.cid = cfg.vsockCid;
-            writableStoreOverlay = lib.mkIf cfg.nix.enable "/nix/.rw-store";
-            registerClosure = lib.mkIf cfg.nix.enable false;
+            registerClosure = false;
 
             shares = [
               {
                 proto = "virtiofs";
-                tag = "ro-store";
+                tag = "store";
                 source = "/nix/store";
-                mountPoint = "/nix/.ro-store";
+                mountPoint = "/nix/store";
+                readOnly = true;
               }
             ];
 
@@ -966,6 +1001,8 @@ in
             firewall.allowedTCPPorts = [ 22 ];
           };
 
+          zramSwap.enable = true;
+
           systemd = {
             network = {
               enable = true;
@@ -976,15 +1013,56 @@ in
               };
             };
 
+            sockets.nix-daemon-vsock-proxy = lib.mkIf cfg.nix.enable {
+              description = "Forward guest nix-daemon socket connections to the host over AF_VSOCK";
+              wantedBy = [ "sockets.target" ];
+              listenStreams = [ "/nix/var/nix/daemon-socket/socket" ];
+              socketConfig = {
+                Accept = true;
+                SocketMode = "0666";
+                DirectoryMode = "0755";
+              };
+            };
+
             services = {
               sshd.unitConfig.RequiresMountsFor = [
                 "/var/lib/antigravity"
               ];
 
-              nix-daemon = lib.mkIf cfg.nix.enable {
-                unitConfig.RequiresMountsFor = [
-                  "/nix/var/nix"
-                ];
+              "nix-daemon-vsock-proxy@" = lib.mkIf cfg.nix.enable {
+                description = "Per-connection AF_VSOCK bridge to host nix-daemon";
+                serviceConfig = {
+                  ExecStart = "${lib.getExe pkgs.socat} STDIO VSOCK-CONNECT:2:${toString cfg.nix.vsockPort}";
+                  StandardInput = "socket";
+                  StandardError = "journal";
+                  User = "nobody";
+                  Group = "nogroup";
+                  CapabilityBoundingSet = "";
+                  LockPersonality = true;
+                  MemoryDenyWriteExecute = true;
+                  NoNewPrivileges = true;
+                  PrivateTmp = true;
+                  ProtectHome = true;
+                  ProtectSystem = "strict";
+                  RestrictAddressFamilies = [
+                    "AF_UNIX"
+                    "AF_VSOCK"
+                  ];
+                  RestrictNamespaces = true;
+                  RestrictRealtime = true;
+                  RestrictSUIDSGID = true;
+                };
+              };
+
+              agy-ws-prune = {
+                description = "Prune excess clean unleased agy-ws workspace slots";
+                unitConfig.RequiresMountsFor = [ "/var/lib/antigravity" ];
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = "antigravity";
+                  Group = "antigravity";
+                  ExecStart = "${lib.getExe pkgs.agy-ws} prune --keep 2";
+                };
               };
 
               ha-monitor = lib.mkIf cfg.haMonitor.enable {
@@ -1061,6 +1139,15 @@ in
                   Persistent = true;
                 };
               };
+
+              agy-ws-prune = {
+                description = "Schedule daily cleanup of excess agy-ws workspace slots";
+                wantedBy = [ "timers.target" ];
+                timerConfig = {
+                  OnCalendar = "daily";
+                  Persistent = true;
+                };
+              };
             };
 
             tmpfiles.rules = [
@@ -1068,7 +1155,8 @@ in
               "d /var/lib/antigravity/home 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/workspace 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/.cache 0755 antigravity antigravity -"
-              "d /var/lib/antigravity/home/.cache/cargo-target 0750 antigravity antigravity 14d"
+              "d /var/lib/antigravity/home/.cache/cargo-target 0750 antigravity antigravity 5d"
+              "e /var/lib/antigravity/home/.gemini/antigravity-cli/brain/*/scratch - - - 7d"
               "d /var/lib/antigravity/home/.config 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.config/jj 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini 0700 antigravity antigravity -"
@@ -1133,22 +1221,14 @@ in
           }
           // lib.optionalAttrs cfg.nix.enable {
             channel.enable = false;
-            optimise.automatic = false;
-            # Guest-side Nix GC is unsafe on an OverlayFS over the host's /nix/.ro-store:
-            # with registerClosure = false, Nix treats unregistered lowerdir paths (including
-            # /run/current-system) as garbage and writes whiteouts into /nix/.rw-store.
-            # Overlay space is reclaimed host-side in preStart when usage reaches resetThresholdPercent.
-            gc.automatic = false;
+            daemon.enable = false;
+            nrBuildUsers = 0;
+            registry.nixpkgs.flake = nixpkgs;
             settings = {
-              auto-optimise-store = false;
               experimental-features = [
                 "nix-command"
                 "flakes"
               ];
-              sandbox = true;
-              inherit (cfg.nix) substituters;
-              trusted-public-keys = cfg.nix.trustedPublicKeys;
-              trusted-users = [ "root" ];
               warn-dirty = false;
             };
           };
@@ -1195,6 +1275,7 @@ in
             // lib.optionalAttrs cfg.nix.enable {
               BASH_ENV = "${direnvBashEnvFile}";
               DIRENV_CONFIG = "/etc/direnv";
+              NIX_REMOTE = "daemon";
             };
 
             systemPackages =
