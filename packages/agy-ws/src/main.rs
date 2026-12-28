@@ -1,17 +1,18 @@
 //! CLI entrypoint for `agy-ws`.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{Parser, Subcommand};
 
 use agy_ws::hook::run_hook_io;
 use agy_ws::pool::{
-    ConversationId, PoolConfig, PoolStatusReport, ReleaseMode, RepoName, WorkspacePool,
+    CanonicalSync, ConversationId, FetchOutcome, FetchPolicy, PoolConfig, PoolStatusReport,
+    ReleaseMode, RepoName, RepoSyncReport, WorkspacePool,
 };
 
 /// Optional timeout in seconds: treats empty env/flag values as unset, rejects invalid integers.
@@ -73,16 +74,27 @@ enum Command {
     /// Claim an isolated jj workspace for a conversation.
     Claim {
         repo: RepoName,
-        #[arg(long)]
+        #[arg(long, env = "ANTIGRAVITY_CONVERSATION_ID")]
         conv: ConversationId,
+        /// Skip fetching from `origin` before syncing and claiming.
+        #[arg(long)]
+        no_fetch: bool,
     },
     /// Release a leased jj workspace back to the pool.
     Release {
         repo: RepoName,
-        #[arg(long)]
+        #[arg(long, env = "ANTIGRAVITY_CONVERSATION_ID")]
         conv: ConversationId,
         #[arg(long)]
         force: bool,
+    },
+    /// Fetch from `origin` and fast-forward clean canonical checkouts.
+    Sync {
+        #[arg(long)]
+        repo: Option<RepoName>,
+        /// Skip fetching from `origin`; only fast-forward clean canonical checkouts.
+        #[arg(long)]
+        no_fetch: bool,
     },
     /// Show pooled workspaces and active leases.
     Status {
@@ -98,6 +110,43 @@ enum Command {
     },
     /// Antigravity lifecycle hook entrypoint (reads JSON on stdin).
     Hook,
+}
+
+const fn fetch_policy(no_fetch: bool) -> FetchPolicy {
+    if no_fetch {
+        FetchPolicy::Skip
+    } else {
+        FetchPolicy::Fetch
+    }
+}
+
+fn print_sync(reports: &[RepoSyncReport], root: &Path) {
+    if reports.is_empty() {
+        println!(
+            "No canonical jj repositories found under {}",
+            root.display()
+        );
+        return;
+    }
+    for r in reports {
+        let fetch = match r.fetch {
+            FetchOutcome::Fetched => "fetched",
+            FetchOutcome::NoRemote => "no-origin",
+            FetchOutcome::Skipped => "fetch-skipped",
+        };
+        let canonical = match r.canonical {
+            CanonicalSync::Advanced { base } => format!("advanced to {base}"),
+            CanonicalSync::UpToDate => "up-to-date".to_owned(),
+            CanonicalSync::NoBase => "no-base".to_owned(),
+            CanonicalSync::SkippedDirty => "skipped (dirty)".to_owned(),
+            CanonicalSync::SkippedBroken => "skipped (broken)".to_owned(),
+        };
+        println!(
+            "{} ({}): fetch={fetch} canonical={canonical}",
+            r.repo,
+            r.canonical_path.display()
+        );
+    }
 }
 
 fn print_status(report: &PoolStatusReport, as_json: bool) -> anyhow::Result<()> {
@@ -143,7 +192,16 @@ fn run(command: Command, pool: &WorkspacePool) -> anyhow::Result<()> {
             // Antigravity hooks must fail open so broken pipes or bad input never wedge sessions.
             let _ = run_hook_io(io::stdin().lock(), io::stdout().lock(), pool);
         }
-        Command::Claim { repo, conv } => println!("{}", pool.claim(&repo, &conv)?.path.display()),
+        Command::Claim {
+            repo,
+            conv,
+            no_fetch,
+        } => println!(
+            "{}",
+            pool.claim_with(&repo, &conv, fetch_policy(no_fetch), SystemTime::now())?
+                .path
+                .display()
+        ),
         Command::Release { repo, conv, force } => {
             let mode = if force {
                 ReleaseMode::Force
@@ -156,6 +214,10 @@ fn run(command: Command, pool: &WorkspacePool) -> anyhow::Result<()> {
                 "no active"
             };
             println!("{verb} {repo} lease for {conv}");
+        }
+        Command::Sync { repo, no_fetch } => {
+            let reports = pool.sync(repo.as_ref(), fetch_policy(no_fetch))?;
+            print_sync(&reports, pool.config().root());
         }
         Command::Status { json } => print_status(&pool.status(), json)?,
         Command::Prune { repo, keep } => {
@@ -235,5 +297,57 @@ mod tests {
         assert_eq!(parsed.root, Some(PathBuf::new()));
         assert_eq!(parsed.state_dir, Some(PathBuf::new()));
         assert_eq!(parsed.brain_dir, Some(PathBuf::new()));
+    }
+
+    #[test]
+    fn claim_release_and_sync_flags_parse() {
+        let claim = Cli::try_parse_from([
+            "agy-ws",
+            "claim",
+            "nix-config",
+            "--conv",
+            "conv-1",
+            "--no-fetch",
+        ])
+        .unwrap();
+        assert!(matches!(
+            claim.command,
+            Command::Claim { ref repo, ref conv, no_fetch: true }
+                if repo.as_str() == "nix-config" && conv.as_str() == "conv-1"
+        ));
+
+        let claim_fetch =
+            Cli::try_parse_from(["agy-ws", "claim", "nix-config", "--conv", "conv-1"]).unwrap();
+        assert!(matches!(
+            claim_fetch.command,
+            Command::Claim {
+                no_fetch: false,
+                ..
+            }
+        ));
+
+        let release =
+            Cli::try_parse_from(["agy-ws", "release", "nix-config", "--conv", "conv-1"]).unwrap();
+        assert!(matches!(
+            release.command,
+            Command::Release { ref repo, ref conv, force: false }
+                if repo.as_str() == "nix-config" && conv.as_str() == "conv-1"
+        ));
+
+        let sync_all = Cli::try_parse_from(["agy-ws", "sync"]).unwrap();
+        assert!(matches!(
+            sync_all.command,
+            Command::Sync {
+                repo: None,
+                no_fetch: false
+            }
+        ));
+
+        let sync_one =
+            Cli::try_parse_from(["agy-ws", "sync", "--repo", "nix-config", "--no-fetch"]).unwrap();
+        assert!(matches!(
+            sync_one.command,
+            Command::Sync { repo: Some(ref r), no_fetch: true } if r.as_str() == "nix-config"
+        ));
     }
 }

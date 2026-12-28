@@ -221,7 +221,11 @@ fn check_path_access(
     let leases = pool.leases(Some(repo));
     let owned = leases.iter().find(|l| &l.conversation_id == conv_id);
     let guidance = owned.map_or_else(
-        || format!("Claim an isolated workspace first: agy-ws claim {repo} --conv {conv_id}"),
+        || {
+            format!(
+                "Claim an isolated workspace first: agy-ws claim {repo} (defaults to $ANTIGRAVITY_CONVERSATION_ID; or pass --conv {conv_id})"
+            )
+        },
         |l| {
             format!(
                 "Use your already-leased workspace for {repo}: {}",
@@ -305,8 +309,9 @@ fn build_orientation_message(conv_id: &ConversationId, pool: &WorkspacePool) -> 
             "Workspace pool active (conversation {conv_id}; canonical jj repos: {hint}). \
              Read files in {}/<repo> freely, but never edit or run mutating `jj` commands in the \
              canonical checkout. Before editing a jj repo, claim an isolated workspace with \
-             `agy-ws claim <repo> --conv {conv_id}` and work inside the returned path; after \
-             parking `@` on `main@origin`, release it with `agy-ws release <repo> --conv {conv_id}`.",
+             `agy-ws claim <repo>` (defaults to `$ANTIGRAVITY_CONVERSATION_ID`; `--conv {conv_id}` \
+             remains accepted) and work inside the returned path; after parking `@` on \
+             `main@origin`, release it with `agy-ws release <repo>`.",
             pool.config().root().display()
         );
     }
@@ -325,7 +330,8 @@ fn build_orientation_message(conv_id: &ConversationId, pool: &WorkspacePool) -> 
     }
     lines.push(format!(
         "Do all edits and `jj` commands inside your leased workspace path. After parking `@` on \
-         `main@origin`, release it with `agy-ws release <repo> --conv {conv_id}`."
+         `main@origin`, release it with `agy-ws release <repo>` (defaults to \
+         `$ANTIGRAVITY_CONVERSATION_ID`; `--conv {conv_id}` remains accepted)."
     ));
     lines.join("\n")
 }

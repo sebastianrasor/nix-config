@@ -1,8 +1,9 @@
 //! Integration tests for `agy-ws` workspace pooling and Antigravity hooks.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,11 +12,13 @@ use tempfile::TempDir;
 
 use agy_ws::hook::{HookOutput, handle_hook_payload, run_hook_io};
 use agy_ws::pool::{
-    ConversationId, Lease, PoolConfig, PoolError, ReleaseMode, RepoName, WorkspacePool,
+    CanonicalSync, ConversationId, FetchOutcome, FetchPolicy, Lease, PoolConfig, PoolError,
+    ReleaseMode, RepoName, WorkspacePool,
 };
 
 struct TestFixture {
     _tmp: TempDir,
+    base: PathBuf,
     home: PathBuf,
     root: PathBuf,
     repo_dir: PathBuf,
@@ -54,12 +57,94 @@ impl TestFixture {
             .with_stale_timeout(Duration::from_mins(1));
         Self {
             _tmp: tmp,
+            base,
             home,
             root,
             repo_dir,
             plain_dir,
             pool: WorkspacePool::new(config),
         }
+    }
+
+    /// Create a bare `origin` remote seeded with `initial`, then push a `second` commit from a clone.
+    fn setup_origin_with_second_commit(&self) {
+        let origin = self.base.join("origin.git");
+        let other = self.base.join("other");
+        let git_out = Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&origin)
+            .env("HOME", &self.home)
+            .output()
+            .expect("git init --bare");
+        assert!(
+            git_out.status.success(),
+            "git init --bare failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+        let origin_str = origin.to_str().expect("utf8 origin path");
+        run_jj(
+            &["git", "remote", "add", "origin", origin_str],
+            &self.repo_dir,
+            &self.home,
+        );
+        run_jj(
+            &["bookmark", "create", "main", "-r", "@-"],
+            &self.repo_dir,
+            &self.home,
+        );
+        run_jj(
+            &["git", "push", "--remote", "origin", "--bookmark", "main"],
+            &self.repo_dir,
+            &self.home,
+        );
+
+        let other_str = other.to_str().expect("utf8 other path");
+        run_jj(
+            &["git", "clone", "--colocate", origin_str, other_str],
+            &self.base,
+            &self.home,
+        );
+        run_jj(
+            &["config", "set", "--repo", "user.name", "Other User"],
+            &other,
+            &self.home,
+        );
+        run_jj(
+            &["config", "set", "--repo", "user.email", "other@example.com"],
+            &other,
+            &self.home,
+        );
+        run_jj(&["bookmark", "track", "main@origin"], &other, &self.home);
+        run_jj(&["new", "main"], &other, &self.home);
+        fs::write(other.join("SECOND.md"), "second\n").expect("write SECOND.md");
+        run_jj(&["commit", "-m", "second"], &other, &self.home);
+        run_jj(&["bookmark", "set", "main", "-r", "@-"], &other, &self.home);
+        run_jj(
+            &["git", "push", "--remote", "origin", "--bookmark", "main"],
+            &other,
+            &self.home,
+        );
+    }
+
+    fn run_cli(&self, args: &[&str], conv_env: Option<&str>) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agy-ws"));
+        cmd.arg("--root")
+            .arg(&self.root)
+            .arg("--state-dir")
+            .arg(self.base.join("state"))
+            .arg("--brain-dir")
+            .arg(self.base.join("brain"))
+            .args(args)
+            .env("HOME", &self.home);
+        match conv_env {
+            Some(v) => {
+                cmd.env("ANTIGRAVITY_CONVERSATION_ID", v);
+            }
+            None => {
+                cmd.env_remove("ANTIGRAVITY_CONVERSATION_ID");
+            }
+        }
+        cmd.output().expect("run agy-ws")
     }
 
     fn hook(&self, payload: &Value) -> HookOutput {
@@ -110,6 +195,30 @@ fn run_jj(args: &[&str], cwd: &Path, home: &Path) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn parent_commit_desc(dir: &Path, home: &Path) -> String {
+    let out = Command::new("jj")
+        .args([
+            "--no-pager",
+            "--ignore-working-copy",
+            "log",
+            "-r",
+            "@-",
+            "--no-graph",
+            "-T",
+            "description.first_line()",
+        ])
+        .current_dir(dir)
+        .env("HOME", home)
+        .output()
+        .expect("run jj log");
+    assert!(
+        out.status.success(),
+        "jj log failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 #[test]
@@ -379,7 +488,9 @@ fn hooks_session_start_and_compaction_re_injection() {
     let HookOutput::InjectSystemMessage(msg) = fx.hook(&event("SessionStart", "conv-a")) else {
         panic!("expected InjectSystemMessage from SessionStart");
     };
-    assert!(msg.contains("agy-ws claim"));
+    assert!(msg.contains("agy-ws claim <repo>"));
+    assert!(msg.contains("agy-ws release <repo>"));
+    assert!(msg.contains("$ANTIGRAVITY_CONVERSATION_ID"));
 
     let wire: Value = serde_json::from_slice(&fx.hook_io(&event("SessionStart", "conv-wire")))
         .expect("valid json");
@@ -529,5 +640,231 @@ fn hooks_wire_formats_and_stop_auto_release() {
     assert_eq!(
         fx.pool.status().repos.get("nix-config").unwrap().slots[0].conversation_id,
         None
+    );
+}
+
+#[test]
+fn claim_reuse_fast_forwards_slot_and_canonical_and_cleans_result_symlinks() {
+    let fx = TestFixture::new();
+    let (r, now) = (repo("nix-config"), 1_700_000_000);
+    let l1 = fx
+        .pool
+        .claim_at(&r, &conv("conv-1"), at(now))
+        .expect("claim 1");
+    symlink("/nix/store/fake-out", l1.path.join("result")).expect("result symlink");
+    symlink(&fx.plain_dir, l1.path.join("result-1")).expect("result-1 symlink");
+    fs::write(l1.path.join("result-keep"), "keep\n").expect("write result-keep");
+    fs::create_dir_all(l1.path.join("result-dir")).expect("mkdir result-dir");
+    // Ignore leftover files so the slot stays clean for reuse.
+    fs::write(l1.path.join(".gitignore"), "result\nresult-*\n").expect("write gitignore");
+    run_jj(&["commit", "-m", "ignore result"], &l1.path, &fx.home);
+    fx.pool
+        .release(&r, &conv("conv-1"), ReleaseMode::IfClean)
+        .expect("release");
+
+    fx.setup_origin_with_second_commit();
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "initial");
+
+    let l2 = fx
+        .pool
+        .claim_at(&r, &conv("conv-2"), at(now + 10))
+        .expect("claim 2");
+    assert_eq!(l2.slot.get(), 1);
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "second");
+    assert_eq!(parent_commit_desc(&l2.path, &fx.home), "second");
+    assert!(fs::symlink_metadata(l2.path.join("result")).is_err());
+    assert!(fs::symlink_metadata(l2.path.join("result-1")).is_err());
+    assert!(l2.path.join("result-keep").is_file());
+    assert!(l2.path.join("result-dir").is_dir());
+}
+
+#[test]
+fn claim_reclaim_same_conversation_does_not_disturb_active_slot() {
+    let fx = TestFixture::new();
+    let (r, now) = (repo("nix-config"), 1_700_000_000);
+    fx.setup_origin_with_second_commit();
+    // Claim with no fetch so slot-1 starts on `initial`.
+    let l1 = fx
+        .pool
+        .claim_with(&r, &conv("conv-1"), FetchPolicy::Skip, at(now))
+        .expect("claim 1");
+    symlink("/nix/store/active-out", l1.path.join("result")).expect("result symlink");
+
+    let l1_again = fx
+        .pool
+        .claim_at(&r, &conv("conv-1"), at(now + 5))
+        .expect("reclaim 1");
+    assert_eq!(l1_again.slot.get(), 1);
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "initial");
+    assert_eq!(parent_commit_desc(&l1_again.path, &fx.home), "initial");
+    assert!(fs::symlink_metadata(l1_again.path.join("result")).is_ok());
+}
+
+#[test]
+fn dirty_canonical_checkout_is_untouched_by_sync_and_claim() {
+    let fx = TestFixture::new();
+    let (r, now) = (repo("nix-config"), 1_700_000_000);
+    let _l1 = fx
+        .pool
+        .claim_at(&r, &conv("conv-1"), at(now))
+        .expect("claim 1");
+    fx.pool
+        .release(&r, &conv("conv-1"), ReleaseMode::IfClean)
+        .expect("release");
+    fx.setup_origin_with_second_commit();
+    fs::write(fx.repo_dir.join("wip.txt"), "dirty\n").expect("dirty canonical");
+
+    let reports = fx
+        .pool
+        .sync(Some(&r), FetchPolicy::Fetch)
+        .expect("sync dirty canonical");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].fetch, FetchOutcome::Fetched);
+    assert_eq!(reports[0].canonical, CanonicalSync::SkippedDirty);
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "initial");
+    assert_eq!(
+        fs::read_to_string(fx.repo_dir.join("wip.txt")).unwrap(),
+        "dirty\n"
+    );
+
+    let l2 = fx
+        .pool
+        .claim_at(&r, &conv("conv-2"), at(now + 10))
+        .expect("claim 2");
+    assert_eq!(l2.slot.get(), 1);
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "initial");
+    assert_eq!(parent_commit_desc(&l2.path, &fx.home), "second");
+    assert_eq!(
+        fs::read_to_string(fx.repo_dir.join("wip.txt")).unwrap(),
+        "dirty\n"
+    );
+}
+
+#[test]
+fn local_only_repo_without_origin_succeeds_under_claim_and_sync() {
+    let fx = TestFixture::new();
+    let (r, now) = (repo("nix-config"), 1_700_000_000);
+
+    let reports = fx
+        .pool
+        .sync(Some(&r), FetchPolicy::Fetch)
+        .expect("sync local-only");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].fetch, FetchOutcome::NoRemote);
+    assert_eq!(reports[0].canonical, CanonicalSync::NoBase);
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "initial");
+
+    let l1 = fx
+        .pool
+        .claim_at(&r, &conv("conv-1"), at(now))
+        .expect("claim 1");
+    fx.pool
+        .release(&r, &conv("conv-1"), ReleaseMode::IfClean)
+        .expect("release");
+    let l2 = fx
+        .pool
+        .claim_at(&r, &conv("conv-2"), at(now + 5))
+        .expect("claim 2");
+    assert_eq!(l2.slot, l1.slot);
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "initial");
+}
+
+#[test]
+fn sync_propagates_fetch_error_while_claim_warns_and_proceeds() {
+    let fx = TestFixture::new();
+    let r = repo("nix-config");
+    let missing = fx.base.join("does-not-exist.git");
+    run_jj(
+        &[
+            "git",
+            "remote",
+            "add",
+            "origin",
+            missing.to_str().expect("utf8 path"),
+        ],
+        &fx.repo_dir,
+        &fx.home,
+    );
+
+    let err = fx
+        .pool
+        .sync(Some(&r), FetchPolicy::Fetch)
+        .expect_err("sync should fail on broken origin");
+    assert!(matches!(err, PoolError::JjCommandFailed { .. }));
+
+    let lease = fx
+        .pool
+        .claim(&r, &conv("conv-offline"))
+        .expect("claim offline");
+    assert_eq!(lease.slot.get(), 1);
+}
+
+#[test]
+fn cli_conv_env_default_override_no_fetch_and_sync() {
+    let fx = TestFixture::new();
+    fx.setup_origin_with_second_commit();
+
+    let missing_conv = fx.run_cli(&["claim", "nix-config"], None);
+    assert!(!missing_conv.status.success());
+
+    let env_claim = fx.run_cli(&["claim", "nix-config", "--no-fetch"], Some("env-conv"));
+    assert!(
+        env_claim.status.success(),
+        "claim failed: {}",
+        String::from_utf8_lossy(&env_claim.stderr)
+    );
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "initial");
+    assert_eq!(
+        fx.pool.leases_for(&conv("env-conv")).len(),
+        1,
+        "lease should belong to ANTIGRAVITY_CONVERSATION_ID"
+    );
+
+    let override_claim = fx.run_cli(
+        &[
+            "claim",
+            "nix-config",
+            "--conv",
+            "override-conv",
+            "--no-fetch",
+        ],
+        Some("env-conv"),
+    );
+    assert!(
+        override_claim.status.success(),
+        "override claim failed: {}",
+        String::from_utf8_lossy(&override_claim.stderr)
+    );
+    assert_eq!(fx.pool.leases_for(&conv("override-conv")).len(), 1);
+
+    let env_release = fx.run_cli(&["release", "nix-config"], Some("override-conv"));
+    assert!(
+        env_release.status.success(),
+        "release failed: {}",
+        String::from_utf8_lossy(&env_release.stderr)
+    );
+    assert_eq!(fx.pool.leases_for(&conv("override-conv")), [] as [Lease; 0]);
+
+    let sync_out = fx.run_cli(&["sync", "--repo", "nix-config"], None);
+    assert!(
+        sync_out.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&sync_out.stdout);
+    assert!(stdout.contains("fetch=fetched"), "{stdout}");
+    assert!(
+        stdout.contains("canonical=advanced to main@origin"),
+        "{stdout}"
+    );
+    assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "second");
+
+    let sync_skip = fx.run_cli(&["sync", "--repo", "nix-config", "--no-fetch"], None);
+    assert!(sync_skip.status.success());
+    let skip_stdout = String::from_utf8_lossy(&sync_skip.stdout);
+    assert!(skip_stdout.contains("fetch=fetch-skipped"), "{skip_stdout}");
+    assert!(
+        skip_stdout.contains("canonical=up-to-date"),
+        "{skip_stdout}"
     );
 }

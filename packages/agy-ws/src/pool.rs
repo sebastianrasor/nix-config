@@ -155,10 +155,50 @@ pub enum ReleaseMode {
     Force,
 }
 
+/// Policy controlling whether operations fetch from `origin` before syncing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FetchPolicy {
+    #[default]
+    Fetch,
+    Skip,
+}
+
+/// Outcome of fetching `origin` for a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchOutcome {
+    Fetched,
+    NoRemote,
+    Skipped,
+}
+
+/// Outcome of fast-forwarding a canonical checkout to its base revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanonicalSync {
+    Advanced { base: &'static str },
+    UpToDate,
+    NoBase,
+    SkippedDirty,
+    SkippedBroken,
+}
+
+/// Sync result for a single canonical repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSyncReport {
+    pub repo: RepoName,
+    pub canonical_path: PathBuf,
+    pub fetch: FetchOutcome,
+    pub canonical: CanonicalSync,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StalePolicy {
     ReadOnly,
     UpdateStale,
+}
+
+struct SyncBase {
+    rev: &'static str,
+    commit_id: String,
 }
 
 /// Deserialize a Unix timestamp accepting integer or legacy floating-point seconds.
@@ -376,7 +416,7 @@ impl WorkspacePool {
     /// Claim an isolated `jj` workspace for `(repo, conv_id)` using the current wall clock.
     ///
     /// # Errors
-    /// Returns an error if `repo` is not canonical, locking/I/O fails, or `jj workspace add` fails.
+    /// Returns an error if `repo` is not canonical, locking/I/O fails, or `jj` commands fail.
     pub fn claim(&self, repo: &RepoName, conv_id: &ConversationId) -> Result<Lease, PoolError> {
         self.claim_at(repo, conv_id, SystemTime::now())
     }
@@ -384,11 +424,29 @@ impl WorkspacePool {
     /// Deterministic variant of [`Self::claim`] accepting an explicit timestamp.
     ///
     /// # Errors
-    /// Returns an error if `repo` is not canonical, locking/I/O fails, or `jj workspace add` fails.
+    /// Returns an error if `repo` is not canonical, locking/I/O fails, or `jj` commands fail.
     pub fn claim_at(
         &self,
         repo: &RepoName,
         conv_id: &ConversationId,
+        now: SystemTime,
+    ) -> Result<Lease, PoolError> {
+        self.claim_with(repo, conv_id, FetchPolicy::Fetch, now)
+    }
+
+    /// Claim an isolated `jj` workspace with explicit [`FetchPolicy`] and timestamp.
+    ///
+    /// When `conv_id` already owns a lease for `repo`, its lease timestamp is refreshed
+    /// without fetching or modifying the active slot or canonical checkout.
+    ///
+    /// # Errors
+    /// Returns an error if `repo` is not canonical, locking/I/O fails, or `jj` commands fail
+    /// (fetch failures are downgraded to a stderr warning so offline claims proceed).
+    pub fn claim_with(
+        &self,
+        repo: &RepoName,
+        conv_id: &ConversationId,
+        fetch: FetchPolicy,
         now: SystemTime,
     ) -> Result<Lease, PoolError> {
         let now_secs = unix_secs(now);
@@ -411,6 +469,15 @@ impl WorkspacePool {
             return Ok(lease);
         }
 
+        if let Err(err) = fetch_origin(&repo_dir, fetch) {
+            eprintln!(
+                "warning: failed to fetch origin for {}: {err}",
+                repo_dir.display()
+            );
+        }
+        let sync_base = resolve_sync_base(&repo_dir);
+        sync_canonical(&repo_dir, sync_base.as_ref())?;
+
         for (slot, path) in &existing_slots {
             if leases
                 .get(slot)
@@ -419,6 +486,10 @@ impl WorkspacePool {
             {
                 continue;
             }
+            if let Some(base) = &sync_base {
+                advance_to_base(path, base)?;
+            }
+            remove_result_symlinks(path);
             return self.write_lease(repo, *slot, path.clone(), conv_id, now_secs);
         }
 
@@ -428,6 +499,46 @@ impl WorkspacePool {
             .chain(leases.keys().copied())
             .collect();
         self.create_new_slot(repo, conv_id, now_secs, &repo_dir, &used, &lock)
+    }
+
+    /// Fetch from `origin` (per `fetch`) and fast-forward clean canonical checkouts.
+    ///
+    /// # Errors
+    /// Returns [`PoolError::NotCanonicalRepo`] if an explicit `repo` is not canonical,
+    /// or propagates lock, fetch, and `jj` errors.
+    pub fn sync(
+        &self,
+        repo: Option<&RepoName>,
+        fetch: FetchPolicy,
+    ) -> Result<Vec<RepoSyncReport>, PoolError> {
+        let repos = if let Some(r) = repo {
+            let repo_dir = self.config.repo_dir(r);
+            if !is_canonical_jj_repo(&repo_dir) {
+                return Err(PoolError::NotCanonicalRepo(repo_dir));
+            }
+            vec![r.clone()]
+        } else {
+            self.discover_repos()
+        };
+
+        let mut reports = Vec::with_capacity(repos.len());
+        for rname in repos {
+            let repo_dir = self.config.repo_dir(&rname);
+            if !is_canonical_jj_repo(&repo_dir) {
+                continue;
+            }
+            let _lock = acquire_repo_lock(&self.config, &rname)?;
+            let fetch_outcome = fetch_origin(&repo_dir, fetch)?;
+            let sync_base = resolve_sync_base(&repo_dir);
+            let canonical = sync_canonical(&repo_dir, sync_base.as_ref())?;
+            reports.push(RepoSyncReport {
+                repo: rname,
+                canonical_path: repo_dir,
+                fetch: fetch_outcome,
+                canonical,
+            });
+        }
+        Ok(reports)
     }
 
     /// Release the lease held by `(repo, conv_id)` according to `mode`.
@@ -675,8 +786,8 @@ impl WorkspacePool {
         }
 
         let base = resolve_base_revset(repo_dir);
-        let out = run_jj(
-            [
+        run_jj_checked(
+            &[
                 OsStr::new("workspace"),
                 OsStr::new("add"),
                 path.as_os_str(),
@@ -687,19 +798,6 @@ impl WorkspacePool {
             ],
             repo_dir,
         )?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let detail = if stderr.trim().is_empty() {
-                String::from_utf8_lossy(&out.stdout).trim().to_owned()
-            } else {
-                stderr.trim().to_owned()
-            };
-            let args = format!(
-                "workspace add {} --name {ws_name} -r {base}",
-                path.display()
-            );
-            return Err(PoolError::JjCommandFailed { args, detail });
-        }
         self.write_lease(repo, slot, path, conv_id, now_secs)
     }
 }
@@ -826,6 +924,28 @@ fn run_jj<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(
         .map_err(PoolError::JjSpawn)
 }
 
+fn run_jj_checked(args: &[impl AsRef<OsStr>], cwd: &Path) -> Result<Output, PoolError> {
+    let out = run_jj(args, cwd)?;
+    if out.status.success() {
+        return Ok(out);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detail = if stderr.trim().is_empty() {
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    } else {
+        stderr.trim().to_owned()
+    };
+    let rendered = args
+        .iter()
+        .map(|s| s.as_ref().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Err(PoolError::JjCommandFailed {
+        args: rendered,
+        detail,
+    })
+}
+
 fn jj_stdout(args: &[&str], cwd: &Path) -> Option<String> {
     let out = run_jj(args, cwd).ok()?;
     out.status
@@ -908,25 +1028,119 @@ fn registered_jj_workspaces(repo_dir: &Path) -> BTreeSet<String> {
     .unwrap_or_default()
 }
 
+fn has_origin_remote(repo_dir: &Path) -> bool {
+    jj_stdout(
+        &["--ignore-working-copy", "git", "remote", "list"],
+        repo_dir,
+    )
+    .is_some_and(|out| {
+        out.lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .any(|name| name == "origin")
+    })
+}
+
+fn fetch_origin(repo_dir: &Path, policy: FetchPolicy) -> Result<FetchOutcome, PoolError> {
+    if policy == FetchPolicy::Skip {
+        return Ok(FetchOutcome::Skipped);
+    }
+    if !has_origin_remote(repo_dir) {
+        return Ok(FetchOutcome::NoRemote);
+    }
+    run_jj_checked(
+        &[
+            "--ignore-working-copy",
+            "git",
+            "fetch",
+            "--remote",
+            "origin",
+        ],
+        repo_dir,
+    )?;
+    Ok(FetchOutcome::Fetched)
+}
+
+fn commit_id_for(dir: &Path, rev: &str) -> Option<String> {
+    jj_stdout(
+        &[
+            "--ignore-working-copy",
+            "log",
+            "-r",
+            rev,
+            "--no-graph",
+            "-T",
+            "commit_id",
+        ],
+        dir,
+    )
+    .filter(|s| !s.is_empty())
+}
+
 fn resolve_base_revset(repo_dir: &Path) -> &'static str {
     ["main@origin", "trunk()"]
         .into_iter()
-        .find(|&rev| {
-            jj_stdout(
-                &[
-                    "--ignore-working-copy",
-                    "log",
-                    "-r",
-                    rev,
-                    "--no-graph",
-                    "-T",
-                    "commit_id",
-                ],
-                repo_dir,
-            )
-            .is_some_and(|s| !s.is_empty())
-        })
+        .find(|&rev| commit_id_for(repo_dir, rev).is_some())
         .unwrap_or("@")
+}
+
+/// Resolve the base revision to sync onto, ignoring `trunk()` when it falls back to `root()`.
+fn resolve_sync_base(repo_dir: &Path) -> Option<SyncBase> {
+    let rev = resolve_base_revset(repo_dir);
+    if rev == "@" {
+        return None;
+    }
+    let commit_id = commit_id_for(repo_dir, rev)?;
+    let root_id = commit_id_for(repo_dir, "root()");
+    (root_id.as_deref() != Some(commit_id.as_str())).then_some(SyncBase { rev, commit_id })
+}
+
+fn advance_to_base(dir: &Path, base: &SyncBase) -> Result<bool, PoolError> {
+    if commit_id_for(dir, "@-").as_deref() == Some(base.commit_id.as_str()) {
+        return Ok(false);
+    }
+    run_jj_checked(&["new", base.rev], dir)?;
+    Ok(true)
+}
+
+fn sync_canonical(
+    repo_dir: &Path,
+    sync_base: Option<&SyncBase>,
+) -> Result<CanonicalSync, PoolError> {
+    match workspace_state(repo_dir, StalePolicy::UpdateStale) {
+        WorkspaceState::Dirty => return Ok(CanonicalSync::SkippedDirty),
+        WorkspaceState::Broken => return Ok(CanonicalSync::SkippedBroken),
+        WorkspaceState::Clean => {}
+    }
+    let Some(base) = sync_base else {
+        return Ok(CanonicalSync::NoBase);
+    };
+    if advance_to_base(repo_dir, base)? {
+        Ok(CanonicalSync::Advanced { base: base.rev })
+    } else {
+        Ok(CanonicalSync::UpToDate)
+    }
+}
+
+fn remove_result_symlinks(slot_path: &Path) {
+    for entry in dir_entries(slot_path) {
+        let name = entry.file_name();
+        let is_result_name = name
+            .to_str()
+            .is_some_and(|n| n == "result" || n.starts_with("result-"));
+        if !is_result_name {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
+            && let Err(err) = fs::remove_file(&path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "warning: failed to remove stale symlink {}: {err}",
+                path.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1025,5 +1239,42 @@ mod tests {
         );
         let map = BTreeMap::from([(RepoName::try_new("nix-config").unwrap(), 1)]);
         assert_eq!(map.get("nix-config"), Some(&1));
+    }
+
+    #[test]
+    fn remove_result_symlinks_deletes_only_result_symlinks() {
+        let tmp = TempDir::new().expect("tempdir");
+        let target_dir = tmp.path().join("target-dir");
+        let target_file = tmp.path().join("target-file");
+        let regular_result_dir = tmp.path().join("result-cache");
+        fs::create_dir_all(&target_dir).expect("mkdir target");
+        fs::create_dir_all(&regular_result_dir).expect("mkdir result-cache");
+        fs::write(&target_file, "keep").expect("write target");
+        fs::write(tmp.path().join("result-notes"), "keep").expect("write result-notes");
+        fs::write(regular_result_dir.join("keep.txt"), "keep").expect("write keep");
+
+        symlink("/nix/store/nonexistent-result", tmp.path().join("result")).expect("symlink");
+        symlink(&target_dir, tmp.path().join("result-1")).expect("symlink dir");
+        symlink(&target_file, tmp.path().join("result-dev")).expect("symlink file");
+        symlink(&target_file, tmp.path().join("other")).expect("symlink other");
+
+        remove_result_symlinks(tmp.path());
+
+        for removed in ["result", "result-1", "result-dev"] {
+            assert!(
+                fs::symlink_metadata(tmp.path().join(removed)).is_err(),
+                "{removed} symlink should be removed"
+            );
+        }
+        assert!(fs::symlink_metadata(tmp.path().join("other")).is_ok());
+        assert!(tmp.path().join("result-notes").is_file());
+        assert!(regular_result_dir.join("keep.txt").is_file());
+        assert!(target_dir.is_dir());
+        assert!(target_file.is_file());
+
+        let tmp_regular = TempDir::new().expect("tempdir regular");
+        fs::write(tmp_regular.path().join("result"), "not a symlink").expect("write result");
+        remove_result_symlinks(tmp_regular.path());
+        assert!(tmp_regular.path().join("result").is_file());
     }
 }
