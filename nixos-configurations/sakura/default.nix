@@ -5,6 +5,8 @@ _: {
   sebastianrasor = {
     laptop.enable = true;
 
+    deploy.iroh.endpointId = "d0b8aefb6d1de0de56a598d523bdaf07ecfd23cd666d3d4ebb748db4fb0b51be";
+
     disko = {
       enable = true;
       device = "/dev/disk/by-id/nvme-WD_BLACK_SN8100_2000GB_26011L801950";
