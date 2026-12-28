@@ -21,7 +21,6 @@ nursery = "warn"
 [workspace.dependencies]
 anyhow = "1"
 askama = { version = "0.16", default-features = false, features = ["std"] }
-async-nats = "0.49"
 axum = { version = "0.8", default-features = false }
 clap = { version = "4", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

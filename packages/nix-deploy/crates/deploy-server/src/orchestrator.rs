@@ -16,7 +16,6 @@ use tokio_util::task::TaskTracker;
 use crate::format::{HostBuild, now_epoch_secs};
 use crate::github::GitHubApi;
 use crate::github_sync::GitHubSync;
-use crate::legacy_nats::LegacyNatsBridge;
 use crate::store::{
     DeploymentRecord, LogAppendOutcome, NewDeployment, PhaseUpdate, PhaseUpdateOutcome, Store,
 };
@@ -145,7 +144,6 @@ pub struct Orchestrator<G: GitHubApi> {
     pub store: Store,
     pub sessions: SessionRegistry,
     pub github: GitHubSync<G>,
-    pub legacy_nats: Option<LegacyNatsBridge>,
     pub log_tx: broadcast::Sender<(u64, u64, String)>,
     pub self_host: Option<String>,
     pub peer_wait_timeout: Duration,
@@ -160,7 +158,6 @@ impl<G: GitHubApi> Clone for Orchestrator<G> {
             store: self.store.clone(),
             sessions: self.sessions.clone(),
             github: self.github.clone(),
-            legacy_nats: self.legacy_nats.clone(),
             log_tx: self.log_tx.clone(),
             self_host: self.self_host.clone(),
             peer_wait_timeout: self.peer_wait_timeout,
@@ -185,7 +182,6 @@ impl<G: GitHubApi> Orchestrator<G> {
     pub fn new(
         store: Store,
         github: GitHubSync<G>,
-        legacy_nats: Option<LegacyNatsBridge>,
         self_host: Option<String>,
         peer_wait_timeout: Duration,
         queued_timeout_secs: u64,
@@ -196,27 +192,12 @@ impl<G: GitHubApi> Orchestrator<G> {
             store,
             sessions: SessionRegistry::new(),
             github,
-            legacy_nats,
             log_tx,
             self_host,
             peer_wait_timeout,
             queued_timeout_secs,
             allowlisted_hosts: Arc::new(allowlisted_hosts),
             tasks: TaskTracker::new(),
-        }
-    }
-
-    fn spawn_legacy_mirror(&self, dep: &DeploymentRecord) {
-        if let Some(bridge) = self.legacy_nats.clone() {
-            let host = dep.host.clone();
-            let store_path = dep.store_path.clone();
-            let dep_id = dep.id;
-            let build_id = dep.build_id;
-            self.tasks.spawn(async move {
-                bridge
-                    .mirror_config(&host, &store_path, Some(dep_id), build_id)
-                    .await;
-            });
         }
     }
 
@@ -392,7 +373,6 @@ impl<G: GitHubApi> Orchestrator<G> {
         self.github
             .notify_queued(&dep.host, dep.id, prev_id, &ctx.rev)
             .await;
-        self.spawn_legacy_mirror(&dep);
         Ok(Some(dep))
     }
 
@@ -630,7 +610,6 @@ impl<G: GitHubApi> Orchestrator<G> {
                 dep.rev.as_deref().unwrap_or(""),
             )
             .await;
-        self.spawn_legacy_mirror(&dep);
         let _ = self
             .sessions
             .send(

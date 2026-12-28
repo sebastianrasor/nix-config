@@ -9,7 +9,6 @@ let
   cfg = config.sebastianrasor.hydra;
   deployCfg = config.sebastianrasor.deploy;
   irohServerActive = deployCfg.server.enable && deployCfg.iroh.serverEndpointId != null;
-  natsUrl = "nats://127.0.0.1:${toString config.services.nats.port}";
   hydraApi = "http://${config.services.hydra.listenHost}:${toString config.services.hydra.port}";
   deployLogsUrl = "https://deploy-logs.${config.sebastianrasor.reverse-proxy.baseDomainName}";
   harmoniaUrl =
@@ -72,45 +71,16 @@ let
     "${cfg.githubApp.privateKeyFile}"
   ];
 
-  notifyDeploy =
-    if irohServerActive then
-      pkgs.writeShellScript "hydra-notify-deploy" ''
-        exec ${
-          lib.escapeShellArgs [
-            (lib.getExe' pkgs.nix-deploy "deploy")
-            "notify"
-            "--control-socket"
-            "/run/hydra-deploy/control.sock"
-          ]
-        }
-      ''
-    else
-      pkgs.writeShellScript "hydra-notify-deploy" ''
-        exec ${
-          lib.escapeShellArgs (
-            [
-              (lib.getExe pkgs.hydra-deploy)
-              "notify"
-              "--hydra-api"
-              hydraApi
-              "--hydra-url"
-              config.services.hydra.hydraURL
-              "--nats-url"
-              natsUrl
-            ]
-            ++ (
-              if cfg.verifyDeploySignature then
-                [
-                  "--allowed-signers"
-                  "${allowedSignersFile}"
-                ]
-              else
-                [ "--no-verify-signature" ]
-            )
-            ++ githubAppArgs
-          )
-        }
-      '';
+  notifyDeploy = pkgs.writeShellScript "hydra-notify-deploy" ''
+    exec ${
+      lib.escapeShellArgs [
+        (lib.getExe' pkgs.nix-deploy "deploy")
+        "notify"
+        "--control-socket"
+        "/run/hydra-deploy/control.sock"
+      ]
+    }
+  '';
 in
 {
   options.sebastianrasor.hydra = {
@@ -164,7 +134,7 @@ in
       logServerPort = lib.mkOption {
         type = lib.types.port;
         default = 9142;
-        description = "Local port for hydra-deploy status to serve private deploy switch logs behind the Tailscale reverse proxy.";
+        description = "Local port for deploy-server to serve private deploy switch logs behind the Tailscale reverse proxy.";
       };
     };
 
@@ -274,14 +244,13 @@ in
           "authentik.service"
           "nginx.service"
         ];
-        hydra-notify.after = if irohServerActive then [ "deploy-server.service" ] else [ "nats.service" ];
+        hydra-notify.after = lib.mkIf irohServerActive [ "deploy-server.service" ];
 
         deploy-server = lib.mkIf irohServerActive {
           description = "Iroh NixOS deployment hub, Harmonia proxy, GitHub sync, and log server";
           after = [
             "network-online.target"
-          ]
-          ++ lib.optionals deployCfg.legacyNatsBridge.enable [ "nats.service" ];
+          ];
           wants = [ "network-online.target" ];
           wantedBy = [ "multi-user.target" ];
           unitConfig = {
@@ -349,50 +318,8 @@ in
                 else
                   [ "--no-verify-signature" ]
               )
-              ++ lib.optionals deployCfg.legacyNatsBridge.enable [
-                "--legacy-nats-url"
-                natsUrl
-              ]
               ++ lib.optional (!deployCfg.iroh.mdns.enable) "--disable-mdns"
               ++ irohPeerArgs
-              ++ githubAppArgs
-            );
-          };
-        };
-
-        hydra-deploy-status = lib.mkIf (!irohServerActive) {
-          description = "Forward NATS NixOS deployment statuses and logs to GitHub Deployments and Check Runs";
-          after = [
-            "network-online.target"
-            "nats.service"
-          ];
-          wants = [ "network-online.target" ];
-          wantedBy = [ "multi-user.target" ];
-          unitConfig = {
-            RequiresMountsFor = [ "/var/lib/hydra" ];
-            StartLimitIntervalSec = 0;
-          };
-
-          serviceConfig = {
-            User = "hydra";
-            Group = "hydra";
-            Restart = "always";
-            RestartSec = "5s";
-            ExecStart = lib.escapeShellArgs (
-              [
-                (lib.getExe pkgs.hydra-deploy)
-                "status"
-                "--hydra-url"
-                config.services.hydra.hydraURL
-                "--nats-url"
-                natsUrl
-                "--queued-timeout"
-                (toString cfg.deploy.queuedTimeoutSeconds)
-                "--log-server-listen"
-                "127.0.0.1:${toString cfg.deploy.logServerPort}"
-                "--deploy-logs-url"
-                deployLogsUrl
-              ]
               ++ githubAppArgs
             );
           };

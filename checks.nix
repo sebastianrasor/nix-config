@@ -185,9 +185,6 @@ let
       syntheticSelf = {
         nixosConfigurations = {
           srv = mkSrv { };
-          srvNoBridge = mkSrv {
-            extraConfig.sebastianrasor.deploy.legacyNatsBridge.enable = false;
-          };
           srvStage2a = mkSrv {
             extraConfig.sebastianrasor.deploy.iroh.endpointId = null;
           };
@@ -199,7 +196,6 @@ let
         };
       };
       srvCfg = syntheticSelf.nixosConfigurations.srv.config;
-      srvNoBridgeCfg = syntheticSelf.nixosConfigurations.srvNoBridge.config;
       srvStage2aCfg = syntheticSelf.nixosConfigurations.srvStage2a.config;
       cliCfg = syntheticSelf.nixosConfigurations.cli.config;
       vpsCfg = syntheticSelf.nixosConfigurations.vps.config;
@@ -239,10 +235,9 @@ let
     assert lib.elem 5353 srvStage2aCfg.networking.firewall.allowedUDPPorts;
     assert !(lib.elem 5353 vpsCfg.networking.firewall.allowedUDPPorts);
     assert lib.hasInfix "--disable-mdns" vpsSvc.deploy-agent.serviceConfig.ExecStart;
-    assert !srvNoBridgeCfg.services.nats.enable;
-    assert
-      !(lib.hasInfix "--legacy-nats-url" srvNoBridgeCfg.systemd.services.deploy-server.serviceConfig.ExecStart);
-    assert !(lib.elem "nats.service" srvNoBridgeCfg.systemd.services.deploy-server.after);
+    assert !srvCfg.services.nats.enable;
+    assert !(lib.hasInfix "--legacy-nats-url" srvSvc.deploy-server.serviceConfig.ExecStart);
+    assert !(lib.elem "nats.service" srvSvc.deploy-server.after);
     assert lib.elem "harmonia.socket" srvCriticalUnits;
     assert !(lib.elem "harmonia.service" srvCriticalUnits);
     assert !(lib.elem "tailscaled.service" srvCriticalUnits);

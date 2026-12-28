@@ -9,7 +9,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use deploy_protocol::{DeployPhase, is_safe_host};
+use deploy_protocol::is_safe_host;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -19,9 +19,8 @@ use crate::format::{
     format_duration, non_empty, parse_digits, safe_http_url, short_store_hash, strip_ansi,
 };
 use crate::github::GitHubApi;
-use crate::legacy_nats::LegacyDeployLog;
 use crate::orchestrator::Orchestrator;
-use crate::store::{DeploymentKind, DeploymentRecord, TimeoutState};
+use crate::store::DeploymentRecord;
 
 const CSP_VALUE: &str = "default-src 'none'; style-src 'unsafe-inline'";
 
@@ -229,63 +228,6 @@ fn parse_raw_flag(
     }
 }
 
-/// Render a legacy NATS `KV_deploy_logs` entry as an HTML5 document.
-#[must_use]
-pub fn render_legacy_deploy_log_html(
-    host: &str,
-    deployment_id: u64,
-    legacy: LegacyDeployLog,
-) -> String {
-    let (dep, raw_log) = legacy_log_to_record(host, deployment_id, legacy);
-    render_deploy_log_html(&dep, &raw_log)
-}
-
-/// Convert a pre-cutover NATS `KV_deploy_logs` payload into a [`DeploymentRecord`] plus raw log text.
-#[must_use]
-pub fn legacy_log_to_record(
-    host: &str,
-    deployment_id: u64,
-    legacy: LegacyDeployLog,
-) -> (DeploymentRecord, String) {
-    let phase = legacy
-        .phase
-        .parse::<DeployPhase>()
-        .unwrap_or(DeployPhase::Succeeded);
-    let previous_path = non_empty(Some(legacy.previous_path.as_str())).map(str::to_owned);
-    let diff = non_empty(Some(legacy.diff.as_str())).map(str::to_owned);
-    let started_at = legacy.started_at;
-    let finished_at = legacy.finished_at;
-    let updated_at = finished_at.or(started_at).unwrap_or(0);
-    let rec = DeploymentRecord {
-        id: deployment_id,
-        host: host.to_owned(),
-        rev: None,
-        store_path: legacy.store_path,
-        previous_path,
-        build_id: None,
-        req_build_id: None,
-        runlog_uuid: None,
-        log_url: None,
-        environment_url: None,
-        gh_deployment_id: None,
-        gh_active_deployment_id: None,
-        check_run_id: None,
-        check_run_completed: false,
-        last_check_key: None,
-        phase,
-        queued_at: started_at.unwrap_or(0),
-        started_at,
-        finished_at,
-        updated_at,
-        timeout: TimeoutState::None,
-        diff,
-        force: false,
-        kind: DeploymentKind::Deploy,
-        superseded: false,
-    };
-    (rec, legacy.log)
-}
-
 fn render_log_response(
     dep: &DeploymentRecord,
     log_text: &str,
@@ -317,7 +259,7 @@ fn render_log_response(
     }
 }
 
-async fn serve_deploy_log<G: GitHubApi>(
+fn serve_deploy_log<G: GitHubApi>(
     orch: &Orchestrator<G>,
     host: &str,
     deployment_id: u64,
@@ -327,12 +269,6 @@ async fn serve_deploy_log<G: GitHubApi>(
     let dep = match orch.store.get_deployment(deployment_id) {
         Ok(Some(dep)) => dep,
         Ok(None) => {
-            if let Some(bridge) = &orch.legacy_nats
-                && let Some(legacy) = bridge.get_legacy_deploy_log(host, deployment_id).await
-            {
-                let (legacy_dep, legacy_log) = legacy_log_to_record(host, deployment_id, legacy);
-                return render_log_response(&legacy_dep, &legacy_log, raw, is_head);
-            }
             return build_response(
                 StatusCode::NOT_FOUND,
                 "Deploy log not found.\n".to_owned(),
@@ -447,7 +383,7 @@ async fn handle_request<G: GitHubApi>(
             is_head,
         );
     };
-    serve_deploy_log(&orch, host, deployment_id, raw, is_head).await
+    serve_deploy_log(&orch, host, deployment_id, raw, is_head)
 }
 
 /// Build the Axum router backed by `orch`.

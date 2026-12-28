@@ -19,7 +19,6 @@ path = "src/bin/deploy.rs"
 [dependencies]
 anyhow.workspace = true
 askama = { workspace = true, features = ["derive"] }
-async-nats.workspace = true
 axum = { workspace = true, features = ["http1", "query", "tokio"] }
 clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
 deploy-protocol = { path = "../deploy-protocol" }

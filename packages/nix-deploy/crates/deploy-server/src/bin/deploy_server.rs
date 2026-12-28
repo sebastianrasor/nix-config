@@ -17,7 +17,6 @@ use deploy_server::format::{
 use deploy_server::github::{GitHubClient, TokenProvider};
 use deploy_server::github_sync::{GitHubSync, GitHubSyncConfig};
 use deploy_server::iroh_hub::{bind_server_endpoint, run_iroh_hub};
-use deploy_server::legacy_nats::LegacyNatsBridge;
 use deploy_server::log_server::start_log_server;
 use deploy_server::notify::NotifyConfig;
 use deploy_server::orchestrator::Orchestrator;
@@ -45,8 +44,6 @@ struct Args {
     log_server_listen: Option<String>,
     #[arg(long)]
     deploy_logs_url: Option<String>,
-    #[arg(long)]
-    legacy_nats_url: Option<String>,
     #[arg(long, default_value = DEFAULT_REPO)]
     repo: String,
     #[arg(long, default_value = DEFAULT_API_BASE)]
@@ -145,11 +142,9 @@ fn build_orchestrator(
             queued_timeout_secs: args.queued_timeout,
         },
     );
-    let legacy_nats = args.legacy_nats_url.clone().map(LegacyNatsBridge::new);
     Ok(Orchestrator::new(
         store,
         gh_sync,
-        legacy_nats,
         args.self_host.clone(),
         Duration::from_secs(args.peer_wait_timeout),
         args.queued_timeout,

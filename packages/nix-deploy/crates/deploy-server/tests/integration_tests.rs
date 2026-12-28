@@ -30,10 +30,7 @@ use deploy_server::github_sync::{
     timeout_deployment,
 };
 use deploy_server::iroh_hub::run_iroh_hub;
-use deploy_server::legacy_nats::LegacyDeployLog;
-use deploy_server::log_server::{
-    render_deploy_log_html, render_index_html, render_legacy_deploy_log_html, start_log_server,
-};
+use deploy_server::log_server::{render_deploy_log_html, render_index_html, start_log_server};
 use deploy_server::notify::{
     CommitVerifier, HydraFetcher, MAX_HYDRA_JSON_BYTES, NotifyConfig, NotifyError, NotifyInput,
     read_bounded_hydra_json_file, run_notify, verify_commit_signature,
@@ -243,7 +240,6 @@ fn make_orch(store: &Store, self_host: Option<&str>, hosts: &[&str]) -> Orchestr
     Orchestrator::new(
         store.clone(),
         sync,
-        None,
         self_host.map(str::to_owned),
         Duration::from_secs(5),
         60,
@@ -1728,44 +1724,4 @@ fn bounded_hydra_json_reader_enforces_limit() {
         read_bounded_hydra_json_file(&big_path),
         Err(NotifyError::ReadHydraJson { .. })
     ));
-}
-
-#[test]
-fn legacy_nats_deploy_log_parses_and_renders() {
-    let in_progress_json = r#"{
-      "host": "carbon",
-      "store_path": "/nix/store/70plk85g-nixos-system-carbon",
-      "previous_path": "/nix/store/prev-nixos-system-carbon",
-      "phase": "switching",
-      "started_at": 1700000000,
-      "finished_at": null,
-      "diff": "<script>pkg: 1 -> 2</script>",
-      "log": "activating<img src=x>"
-    }"#;
-    let in_progress: LegacyDeployLog =
-        serde_json::from_str(in_progress_json).expect("parse in-progress legacy log");
-    let html = render_legacy_deploy_log_html("carbon", 8_900_559_565, in_progress);
-    assert!(html.contains("8900559565"));
-    assert!(html.contains("http-equiv=\"refresh\""));
-    assert!(html.contains("&#60;script&#62;pkg: 1 -&#62; 2&#60;/script&#62;"));
-    assert!(html.contains("activating&#60;img src=x&#62;"));
-    assert!(!html.contains("<script>"));
-    assert!(!html.contains("<img src=x>"));
-
-    let done_json = r#"{
-      "host": "carbon",
-      "store_path": "/nix/store/70plk85g-nixos-system-carbon",
-      "previous_path": "/nix/store/prev-nixos-system-carbon",
-      "phase": "succeeded",
-      "started_at": 1700000000,
-      "finished_at": 1700000065,
-      "diff": "",
-      "log": "done"
-    }"#;
-    let done: LegacyDeployLog = serde_json::from_str(done_json).expect("parse done legacy log");
-    let html = render_legacy_deploy_log_html("carbon", 8_900_559_565, done);
-    assert!(!html.contains("http-equiv=\"refresh\""));
-    assert!(html.contains("1m 5s"));
-    assert!(html.contains("(no package changes)"));
-    assert!(html.contains("done"));
 }
