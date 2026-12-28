@@ -9,15 +9,23 @@ let
   cfg = config.sebastianrasor.deploy;
   inherit (config.networking) hostName;
 
+  serverEndpointEntries = lib.filter (entry: entry.id != null) (
+    lib.mapAttrsToList (attrName: hostCfg: {
+      name = attrName;
+      inherit (hostCfg.config.networking) hostName;
+      id = hostCfg.config.sebastianrasor.deploy.iroh.serverEndpointId;
+    }) self.nixosConfigurations
+  );
+  distinctServerHosts = lib.unique (map (entry: entry.hostName) serverEndpointEntries);
+  distinctServerEndpointIds = lib.unique (map (entry: entry.id) serverEndpointEntries);
+
   resolvedServerEndpointId =
     if cfg.iroh.serverEndpointId != null then
       cfg.iroh.serverEndpointId
+    else if distinctServerEndpointIds != [ ] then
+      lib.head distinctServerEndpointIds
     else
-      lib.findFirst (id: id != null) null (
-        lib.mapAttrsToList (
-          _: hostCfg: hostCfg.config.sebastianrasor.deploy.iroh.serverEndpointId
-        ) self.nixosConfigurations
-      );
+      null;
 
   irohServerActive = cfg.server.enable && cfg.iroh.serverEndpointId != null;
   irohClientActive =
@@ -28,6 +36,9 @@ let
     ++ lib.optionals config.sebastianrasor.hydra.enable [ "hydra-server.service" ]
     ++ lib.optionals config.sebastianrasor.harmonia.enable [ "harmonia.socket" ]
     ++ lib.optionals config.services.nginx.enable [ "nginx.service" ]
+    ++ lib.optionals config.services.openssh.enable [ "sshd.service" ]
+    ++ lib.optionals config.services.postgresql.enable [ "postgresql.service" ]
+    ++ lib.optionals config.sebastianrasor.headscale.enable [ "headscale.service" ]
     ++ lib.optionals config.sebastianrasor.systemd-networkd.enable [ "systemd-networkd.service" ]
     ++ lib.optionals config.sebastianrasor.networkmanager.enable [ "NetworkManager.service" ];
 
@@ -96,6 +107,16 @@ in
   };
 
   config = lib.mkMerge [
+    {
+      assertions = [
+        {
+          assertion =
+            builtins.length distinctServerHosts <= 1 && builtins.length distinctServerEndpointIds <= 1;
+          message = "At most one host/endpoint ID may define sebastianrasor.deploy.iroh.serverEndpointId; found hosts [${lib.concatStringsSep ", " distinctServerHosts}] with ${toString (builtins.length distinctServerEndpointIds)} distinct ID(s).";
+        }
+      ];
+    }
+
     (lib.mkIf irohServerActive {
       environment.systemPackages = [ pkgs.nix-deploy ];
 
@@ -140,7 +161,10 @@ in
         after = [ "network-online.target" ] ++ lib.optionals irohServerActive [ "deploy-server.service" ];
         wants = [ "network-online.target" ];
         wantedBy = [ "multi-user.target" ];
-        unitConfig.StartLimitIntervalSec = 0;
+        unitConfig = {
+          StartLimitIntervalSec = 0;
+          RequiresMountsFor = [ "/var/lib/deploy-agent" ];
+        };
 
         environment = config.nix.envVars // {
           HOME = "/root";

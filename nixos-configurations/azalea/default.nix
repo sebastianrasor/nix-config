@@ -1,6 +1,22 @@
 { nixos-hardware, ... }:
-_: {
+{ lib, ... }:
+{
   networking.hostName = "azalea";
+
+  # Match dahlia/sakura's restricted /boot permissions without editing hardware-configuration.nix.
+  fileSystems."/boot".options = lib.mkForce [
+    "fmask=0077"
+    "dmask=0077"
+  ];
+
+  # TODO: Re-enable suspend-then-hibernate once boot.resumeDevice and resume_offset are set:
+  #   sudo filefrag -v /nix/persist/swapfile | awk '$1=="0:" {print substr($4, 1, length($4)-2)}'
+  #   boot.resumeDevice = "/dev/disk/by-uuid/3e50da91-9d68-4888-819f-0a9de1903be7";
+  #   boot.kernelParams = [ "resume_offset=<offset>" ];
+  services.logind.settings.Login = {
+    HandleLidSwitch = lib.mkForce "suspend";
+    HandlePowerKey = lib.mkForce "suspend";
+  };
 
   sebastianrasor = {
     laptop.enable = true;
@@ -13,7 +29,6 @@ _: {
     steam.enable = true;
     unas = {
       enable = true;
-      host = "unas-pro.internal";
       lazyMedia.enable = true;
     };
   };

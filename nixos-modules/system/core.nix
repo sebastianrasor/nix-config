@@ -1,4 +1,4 @@
-{ constants, ... }:
+_:
 {
   config,
   lib,
@@ -27,7 +27,7 @@ in
         addSshKeysToUsers = [ "sebastian" ];
       };
       sshd.enable = lib.mkDefault true;
-      systemd-networkd.enable = lib.mkDefault true;
+      systemd-networkd.enable = lib.mkDefault (!config.sebastianrasor.laptop.enable);
       tailscale.enable = lib.mkDefault true;
 
       persistence = {

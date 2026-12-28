@@ -34,7 +34,12 @@
 
       devShells = forAllSystems (pkgs: import ./devshells.nix pkgs);
 
-      formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
+      formatter = forAllSystems (
+        pkgs:
+        pkgs.nixfmt-tree.override {
+          settings.formatter.nixfmt.excludes = [ "**/hardware-configuration.nix" ];
+        }
+      );
 
       hjemConfigurations = import ./hjem-configurations inputsWithConstants;
 

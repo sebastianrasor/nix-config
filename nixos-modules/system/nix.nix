@@ -26,8 +26,8 @@ in
         connect-timeout = 5;
         fallback = true;
         log-lines = 25;
-        max-free = 1000000000;
-        min-free = 128000000;
+        max-free = 5 * 1024 * 1024 * 1024;
+        min-free = 1024 * 1024 * 1024;
         warn-dirty = false;
         experimental-features = [
           "nix-command"

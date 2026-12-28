@@ -4,7 +4,12 @@ rec {
     dir: fn:
     lib.pipe (builtins.readDir dir) [
       (lib.filterAttrs (
-        name: type: name != "default.nix" && (type == "directory" || lib.hasSuffix ".nix" name)
+        name: type:
+        name != "default.nix"
+        && (
+          (type == "directory" && builtins.pathExists (dir + "/${name}/default.nix"))
+          || (type != "directory" && lib.hasSuffix ".nix" name)
+        )
       ))
       (lib.mapAttrs' (name: _: lib.nameValuePair (lib.removeSuffix ".nix" name) (fn (dir + "/${name}"))))
     ];

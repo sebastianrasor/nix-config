@@ -20,9 +20,11 @@ let
       && host.config.sebastianrasor.wireguard.enable
     ))
   ];
-  hasEndpointPeers = builtins.any (
+  endpointPeers = builtins.filter (
     peer: peer.config.sebastianrasor.wireguard.listenPort != null
   ) peers;
+  hasEndpointPeers = endpointPeers != [ ];
+  natEnabled = cfg.listenPort != null && (forwardedPorts != [ ] || hasPeerOutboundPorts);
   hasPeerOutboundPorts = builtins.any (
     peer: peer.config.sebastianrasor.wireguard.outboundPorts != [ ]
   ) peers;
@@ -121,12 +123,38 @@ in
       default = [ ];
     };
 
+    externalInterface = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default =
+        let
+          interfaces = builtins.attrNames config.sebastianrasor.systemd-networkd.interfacesRequiredForOnline;
+        in
+        if interfaces != [ ] then lib.head interfaces else null;
+      description = "External interface for WireGuard NAT forwarding (defaults to the first systemd-networkd interface required for online).";
+    };
+
+    routeTable = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1000;
+      description = "Policy routing table number used for endpoint peer traffic.";
+    };
+
     publicKey = lib.mkOption {
       type = lib.types.str;
     };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !natEnabled || cfg.externalInterface != null;
+        message = "sebastianrasor.wireguard.externalInterface must be set (or systemd-networkd.interfacesRequiredForOnline non-empty) when WireGuard NAT forwarding is enabled on ${config.networking.hostName}.";
+      }
+      {
+        assertion = builtins.length endpointPeers <= 1;
+        message = "sebastianrasor.wireguard supports at most one endpoint peer sharing routeTable (${toString cfg.routeTable}); found ${toString (builtins.length endpointPeers)} on ${config.networking.hostName}.";
+      }
+    ];
     boot.kernel.sysctl = {
       "net.ipv4.ip_nonlocal_bind" = true;
       "net.ipv6.ip_nonlocal_bind" = true;
@@ -164,30 +192,31 @@ in
           ) peers
         );
 
-      nat =
-        let
-          externalInterface = lib.head (
-            builtins.attrNames config.sebastianrasor.systemd-networkd.interfacesRequiredForOnline
-          );
-        in
-        lib.mkIf (cfg.listenPort != null && (forwardedPorts != [ ] || hasPeerOutboundPorts)) {
-          enable = true;
-          enableIPv6 = true;
-          inherit externalInterface;
-          internalInterfaces = lib.optional hasPeerOutboundPorts "wg0";
-          forwardPorts = forwardedPorts;
-          extraCommands = lib.concatMapStrings (
-            peer:
-            lib.concatMapStrings (
-              fwd:
-              lib.optionalString (fwd.destinationPort != null && fwd.destinationPort != fwd.port) ''
-                ip46tables -w -t filter -A nixos-filter-forward \
-                  -i ${externalInterface} -p ${fwd.proto} \
-                  --dport ${toString fwd.destinationPort} -j ACCEPT
-              ''
-            ) peer.config.sebastianrasor.wireguard.forwardPorts
-          ) peers;
-        };
+      nat = lib.mkIf (natEnabled && cfg.externalInterface != null) {
+        enable = true;
+        enableIPv6 = true;
+        inherit (cfg) externalInterface;
+        internalInterfaces = lib.optional hasPeerOutboundPorts "wg0";
+        forwardPorts = forwardedPorts;
+        extraCommands = lib.concatMapStrings (
+          peer:
+          let
+            peerIp = lib.head (lib.splitString "/" peer.config.sebastianrasor.wireguard.address);
+            peerIp6 = lib.head (lib.splitString "/" peer.config.sebastianrasor.wireguard.ipv6Address);
+          in
+          lib.concatMapStrings (
+            fwd:
+            lib.optionalString (fwd.destinationPort != null && fwd.destinationPort != fwd.port) ''
+              iptables -w -t filter -A nixos-filter-forward \
+                -i ${cfg.externalInterface} -o wg0 -d ${peerIp}/32 -p ${fwd.proto} \
+                --dport ${toString fwd.destinationPort} -j ACCEPT
+              ip6tables -w -t filter -A nixos-filter-forward \
+                -i ${cfg.externalInterface} -o wg0 -d ${peerIp6}/128 -p ${fwd.proto} \
+                --dport ${toString fwd.destinationPort} -j ACCEPT
+            ''
+          ) peer.config.sebastianrasor.wireguard.forwardPorts
+        ) peers;
+      };
     };
 
     systemd.network = {
@@ -227,7 +256,7 @@ in
           // lib.optionalAttrs (peerCfg.listenPort != null) {
             Endpoint = "${peer.config.networking.hostName}.${constants.domain}:${toString peerCfg.listenPort}";
             PersistentKeepalive = 25;
-            RouteTable = 1000;
+            RouteTable = cfg.routeTable;
           }
         ) peers;
       };
@@ -244,18 +273,18 @@ in
           [
             {
               From = localIp;
-              Table = 1000;
+              Table = cfg.routeTable;
             }
             {
               From = localIp6;
-              Table = 1000;
+              Table = cfg.routeTable;
             }
           ]
           ++ map (out: {
             DestinationPort = out.port;
             Family = "both";
             IPProtocol = out.proto;
-            Table = 1000;
+            Table = cfg.routeTable;
           }) cfg.outboundPorts
         );
       };

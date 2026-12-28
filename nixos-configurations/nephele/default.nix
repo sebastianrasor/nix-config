@@ -1,5 +1,13 @@
-_: _: {
+_:
+{ lib, ... }:
+{
   networking.hostName = "nephele";
+
+  # Match dahlia/sakura's restricted /boot permissions without editing hardware-configuration.nix.
+  fileSystems."/boot".options = lib.mkForce [
+    "fmask=0077"
+    "dmask=0077"
+  ];
 
   sebastianrasor = {
     core.enable = true;

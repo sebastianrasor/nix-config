@@ -1,7 +1,13 @@
 { constants, ... }:
-{ config, ... }:
+{ config, lib, ... }:
 {
   networking.hostName = "carbon";
+
+  # Match dahlia/sakura's restricted /boot permissions without editing hardware-configuration.nix.
+  fileSystems."/boot".options = lib.mkForce [
+    "fmask=0077"
+    "dmask=0077"
+  ];
 
   sebastianrasor = {
     core.enable = true;
@@ -78,7 +84,7 @@
     jellyfin.enable = true;
     llama-cpp = {
       enable = true;
-      host = "0.0.0.0";
+      host = config.sebastianrasor.antigravity-sandbox.hostAddress;
     };
     paperless.enable = true;
     persistence.enable = true;

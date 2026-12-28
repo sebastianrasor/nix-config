@@ -19,7 +19,6 @@ _: {
     steam.enable = true;
     unas = {
       enable = true;
-      host = "unas-pro.internal";
       lazyMedia.enable = true;
     };
   };

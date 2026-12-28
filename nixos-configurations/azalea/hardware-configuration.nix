@@ -23,7 +23,7 @@
     { device = "/dev/disk/by-uuid/3e50da91-9d68-4888-819f-0a9de1903be7";
       fsType = "ext4";
       neededForBoot = true;
-      options = [ "defaults" "x-mount.mkdir" "nofail" ];
+      options = [ "defaults" "x-mount.mkdir" ];
     };
 
   fileSystems."/nix/store" =

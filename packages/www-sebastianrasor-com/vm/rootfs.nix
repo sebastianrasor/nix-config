@@ -41,20 +41,21 @@ let
         ];
       });
 
-  guestNano = mkStaticBin
-    (musl32.nano.override {
-      ncurses = guestNcurses;
-      enableNls = false;
-      file = null;
-    })
-    [
-      "CPPFLAGS=-I${guestNcurses.dev}/include -I${guestNcurses.dev}/include/ncursesw"
-      "LIBS=-L${guestNcurses}/lib -lncursesw"
-      "--disable-histories"
-      "--disable-mouse"
-      "--disable-operatingdir"
-      "--disable-speller"
-    ];
+  guestNano =
+    mkStaticBin
+      (musl32.nano.override {
+        ncurses = guestNcurses;
+        enableNls = false;
+        file = null;
+      })
+      [
+        "CPPFLAGS=-I${guestNcurses.dev}/include -I${guestNcurses.dev}/include/ncursesw"
+        "LIBS=-L${guestNcurses}/lib -lncursesw"
+        "--disable-histories"
+        "--disable-mouse"
+        "--disable-operatingdir"
+        "--disable-speller"
+      ];
 
   guestBusybox = musl32.busybox.override {
     enableStatic = true;

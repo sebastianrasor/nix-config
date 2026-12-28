@@ -15,6 +15,9 @@ in
   config = lib.mkIf cfg.enable {
     security.pam = {
       services = {
+        # With unixAuth disabled and root locked, hosts without yubikey.enable
+        # (e.g. carbon, nephele) have no local console login and require live-ISO
+        # recovery if remote access (Tailscale/WireGuard) fails.
         login.unixAuth = false;
         sudo.unixAuth = false;
         sudo.rssh = true;

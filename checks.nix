@@ -352,8 +352,10 @@ packages
 // lib.optionalAttrs (packages ? nix-deploy) {
   nix-deploy-agent = packages.nix-deploy.passthru.agent;
 }
-// {
+// lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
   deploy-iroh-eval = deployEvalTest;
+}
+// {
   formatting =
     pkgs.runCommand "check-formatting"
       {
@@ -363,7 +365,7 @@ packages
         ];
       }
       ''
-        fd -e nix -E hardware-configuration.nix -X nixfmt --check ${nixSources}
+        fd -e nix -E hardware-configuration.nix . ${nixSources} -X nixfmt --check
         touch "$out"
       '';
   statix =

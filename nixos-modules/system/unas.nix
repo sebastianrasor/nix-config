@@ -44,6 +44,15 @@ in
         lib.nameValuePair mountPath {
           device = "${cfg.host}:${cfg.basePath}/${shareName}";
           fsType = "nfs";
+          options = [
+            "noatime"
+            "nofail"
+            "x-systemd.automount"
+            "x-systemd.mount-timeout=30s"
+            "soft"
+            "timeo=150"
+            "retrans=3"
+          ];
         }
       ) cfg.mounts;
     })
@@ -59,7 +68,8 @@ in
           commonMountOptions = {
             type = "nfs";
             mountConfig = {
-              Options = "noatime";
+              Options = "noatime,soft,timeo=150,retrans=3";
+              TimeoutSec = 30;
             };
           };
         in

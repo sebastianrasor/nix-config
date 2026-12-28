@@ -27,8 +27,8 @@ in
       settings = {
         KbdInteractiveAuthentication = false;
         PasswordAuthentication = false;
-        PermitRootLogin = "prohibit-password";
-        UseDns = true;
+        PermitRootLogin = "no";
+        UseDns = false;
         Banner = builtins.toFile "banner" ''
           You are accessing a private Information System (IS) that is provided for
           owner-authorized use only. By using this IS (which includes any device attached

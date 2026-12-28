@@ -29,6 +29,7 @@ in
       plymouth.enable = lib.mkDefault true;
       printing.enable = lib.mkDefault true;
       sane.enable = lib.mkDefault true;
+      systemd-networkd.enable = lib.mkDefault false;
       yubikey.enable = lib.mkDefault true;
     };
 

@@ -8,6 +8,9 @@
 let
   cfg = config.sebastianrasor.secrets;
 
+  # Trust model: tpmAgeKey is a TPM-sealed handle bound to this host's physical TPM2
+  # (unusable off-host). Placing it in /nix/store and keeping sebastian in `tss`
+  # (alongside wheel / trusted-users) is intentional for this single-user system.
   hostKeyFile = if cfg.tpmAgeKey != null then builtins.toFile "key.txt" cfg.tpmAgeKey else null;
 in
 {
@@ -55,18 +58,25 @@ in
       );
     };
 
-    system.activationScripts.install-age-key =
-      let
-        escapedHostFile = lib.escapeShellArg hostKeyFile;
-        escapedKeyFile = lib.escapeShellArg config.sops.age.keyFile;
-      in
-      lib.mkIf (hostKeyFile != null) (
+    system.activationScripts = lib.mkIf (hostKeyFile != null) {
+      setupSecrets.deps = [ "install-age-key" ];
+      install-age-key =
+        let
+          escapedHostFile = lib.escapeShellArg hostKeyFile;
+          escapedKeyFile = lib.escapeShellArg config.sops.age.keyFile;
+        in
         lib.stringAfter [ ] ''
-          if [[ ! -f ${escapedKeyFile} ]]; then
+          if [[ ! -f ${escapedKeyFile} ]] || ! ${pkgs.diffutils}/bin/cmp -s ${escapedHostFile} ${escapedKeyFile}; then
             echo installing tpm age key
-            install -Dm0600 ${escapedHostFile} ${escapedKeyFile}
+            key_dir="$(${pkgs.coreutils}/bin/dirname ${escapedKeyFile})"
+            ${pkgs.coreutils}/bin/mkdir -p "$key_dir"
+            tmp_key="$(${pkgs.coreutils}/bin/mktemp "$key_dir/.key.txt.XXXXXX")"
+            if ! (${pkgs.coreutils}/bin/install -m0600 ${escapedHostFile} "$tmp_key" && ${pkgs.coreutils}/bin/mv -f "$tmp_key" ${escapedKeyFile}); then
+              ${pkgs.coreutils}/bin/rm -f "$tmp_key"
+              exit 1
+            fi
           fi
-        ''
-      );
+        '';
+    };
   };
 }
