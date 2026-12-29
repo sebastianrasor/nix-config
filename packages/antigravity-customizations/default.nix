@@ -66,7 +66,10 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
   inherit src;
 
-  nativeBuildInputs = [ python3 ];
+  nativeBuildInputs = [
+    jq
+    python3
+  ];
   buildInputs = [ python3 ];
 
   dontBuild = true;
@@ -79,13 +82,30 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
     install -Dm644 skills/rust-guidelines/SKILL.md "$out/skills/rust-guidelines/SKILL.md"
     install -Dm755 skills/rust-guidelines/scripts/rust-docs "$out/skills/rust-guidelines/scripts/rust-docs"
+    mkdir -p "$out/bin"
+    ln -s ../skills/rust-guidelines/scripts/rust-docs "$out/bin/rust-docs"
 
     install -Dm644 plugins/rust-guidelines-guard/plugin.json "$out/plugins/rust-guidelines-guard/plugin.json"
     install -Dm644 plugins/rust-guidelines-guard/hooks.json "$out/plugins/rust-guidelines-guard/hooks.json"
     install -Dm755 plugins/rust-guidelines-guard/hooks/stop_audit.py "$out/plugins/rust-guidelines-guard/hooks/stop_audit.py"
 
     ln -s ${pluginSources.egm} "$out/plugins/egm"
-    ln -s ${pluginSources.jj-sensei} "$out/plugins/jj-sensei"
+
+    # Assemble jj-sensei keeping skills and PreToolUse safety guard while disabling hooks
+    # that always no-op in the non-jj umbrella workspace (/var/lib/antigravity/home/workspace).
+    mkdir -p "$out/plugins/jj-sensei"
+    for entry in ${pluginSources.jj-sensei}/* ${pluginSources.jj-sensei}/.[!.]* ${pluginSources.jj-sensei}/..?*; do
+      [ -e "$entry" ] || continue
+      name="$(basename "$entry")"
+      if [ "$name" = "hooks.json" ]; then
+        continue
+      fi
+      ln -s "$entry" "$out/plugins/jj-sensei/$name"
+    done
+    jq '
+      if has("jj-sensei-context") then .["jj-sensei-context"].enabled = false else . end
+      | if has("jj-sensei-status") then .["jj-sensei-status"].enabled = false else . end
+    ' "${pluginSources.jj-sensei}/hooks.json" > "$out/plugins/jj-sensei/hooks.json"
 
     mkdir -p "$out/share/rust-docs/sources" "$out/skills/rust-guidelines/references"
     ${lib.concatStringsSep "\n" (
@@ -119,12 +139,16 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       rust-docs =
         runCommand "check-rust-docs"
           {
-            nativeBuildInputs = [ python3 ];
+            nativeBuildInputs = [
+              jq
+              python3
+            ];
           }
           ''
-            export RUST_DOCS_DATA_DIR="${finalAttrs.finalPackage}/share/rust-docs"
-            rust_docs="${finalAttrs.finalPackage}/skills/rust-guidelines/scripts/rust-docs"
+            rust_docs="${finalAttrs.finalPackage}/bin/rust-docs"
+            test -x "$rust_docs"
 
+            # Verify bundled data discovery works through the bin/ symlink without RUST_DOCS_DATA_DIR.
             "$rust_docs" stats > stats.txt
             cat stats.txt
             python3 - stats.txt <<'EOF'
@@ -146,6 +170,12 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
             test -r "${finalAttrs.finalPackage}/skills/rust-guidelines/references/TOC.md"
             test -f "${finalAttrs.finalPackage}/plugins/jj-sensei/hooks.json"
+            test -r "${finalAttrs.finalPackage}/plugins/jj-sensei/skills/wisdom/SKILL.md"
+            jq -e '
+              .["jj-sensei-context"].enabled == false
+              and .["jj-sensei-status"].enabled == false
+              and (.["jj-sensei-guard"].enabled // true) == true
+            ' "${finalAttrs.finalPackage}/plugins/jj-sensei/hooks.json" >/dev/null
             test -f "${finalAttrs.finalPackage}/plugins/egm/plugin.json"
 
             touch "$out"

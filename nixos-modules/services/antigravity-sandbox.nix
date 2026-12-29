@@ -1460,6 +1460,7 @@ in
               [
                 agy-ws
                 antigravity-cli
+                antigravity-customizations
                 binutils
                 curl
                 deadnix

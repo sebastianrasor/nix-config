@@ -151,7 +151,7 @@ class StopAuditTests(unittest.TestCase):
                         {"name": "write_file", "args": {"Path": q("/repo/src/main.rs")}},
                         {
                             "name": "run_command",
-                            "args": {"CommandLine": q("/scripts/rust-docs search anyhow")},
+                            "args": {"CommandLine": q("rust-docs search anyhow")},
                         },
                         {
                             "name": "run_command",
@@ -163,6 +163,224 @@ class StopAuditTests(unittest.TestCase):
         )
         self.addCleanup(t.unlink, missing_ok=True)
         self.assertEqual(stop_audit.evaluate_stop(self.base_payload(t)), {})
+
+    def test_failed_clippy_or_tests_do_not_satisfy_guard(self) -> None:
+        t = write_transcript(
+            [
+                {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+                {
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": q("/repo/src/main.rs")}},
+                        {"name": "run_command", "args": {"CommandLine": q("rust-docs get C-DEBUG")}},
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": q("cargo clippy --all-targets && cargo test")
+                            },
+                        },
+                    ]
+                },
+                {"type": "GENERIC", "status": "DONE", "content": "wrote file"},
+                {
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Command exited with code 0.\n\nC-DEBUG...",
+                },
+                {
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Command exited with code 101.\n\nerror: clippy failed",
+                },
+            ]
+        )
+        self.addCleanup(t.unlink, missing_ok=True)
+        res = stop_audit.evaluate_stop(self.base_payload(t))
+        self.assertEqual(res.get("decision"), "continue")
+        self.assertIn("have not run cargo clippy", res["reason"])
+        self.assertIn("passing tests", res["reason"])
+        self.assertNotIn("did not consult rust-docs", res["reason"])
+
+        t_err = write_transcript(
+            [
+                {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+                {
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": q("/repo/src/main.rs")}},
+                        {"name": "run_command", "args": {"CommandLine": q("rust-docs get C-DEBUG")}},
+                        {"name": "run_command", "args": {"CommandLine": q("nix flake check")}},
+                    ]
+                },
+                {"type": "GENERIC", "status": "DONE", "content": "wrote file"},
+                {"type": "GENERIC", "status": "DONE", "content": "Command exited with code 0."},
+                {"type": "GENERIC", "status": "ERROR", "content": "denied by hook"},
+            ]
+        )
+        self.addCleanup(t_err.unlink, missing_ok=True)
+        res_err = stop_audit.evaluate_stop(self.base_payload(t_err))
+        self.assertEqual(res_err.get("decision"), "continue")
+        self.assertIn("have not run cargo clippy", res_err["reason"])
+        self.assertIn("passing tests", res_err["reason"])
+
+    def test_clippy_plus_nextest_and_nix_checks_allow_stop(self) -> None:
+        t_nextest = write_transcript(
+            [
+                {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+                {
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": q("/repo/src/main.rs")}},
+                        {"name": "run_command", "args": {"CommandLine": q("rust-docs get C-DEBUG")}},
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": q(
+                                    "cargo clippy --all-targets && cargo nextest run"
+                                )
+                            },
+                        },
+                    ]
+                },
+                {"type": "GENERIC", "status": "DONE", "content": "wrote"},
+                {"type": "GENERIC", "status": "DONE", "content": "Command exited with code 0."},
+                {"type": "GENERIC", "status": "DONE", "content": "Command exited with code 0."},
+            ]
+        )
+        self.addCleanup(t_nextest.unlink, missing_ok=True)
+        self.assertEqual(stop_audit.evaluate_stop(self.base_payload(t_nextest)), {})
+
+        t_nix = write_transcript(
+            [
+                {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+                {
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": q("/repo/src/main.rs")}},
+                        {"name": "run_command", "args": {"CommandLine": q("rust-docs get C-DEBUG")}},
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": q(
+                                    "nix build --no-link .#checks.x86_64-linux.agy-ws .#checks.x86_64-linux.agy-ws-clippy"
+                                )
+                            },
+                        },
+                    ]
+                },
+            ]
+        )
+        self.addCleanup(t_nix.unlink, missing_ok=True)
+        self.assertEqual(stop_audit.evaluate_stop(self.base_payload(t_nix)), {})
+
+    def test_formatting_only_nix_build_does_not_satisfy_rust_tests(self) -> None:
+        t = write_transcript(
+            [
+                {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+                {
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": q("/repo/src/main.rs")}},
+                        {"name": "run_command", "args": {"CommandLine": q("rust-docs get C-DEBUG")}},
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": q(
+                                    "nix build --no-link .#checks.x86_64-linux.formatting .#checks.x86_64-linux.agy-ws-clippy"
+                                )
+                            },
+                        },
+                    ]
+                },
+            ]
+        )
+        self.addCleanup(t.unlink, missing_ok=True)
+        res = stop_audit.evaluate_stop(self.base_payload(t))
+        self.assertEqual(res.get("decision"), "continue")
+        self.assertIn("passing tests", res["reason"])
+        self.assertNotIn("have not run cargo clippy", res["reason"])
+
+    def test_background_task_outcomes_control_guard(self) -> None:
+        base_calls = [
+            {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            {
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": q("/repo/src/main.rs")}},
+                    {"name": "run_command", "args": {"CommandLine": q("rust-docs get C-DEBUG")}},
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": q("cargo clippy --all-targets && cargo test")},
+                    },
+                ]
+            },
+            {"type": "GENERIC", "status": "DONE", "content": "wrote file"},
+            {"type": "GENERIC", "status": "DONE", "content": "Command exited with code 0."},
+            {
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": "Tool is running as a background task with task id: conv-1/task-99\nTask logs: ...",
+            },
+        ]
+
+        # Failed background task
+        t_fail = write_transcript(
+            [
+                *base_calls,
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": (
+                        'sender=conv-1/task-99 content=Task id "conv-1/task-99" finished with result:\n'
+                        "Command exited with code 101.\n\nerror: test failed\n"
+                    ),
+                },
+            ]
+        )
+        self.addCleanup(t_fail.unlink, missing_ok=True)
+        res_fail = stop_audit.evaluate_stop(self.base_payload(t_fail))
+        self.assertEqual(res_fail.get("decision"), "continue")
+        self.assertIn("have not run cargo clippy", res_fail["reason"])
+        self.assertIn("passing tests", res_fail["reason"])
+
+        # Canceled background task
+        t_cancel = write_transcript(
+            [
+                *base_calls,
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": (
+                        'sender=conv-1/task-99 content=Task id "conv-1/task-99" was canceled with result:\n'
+                        "Tool execution was canceled\n"
+                    ),
+                },
+            ]
+        )
+        self.addCleanup(t_cancel.unlink, missing_ok=True)
+        res_cancel = stop_audit.evaluate_stop(self.base_payload(t_cancel))
+        self.assertEqual(res_cancel.get("decision"), "continue")
+        self.assertIn("have not run cargo clippy", res_cancel["reason"])
+        self.assertIn("passing tests", res_cancel["reason"])
+
+        # Still-running (no completion SYSTEM_MESSAGE yet)
+        t_running = write_transcript(base_calls)
+        self.addCleanup(t_running.unlink, missing_ok=True)
+        res_running = stop_audit.evaluate_stop(self.base_payload(t_running))
+        self.assertEqual(res_running.get("decision"), "continue")
+        self.assertIn("have not run cargo clippy", res_running["reason"])
+        self.assertIn("passing tests", res_running["reason"])
+
+        # Passing background task
+        t_ok = write_transcript(
+            [
+                *base_calls,
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": (
+                        'sender=conv-1/task-99 content=Task id "conv-1/task-99" finished with result:\n'
+                        "Command exited with code 0.\n\ntest result: ok.\n"
+                    ),
+                },
+            ]
+        )
+        self.addCleanup(t_ok.unlink, missing_ok=True)
+        self.assertEqual(stop_audit.evaluate_stop(self.base_payload(t_ok)), {})
 
     def test_continuation_active_prevents_loop(self) -> None:
         t = write_transcript(

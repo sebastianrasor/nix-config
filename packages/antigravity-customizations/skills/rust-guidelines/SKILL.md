@@ -90,27 +90,26 @@ Before writing custom infrastructure, check `std` and existing `Cargo.toml` deps
 
 ## How to Query
 
-CLI path: `/var/lib/antigravity/home/.gemini/config/skills/rust-guidelines/scripts/rust-docs`
+`rust-docs` is installed on `PATH` (also at `/var/lib/antigravity/home/.gemini/config/skills/rust-guidelines/scripts/rust-docs`).
 
 - **Batch-fetch multiple IDs in one command (preferred):**
   ```
-  RUST_DOCS=/var/lib/antigravity/home/.gemini/config/skills/rust-guidelines/scripts/rust-docs
   for id in M-SERVICES-CLONE M-AVOID-WRAPPERS M-IMPL-ASREF C-GOOD-ERR; do
-    "$RUST_DOCS" get "$id"
+    rust-docs get "$id"
   done
   ```
 - **Search with BM25** (handles Rust punctuation such as `Arc<Mutex<T>>` or `use<..>` safely):
   ```
-  /var/lib/antigravity/home/.gemini/config/skills/rust-guidelines/scripts/rust-docs search "<query>" [--source api-guidelines|ms-guidelines|patterns|edition-2024|nomicon|book] [--limit N] [--full]
+  rust-docs search "<query>" [--source api-guidelines|ms-guidelines|patterns|edition-2024|nomicon|book] [--limit N] [--full]
   ```
 - **Print topic index** (full or single source):
   ```
-  /var/lib/antigravity/home/.gemini/config/skills/rust-guidelines/scripts/rust-docs toc [source]
+  rust-docs toc [source]
   ```
 - **Inspect full chapter context** directly under `./references/sources/` using `read_file` with the file path and line range printed by `search` or `get`.
 - **Updating the index:** `index.db` and `TOC.md` are pre-built declaratively by Nix (`packages/antigravity-customizations`). Update pinned sources with `nix run .#update-antigravity-customizations` (or `nix run .#update`); for ad-hoc local builds against custom sources, run:
   ```
-  RUST_DOCS_DATA_DIR=<dir> /var/lib/antigravity/home/.gemini/config/skills/rust-guidelines/scripts/rust-docs build
+  RUST_DOCS_DATA_DIR=<dir> rust-docs build
   ```
 
 ## Compaction, Plan Handoff & Subagents
