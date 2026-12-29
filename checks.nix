@@ -313,6 +313,8 @@ let
     assert lib.any (lib.hasInfix "^/runcommandlog/") (builtins.attrNames roHydra.locations);
     assert lib.any (lib.hasInfix "/step/") (builtins.attrNames roHydra.locations);
     assert srvSvc.hydra-evaluator.environment.NIX_USER_CONF_FILES == "/run/secrets/hydra-nix.conf";
+    assert srvCfg.services.hydra.evaluatorSettings.evaluator_max_memory_size == 8192;
+    assert srvCfg.services.hydra.evaluatorSettings.max_concurrent_evals == 2;
     assert lib.hasInfix "extra-access-tokens = github.com=pat"
       srvCfg.sops.templates."hydra/nix.conf".content;
     assert srvCfg.sops.templates."hydra/nix.conf".owner == "hydra";

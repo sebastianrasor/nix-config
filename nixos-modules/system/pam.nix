@@ -10,20 +10,26 @@ in
 {
   options.sebastianrasor.pam = {
     enable = lib.mkEnableOption "PAM";
+
+    u2f.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = config.sebastianrasor.yubikey.enable;
+      description = "Whether to enable PAM U2F authentication.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
     security.pam = {
       services = {
-        # With unixAuth disabled and root locked, hosts without yubikey.enable
-        # (e.g. carbon, nephele) have no local console login and require live-ISO
+        # With unixAuth disabled and root locked, hosts without pam.u2f.enable
+        # (e.g. nephele) have no local console login and require out-of-band
         # recovery if remote access (Tailscale/WireGuard) fails.
         login.unixAuth = false;
         sudo.unixAuth = false;
         sudo.rssh = true;
       };
 
-      u2f = lib.mkIf config.sebastianrasor.yubikey.enable {
+      u2f = lib.mkIf cfg.u2f.enable {
         enable = true;
         settings = {
           origin = "pam://sebastianrasor";

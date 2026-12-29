@@ -230,6 +230,10 @@ in
         listenHost = "127.0.0.1";
         notificationSender = "hydra@${constants.domain}";
         useSubstitutes = true;
+        evaluatorSettings = {
+          evaluator_max_memory_size = 8192;
+          max_concurrent_evals = 2;
+        };
         extraConfig = ''
           Include ${config.sops.templates."hydra/secrets.conf".path}
           local_auth_enabled = 0

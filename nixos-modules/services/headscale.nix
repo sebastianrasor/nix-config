@@ -5,10 +5,12 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 let
   cfg = config.sebastianrasor.headscale;
+  oidcIssuer = "https://authentik.${constants.domain}/application/o/headscale/";
   localWgIp = lib.head (lib.splitString "/" config.sebastianrasor.wireguard.address);
   carbonProxyDomains = lib.pipe config.sebastianrasor.reverse-proxy.proxies [
     builtins.attrValues
@@ -45,16 +47,34 @@ in
     sops.secrets."oidc/clientSecrets/headscale" = lib.mkIf config.sebastianrasor.secrets.enable {
       owner = config.systemd.services.headscale.serviceConfig.User;
     };
-    systemd.services.headscale.after = [
-      "authentik.service"
-      "nginx.service"
-    ];
+    systemd.services.headscale = {
+      after = [
+        "authentik.service"
+        "nginx.service"
+      ];
+      preStart = lib.mkIf config.sebastianrasor.secrets.enable ''
+        url=${lib.escapeShellArg "${oidcIssuer}.well-known/openid-configuration"}
+        deadline=$((SECONDS + 60))
+        while ((SECONDS < deadline)); do
+          if ${lib.getExe pkgs.curl} --silent --fail --max-time 2 --output /dev/null "$url"; then
+            exit 0
+          fi
+          ${lib.getExe' pkgs.coreutils "sleep"} 1
+        done
+        if ${lib.getExe pkgs.curl} --silent --show-error --fail --max-time 2 --output /dev/null "$url"; then
+          exit 0
+        fi
+        echo "Timed out waiting for Headscale OIDC discovery endpoint: $url" >&2
+        exit 1
+      '';
+      serviceConfig.TimeoutStartSec = lib.mkIf config.sebastianrasor.secrets.enable "90s";
+    };
     services.headscale = {
       enable = true;
       settings = {
         server_url = "https://headscale.${constants.domain}";
         oidc = lib.mkIf config.sebastianrasor.secrets.enable {
-          issuer = "https://authentik.${constants.domain}/application/o/headscale/";
+          issuer = oidcIssuer;
           client_id = "t5tdQYkn2zReh1DCHhTwMNiZnSIq5nvLMjsT13nQ";
           client_secret_path = config.sops.secrets."oidc/clientSecrets/headscale".path;
         };

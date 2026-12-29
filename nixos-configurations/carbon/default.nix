@@ -88,6 +88,7 @@
       enable = true;
       host = config.sebastianrasor.antigravity-sandbox.hostAddress;
     };
+    pam.u2f.enable = true;
     paperless.enable = true;
     persistence.enable = true;
     postgresql.enable = true;
