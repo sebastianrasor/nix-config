@@ -99,6 +99,40 @@ let
     }
   );
 
+  syncAntigravitySettingsScript = pkgs.writeShellApplication {
+    name = "sync-antigravity-settings";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.jq
+    ];
+    text = ''
+      settings="/var/lib/antigravity/home/.gemini/antigravity-cli/settings.json"
+      defaults=${lib.escapeShellArg "${antigravitySettingsFile}"}
+      mkdir -p "$(dirname "$settings")"
+      if [ -r "$settings" ] && jq -e 'type == "object"' "$settings" >/dev/null 2>&1; then
+        existing="$settings"
+      else
+        existing="$defaults"
+      fi
+      tmp="$(mktemp "$settings.XXXXXX")"
+      trap 'rm -f "$tmp"' EXIT
+      jq -s '
+        .[0] as $cur | .[1] as $req |
+        ($cur * $req) + {
+          trustedWorkspaces: ((($cur.trustedWorkspaces // []) + ($req.trustedWorkspaces // [])) | unique)
+        }
+      ' "$existing" "$defaults" > "$tmp"
+      chmod 0600 "$tmp"
+      mv -f "$tmp" "$settings"
+    '';
+  };
+
+  agyWsIncludesFile = pkgs.writeText "agy-ws-includes.json" (
+    builtins.toJSON {
+      esphome-configs = [ "secrets.yaml" ];
+    }
+  );
+
   haMonitorSettingsFile = pkgs.writeText "ha-monitor-settings.json" (
     builtins.toJSON {
       toolPermission = "request-review";
@@ -201,10 +235,8 @@ let
     }
   );
 
-  haMonitorRuleFile = pkgs.writeText "ha-watchdog.md" ''
-    ---
-    trigger: always_on
-    ---
+  haMonitorRuleFile = pkgs.writeText "ha-watchdog-AGENTS.md" ''
+    # Home Assistant Anomaly Watchdog
 
     You are the read-only Tier-2 Home Assistant anomaly investigator.
     - Read `home-baseline.md` in this workspace to avoid flagging expected household behavior.
@@ -246,33 +278,6 @@ let
     }
   );
 
-  direnvBashEnvFile = pkgs.writeText "direnv-bash-env" ''
-    _agy_direnv_reload() {
-      [[ -z "''${_DIRENV_BASH_ENV_LOADING:-}" ]] || return 0
-      case "$PWD" in
-        /var/lib/antigravity/home/workspace|/var/lib/antigravity/home/workspace/*) ;;
-        *) [[ -n "''${DIRENV_DIR:-}" ]] || return 0 ;;
-      esac
-      local _agy_direnv_exports=""
-      _agy_direnv_exports="$(DIRENV_CONFIG=/etc/direnv _DIRENV_BASH_ENV_LOADING=1 ${lib.getExe pkgs.direnv} export bash 2>/dev/null)" || true
-      if [[ -n "$_agy_direnv_exports" ]]; then
-        _DIRENV_BASH_ENV_LOADING=1
-        eval "$_agy_direnv_exports" || true
-        unset _DIRENV_BASH_ENV_LOADING
-      fi
-    }
-
-    if [[ -z "''${_DIRENV_BASH_ENV_LOADING:-}" ]]; then
-      cd() {
-        builtin cd "$@" || return $?
-        _agy_direnv_reload
-      }
-      if [[ -z "''${DIRENV_DIR:-}" ]]; then
-        _agy_direnv_reload
-      fi
-    fi
-  '';
-
   jjConfigFile = (pkgs.formats.toml { }).generate "jj-config.toml" (
     {
       user = {
@@ -300,6 +305,8 @@ let
       pkgs.jujutsu
     ];
     text = ''
+      unset ANTIGRAVITY_AGENT
+      export GH_NO_UPDATE_NOTIFIER=1
       if [ -z "''${GH_TOKEN:-}" ] && [ -z "''${GITHUB_TOKEN:-}" ]; then
         token="$(github-app-token token --optional --config-dir ${lib.escapeShellArg cfg.githubApp.configDir})" || true
         if [ -n "$token" ]; then
@@ -314,8 +321,8 @@ let
           esac
         done
         if [ "$has_repo_arg" -eq 0 ] && ! [ -e .git ]; then
-          if jj_root="$(jj --no-pager root 2>/dev/null)" && [ ! -e "$jj_root/.git" ]; then
-            origin_url="$(jj --no-pager git remote list 2>/dev/null | awk '$1 == "origin" { print $2; exit }')"
+          if jj_root="$(jj --no-pager --ignore-working-copy root 2>/dev/null)" && [ ! -e "$jj_root/.git" ]; then
+            origin_url="$(jj --no-pager --ignore-working-copy git remote list 2>/dev/null | awk '$1 == "origin" { print $2; exit }')"
             case "$origin_url" in
               https://github.com/*)
                 repo_slug="''${origin_url#https://github.com/}"
@@ -336,6 +343,117 @@ let
         fi
       fi
       exec ${lib.getExe pkgs.gh} "$@"
+    '';
+  };
+
+  hydraPrStatus = pkgs.writeShellApplication {
+    name = "hydra-pr-status";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.curl
+      ghWrapped
+      pkgs.gnugrep
+      pkgs.jq
+    ];
+    text = ''
+      tail_lines=40
+      project=""
+      prs=()
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --tail)
+            shift
+            tail_lines="''${1:?missing value for --tail}"
+            ;;
+          --project)
+            shift
+            project="''${1:?missing value for --project}"
+            ;;
+          -h|--help)
+            echo "Usage: hydra-pr-status [--project <hydra-project>] [--tail <lines>] <pr-number> [pr-number ...]"
+            exit 0
+            ;;
+          *)
+            prs+=("$1")
+            ;;
+        esac
+        shift
+      done
+
+      if [ "''${#prs[@]}" -eq 0 ]; then
+        echo "Usage: hydra-pr-status [--project <hydra-project>] [--tail <lines>] <pr-number> [pr-number ...]" >&2
+        exit 2
+      fi
+
+      hydra_url="''${HYDRA_READONLY_URL:-${
+        if cfg.observability.hydraUrl != null then cfg.observability.hydraUrl else ""
+      }}"
+      if [ -z "$hydra_url" ]; then
+        echo "HYDRA_READONLY_URL is not set" >&2
+        exit 1
+      fi
+
+      if [ -z "$project" ]; then
+        project="$(gh repo view --json name -q .name 2>/dev/null || echo nix-config)"
+      fi
+
+      overall_rc=0
+      first=1
+      for pr in "''${prs[@]}"; do
+        if [ "$first" -eq 0 ]; then
+          echo ""
+        fi
+        first=0
+
+        pr_json="$(gh pr view "$pr" --json number,title,headRefName,headRefOid,statusCheckRollup)"
+        head_ref="$(jq -r '.headRefName' <<<"$pr_json")"
+        head_sha="$(jq -r '.headRefOid[0:10]' <<<"$pr_json")"
+        title="$(jq -r '.title' <<<"$pr_json")"
+        echo "PR #$pr ($head_ref @ $head_sha): $title"
+
+        hydra_checks="$(jq '[.statusCheckRollup[]? | select((.context // "") | startswith("ci/hydra:"))]' <<<"$pr_json")"
+        total="$(jq 'length' <<<"$hydra_checks")"
+        success="$(jq '[.[] | select(.state == "SUCCESS")] | length' <<<"$hydra_checks")"
+        pending="$(jq '[.[] | select(.state == "PENDING" or .state == "EXPECTED")] | length' <<<"$hydra_checks")"
+        failed="$(jq '[.[] | select(.state != "SUCCESS" and .state != "PENDING" and .state != "EXPECTED")] | length' <<<"$hydra_checks")"
+        req_state="$(jq -r '[.[] | select(.context == "ci/hydra:required")][0].state // "MISSING"' <<<"$hydra_checks")"
+        req_url="$(jq -r '[.[] | select(.context == "ci/hydra:required")][0].targetUrl // ""' <<<"$hydra_checks")"
+        echo "Hydra checks: $success/$total passed, $pending pending, $failed failed (ci/hydra:required=$req_state)"
+
+        has_eval_err=0
+        if [ "$total" -eq 0 ] || [ "$req_state" = "MISSING" ] || [ "$failed" -gt 0 ]; then
+          eval_err="$(curl -fsSL "$hydra_url/jobset/$project/pr-$pr/errors" 2>/dev/null || true)"
+          if [ -n "$eval_err" ] && ! grep -q "No evaluation errors" <<<"$eval_err"; then
+            has_eval_err=1
+            echo "--- Hydra jobset $project/pr-$pr errors ---"
+            printf '%s\n' "$eval_err" | tail -n "$tail_lines"
+          fi
+        fi
+
+        if [ "$failed" -gt 0 ]; then
+          while IFS=$'\t' read -r ctx state url; do
+            build_id="''${url##*/build/}"
+            build_id="''${build_id%%/*}"
+            echo ""
+            echo "=== FAILED: $ctx ($state, build #$build_id) ==="
+            if [ "$ctx" = "ci/hydra:required" ] && [ -n "$build_id" ]; then
+              curl -fsSL -H "Accept: application/json" "$hydra_url/build/$build_id/constituents" 2>/dev/null \
+                | jq -r '.[] | select(.buildstatus != 0) | "  constituent #\(.id) \(.job): buildstatus=\(.buildstatus)"' || true
+            elif [ -n "$build_id" ]; then
+              curl -fsSL "$hydra_url/build/$build_id/log/raw" 2>/dev/null | tail -n "$tail_lines" || true
+            fi
+          done < <(jq -r '.[] | select(.state != "SUCCESS" and .state != "PENDING" and .state != "EXPECTED") | [.context, .state, (.targetUrl // "")] | @tsv' <<<"$hydra_checks")
+          overall_rc=1
+        elif [ "$has_eval_err" -eq 1 ]; then
+          overall_rc=1
+        elif [ "$req_state" = "SUCCESS" ]; then
+          [ -n "$req_url" ] && echo "Required build: $req_url"
+        elif [ "$overall_rc" -eq 0 ]; then
+          overall_rc=2
+        fi
+      done
+
+      exit "$overall_rc"
     '';
   };
 
@@ -379,12 +497,8 @@ let
     }
   );
 
-  sandboxEnvironmentRuleFile = pkgs.writeText "sandbox-environment.md" (
+  sandboxEnvironmentRuleFile = pkgs.writeText "AGENTS.md" (
     ''
-      ---
-      trigger: always_on
-      ---
-
       # Antigravity Sandbox Environment
 
       - **Host & permissions:** `x86_64-linux` NixOS MicroVM (`${cfg.vmName}`). `sudo` is disabled; network access is restricted to allowlisted targets.
@@ -393,17 +507,18 @@ let
       - **Nix:** Talks to the host `nix-daemon` over vsock (`NIX_REMOTE=daemon`). Configured with `allow-import-from-derivation = false` (matching Hydra), `sandbox = true`, `warn-dirty = false`, and `experimental-features = nix-command flakes`. Always pass `--no-link` to `nix build` inside worktrees to avoid `result` symlinks.
     ''
     + ''
-      - **Workspace layout (`/var/lib/antigravity/home/workspace`):** Contains canonical `jj` checkouts (`nix-config`, `esphome-configs`) and pooled worktrees under `.worktrees/<repo>/slot-N`.
-      - **Rust & direnv:** `CARGO_TARGET_DIR` is shared at `/var/lib/antigravity/home/.cache/cargo-target`. `direnv`/`nix-direnv` auto-loads on `cd` inside `/var/lib/antigravity/home/workspace` and `.worktrees/*`.
-      - **Pre-installed tools:** `agy-ws`, `jj`, `git`, ${
+      - **Workspace layout (`/var/lib/antigravity/home/workspace`):** Contains canonical `jj` checkouts (`nix-config`, `esphome-configs`) and pooled worktrees under `.worktrees/<repo>/slot-N`. Use `agy-ws run <repo> -- <cmd...>` or `agy-ws path <repo>` to act inside your leased slot without repeating worktree paths; subagents automatically inherit their ancestor conversation's active lease. Untracked repo-local files (such as `esphome-configs/secrets.yaml`) are symlinked into claimed slots via `.worktreeinclude` and `~/.config/agy-ws/includes.json`.
+      - **Rust, ESPHome & direnv:** `CARGO_TARGET_DIR` is shared at `/var/lib/antigravity/home/.cache/cargo-target`; ESPHome/PlatformIO caches are shared at `~/.cache/esphome` and `~/.cache/platformio`. Baseline Rust tools (`rustc`, `cargo`, `clippy`, `rustfmt`, `gcc`, `mold`, `cargo-nextest`, `cargo-sweep`, `sccache`) are pre-installed. `direnv`/`nix-direnv` is pre-whitelisted for explicit `direnv exec <dir> <cmd>` (for crate-specific devShells like `ha-monitor`, `www-sebastianrasor-com`, or `esphome-configs`) rather than auto-loading on `cd`.
+      - **Pre-installed tools:** `agy-ws`, `rust-docs`, `jj`, `git`, ${
         if cfg.githubApp.enable then
           "`gh` (pre-wrapped with `github-app-token` scoped to `${cfg.githubApp.branchPrefix}*` branches), `gh-stack`, "
+          + lib.optionalString (cfg.observability.hydraUrl != null) "`hydra-pr-status`, "
         else
           ""
-      }`nixfmt`, `statix`, `deadnix`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `binutils`.
-      - **Customization ownership:** `~/.gemini/config/hooks.json`, `~/.gemini/antigravity-cli/settings.json`,${
+      }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-sweep`, `sccache`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
+      - **Customization ownership:** `~/.gemini/config/hooks.json`,${
         lib.optionalString (cfg.mcpServers != { }) " `~/.gemini/config/mcp_config.json`,"
-      } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/rust-guidelines`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, and this file are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. ${
+      } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/rust-guidelines`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
         if cfg.mcpServers == { } then
           "`~/.gemini/config/mcp_config.json` and `~/.gemini/config/config.json` are local runtime state."
         else
@@ -429,13 +544,13 @@ let
 
     When proposing changes in a GitHub repository from this sandbox:
     - If your project root is `/var/lib/antigravity/home/workspace`, never edit or run mutating `jj` commands inside the shared canonical checkout (`/var/lib/antigravity/home/workspace/<repo>`). For read-only `jj` inspection in a canonical checkout, always pass `--ignore-working-copy` (bare `jj` commands snapshot `@`).
-    - Before editing a `jj` repository, claim an isolated pooled workspace with `agy-ws claim <repo>` (`--conv` defaults to `$ANTIGRAVITY_CONVERSATION_ID`). `agy-ws claim` automatically fetches `origin`, syncs the canonical checkout, and parks `@` cleanly atop `main@origin` — no immediate follow-up `jj git fetch` is needed.
+    - Before editing a `jj` repository, claim an isolated pooled workspace with `agy-ws claim <repo>` (`--conv` defaults to `$ANTIGRAVITY_CONVERSATION_ID`). `agy-ws claim` automatically fetches `origin`, syncs the canonical checkout, symlinks configured untracked files (e.g., `esphome-configs/secrets.yaml`), and parks `@` cleanly atop `main@origin` — no immediate follow-up `jj git fetch` is needed. Use `agy-ws run <repo> -- <cmd...>` or `agy-ws path <repo>` to run commands inside your leased slot without repeating the full path; subagents automatically inherit their ancestor conversation's active lease.
     - Each claimed slot (`.worktrees/<repo>/slot-N`) is a real colocated `git` worktree (`.git` file pointing into `<repo>/.git/worktrees/slot-N`), so `git rev-parse --show-toplevel`, `nix run`, `nix eval`, and `nix build` inside the slot all resolve to the claimed slot rather than the canonical checkout. When evaluating or building newly added uncommitted files in a linked worktree before `jj` syncs the git worktree index, use `path:.#...` (do not run mutating `git add`).
     - Tracking `${cfg.githubApp.branchPrefix}*` bookmarks lets `jj git fetch --remote origin` automatically delete merged local bookmarks once GitHub deletes the remote branches; forget any remaining stale local `${cfg.githubApp.branchPrefix}*` bookmarks whose PRs are already merged or closed.
     - Keep every pull request strictly **1 commit** with a bookmark prefixed with `${cfg.githubApp.branchPrefix}`:
       - **Single logical change:** create 1 commit atop `main@origin` on `${cfg.githubApp.branchPrefix}<short-topic>`, push it with `jj --no-pager git push --remote origin --bookmark <bookmark>`, and open a PR with `gh pr create --base main --head <bookmark> --title "..." --body "..."`.
       - **Multi-step change or multi-PR batch:** stack single-commit bookmarks `${cfg.githubApp.branchPrefix}<step-1>`, `${cfg.githubApp.branchPrefix}<step-2>`, etc., push them together with `jj --no-pager git push --remote origin --bookmark <step-1> --bookmark <step-2> ...`, and open stacked PRs where the bottom PR targets `--base main` and each upper PR targets `--base ${cfg.githubApp.branchPrefix}<previous>`. Then register the ordered PR numbers (bottom-to-top) as a native GitHub Stack via `gh stack link <bottom-pr> <next-pr> ... <top-pr>` (fallback if `gh stack` is unavailable: `jq -n --argjson prs '[<bottom>, ..., <top>]' '{pull_requests: $prs}' | gh api --method POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2026-03-10" repos/<owner>/<repo>/stacks --input -`). Never run local branch-mutating `gh stack` commands (`init`, `add`, `rebase`, `modify`, `sync`) because `jj` owns version control, and never use GitHub's server-side "Rebase stack" button — commits rebased on GitHub lack the user's YubiKey SSH signature required by `hydra-auto-merge`.
-    - Poll Hydra CI with `gh pr checks <PR#>` or `gh api repos/<owner>/<repo>/commits/<sha>/status` until `ci/hydra:required` finishes on every layer (use `schedule` timers rather than shell `sleep`; Hydra polls PR jobsets every 60s, and failure logs are reachable read-only via `$HYDRA_READONLY_URL` per `deploy-and-hydra-logs.md`). If any check fails, fix it in the owning commit, let `jj` rebase any upper commits in the stack, push the updated `${cfg.githubApp.branchPrefix}` bookmark(s), and re-check until green.
+    - Poll Hydra CI with `hydra-pr-status <PR#> [PR# ...]` (or `gh pr checks <PR#>` / `gh api repos/<owner>/<repo>/commits/<sha>/status`) until `ci/hydra:required` finishes on every layer (use `schedule` timers rather than shell `sleep`; Hydra polls PR jobsets every 60s, and failure logs are reachable read-only via `$HYDRA_READONLY_URL` per `deploy-and-hydra-logs.md`). If any check fails, fix it in the owning commit, let `jj` rebase any upper commits in the stack, push the updated `${cfg.githubApp.branchPrefix}` bookmark(s), and re-check until green.
     - Never push to `main` and never merge pull requests — leave the green, single-commit PR (or stack) ready for the user to review and sign with their YubiKey.
     - Once the `${cfg.githubApp.branchPrefix}*` bookmark(s) are pushed, PR(s) are open, and CI is green, park `@` on `main@origin` (`jj --no-pager new main@origin`) and run `agy-ws release <repo>`. (`agy-ws release` refuses dirty/unparked slots and cleans stray `result` symlinks; parking on `main@origin` ensures the next fetch cleanly deletes merged `${cfg.githubApp.branchPrefix}*` bookmarks and abandons superseded unsigned commits.)
   '';
@@ -1196,6 +1311,20 @@ in
                 };
               };
 
+              antigravity-settings-sync = {
+                description = "Reconcile mandatory Antigravity CLI settings keys";
+                wantedBy = [ "multi-user.target" ];
+                after = [ "systemd-tmpfiles-setup.service" ];
+                before = [ "systemd-user-sessions.service" ];
+                unitConfig.RequiresMountsFor = [ "/var/lib/antigravity" ];
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = "antigravity";
+                  Group = "antigravity";
+                  ExecStart = lib.getExe syncAntigravitySettingsScript;
+                };
+              };
+
               agy-ws-prune = {
                 description = "Prune excess clean unleased agy-ws workspace slots";
                 unitConfig.RequiresMountsFor = [ "/var/lib/antigravity" ];
@@ -1292,14 +1421,36 @@ in
               };
             };
 
+            user.services.antigravity-cli-daemon = {
+              description = "Antigravity remote-control daemon";
+              after = [ "network.target" ];
+              wantedBy = [ "default.target" ];
+              unitConfig = {
+                StartLimitIntervalSec = 0;
+                ConditionPathExists = "/var/lib/antigravity/home/.gemini/antigravity-cli/antigravity-oauth-token";
+              };
+              serviceConfig = {
+                Type = "simple";
+                ExecStartPre = lib.getExe syncAntigravitySettingsScript;
+                ExecStart = "${lib.getExe' pkgs.antigravity-cli "agy"} remote-control serve";
+                Restart = "on-failure";
+                RestartSec = "10s";
+                RestartPreventExitStatus = 3;
+                TimeoutStopSec = "30s";
+              };
+            };
+
             tmpfiles.rules = [
               "d /var/lib/antigravity/ssh 0700 root root -"
               "d /var/lib/antigravity/home 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/workspace 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/.cache 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.cache/cargo-target 0750 antigravity antigravity 5d"
+              "d /var/lib/antigravity/home/.cache/esphome 0750 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.cache/platformio 0750 antigravity antigravity -"
               "e /var/lib/antigravity/home/.gemini/antigravity-cli/brain/*/scratch - - - 7d"
               "d /var/lib/antigravity/home/.config 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.config/agy-ws 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.config/jj 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini/antigravity-cli 0700 antigravity antigravity -"
@@ -1309,12 +1460,13 @@ in
               "d /var/lib/antigravity/home/.gemini/config/plugins 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/.local 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.local/share 0755 antigravity antigravity -"
-              "d /var/lib/antigravity/home/workspace/.agents 0750 antigravity antigravity -"
-              "d /var/lib/antigravity/home/workspace/.agents/rules 0750 antigravity antigravity -"
+              "r /var/lib/antigravity/home/workspace/.agents/rules/sandbox-environment.md - - - -"
+              "r /var/lib/antigravity/home/.config/systemd/user/antigravity-cli-daemon.service - - - -"
+              "r /var/lib/antigravity/home/.config/systemd/user/default.target.wants/antigravity-cli-daemon.service - - - -"
+              "L+ /var/lib/antigravity/home/.config/agy-ws/includes.json - - - - ${agyWsIncludesFile}"
               "L+ /var/lib/antigravity/home/.config/jj/config.toml - - - - ${jjConfigFile}"
-              "L+ /var/lib/antigravity/home/.gemini/antigravity-cli/settings.json - - - - ${antigravitySettingsFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/hooks.json - - - - ${hooksConfigFile}"
-              "L+ /var/lib/antigravity/home/workspace/.agents/rules/sandbox-environment.md - - - - ${sandboxEnvironmentRuleFile}"
+              "L+ /var/lib/antigravity/home/workspace/AGENTS.md - - - - ${sandboxEnvironmentRuleFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/home-assistant.md - - - - ${pkgs.antigravity-customizations}/rules/home-assistant.md"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/nix-config.md - - - - ${nixConfigRuleFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/rust-guidelines.md - - - - ${pkgs.antigravity-customizations}/rules/rust-guidelines.md"
@@ -1346,12 +1498,11 @@ in
               "d ${haMonitorDir}/data/transcripts 0750 antigravity antigravity -"
               "d ${haMonitorDir}/secrets 0700 antigravity antigravity -"
               "d ${haMonitorWorkspace} 0750 antigravity antigravity -"
-              "d ${haMonitorWorkspace}/.agents 0750 antigravity antigravity -"
-              "d ${haMonitorWorkspace}/.agents/rules 0750 antigravity antigravity -"
               "r ${haMonitorWorkspace}/.agents/hooks.json - - - -"
+              "r ${haMonitorWorkspace}/.agents/rules/ha-watchdog.md - - - -"
               "L+ ${haMonitorWorkspace}/monitor-settings.json - - - - ${haMonitorSettingsFile}"
               "L+ ${haMonitorWorkspace}/verdict-schema.json - - - - ${haMonitorVerdictSchemaFile}"
-              "L+ ${haMonitorWorkspace}/.agents/rules/ha-watchdog.md - - - - ${haMonitorRuleFile}"
+              "L+ ${haMonitorWorkspace}/AGENTS.md - - - - ${haMonitorRuleFile}"
               "C ${haMonitorWorkspace}/home-baseline.md 0640 antigravity antigravity - ${haMonitorSeedBaselineFile}"
             ]
             ++ lib.optionals (cfg.haMonitor.enable && cfg.haMonitor.rules != { }) [
@@ -1439,6 +1590,9 @@ in
           environment = {
             sessionVariables = {
               CARGO_TARGET_DIR = "/var/lib/antigravity/home/.cache/cargo-target";
+              ESPHOME_DATA_DIR = "/var/lib/antigravity/home/.cache/esphome";
+              NO_COLOR = "1";
+              PLATFORMIO_CORE_DIR = "/var/lib/antigravity/home/.cache/platformio";
             }
             // lib.optionalAttrs (cfg.observability.deployLogsUrl != null) {
               DEPLOY_LOGS_URL = cfg.observability.deployLogsUrl;
@@ -1450,7 +1604,6 @@ in
               GH_STACK_NO_UPDATE_NOTIFIER = "1";
             }
             // lib.optionalAttrs cfg.nix.enable {
-              BASH_ENV = "${direnvBashEnvFile}";
               DIRENV_CONFIG = "/etc/direnv";
               NIX_REMOTE = "daemon";
             };
@@ -1462,15 +1615,29 @@ in
                 antigravity-cli
                 antigravity-customizations
                 binutils
+                cargo
+                cargo-nextest
+                cargo-sweep
+                clippy
                 curl
                 deadnix
                 fd
+                file
+                gcc
                 git
                 jq
                 jujutsu
+                lsof
+                mold
+                nix-diff
+                nix-eval-jobs
                 nixfmt
+                nvd
                 python3
                 ripgrep
+                rustc
+                rustfmt
+                sccache
                 shellcheck
                 shfmt
                 sqlite
@@ -1484,6 +1651,7 @@ in
                 pkgs.gh-stack
                 pkgs.github-app-token
               ]
+              ++ lib.optional (cfg.githubApp.enable && cfg.observability.hydraUrl != null) hydraPrStatus
               ++ lib.optional cfg.haMonitor.enable pkgs.ha-monitor
               ++ cfg.extraPackages;
           };
