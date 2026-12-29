@@ -375,6 +375,11 @@ let
     assert guestCfg.systemd.timers ? cargo-sweep;
     assert guestCfg.systemd.timers ? agy-conversations-clean;
     assert guestCfg.systemd.user.services ? antigravity-cli-daemon;
+    assert guestCfg.systemd.user.services.antigravity-cli-daemon.enableDefaultPath == false;
+    assert
+      !(lib.hasInfix ''Environment="PATH=''
+        guestCfg.systemd.user.units."antigravity-cli-daemon.service".text
+      );
     assert vars.CARGO_INCREMENTAL == "0";
     assert vars.SCCACHE_CACHE_SIZE == "6G";
     assert vars.SCCACHE_DIR == "/var/lib/antigravity/home/.cache/sccache";

@@ -1473,6 +1473,9 @@ in
 
             user.services.antigravity-cli-daemon = {
               description = "Antigravity remote-control daemon";
+              # Preserve systemd --user's PAM PATH (/run/wrappers/bin:...:/run/current-system/sw/bin)
+              # so agy hooks (sh -c ...) and tools work instead of being restricted to systemd.defaultPath.
+              enableDefaultPath = false;
               after = [ "network.target" ];
               wantedBy = [ "default.target" ];
               unitConfig = {
