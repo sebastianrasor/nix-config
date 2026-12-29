@@ -79,6 +79,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
     install -Dm644 rules/home-assistant.md "$out/rules/home-assistant.md"
     install -Dm644 rules/rust-guidelines.md "$out/rules/rust-guidelines.md"
+    install -Dm644 rules/fish-shell.md "$out/rules/fish-shell.md"
 
     install -Dm644 skills/rust-guidelines/SKILL.md "$out/skills/rust-guidelines/SKILL.md"
     install -Dm755 skills/rust-guidelines/scripts/rust-docs "$out/skills/rust-guidelines/scripts/rust-docs"

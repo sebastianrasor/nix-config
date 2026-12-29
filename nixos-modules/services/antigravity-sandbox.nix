@@ -709,7 +709,7 @@ let
       }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-clean-all`, `sccache`, `dix`, `nix-config-dix-diff`, `agy-conversation-annotation`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
       - **Customization ownership:** `~/.gemini/config/hooks.json`,${
         lib.optionalString (cfg.mcpServers != { }) " `~/.gemini/config/mcp_config.json`,"
-      } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/{rust-guidelines,nix-config-update}`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, `~/.cargo/config.toml`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
+      } `~/.gemini/config/rules/{fish-shell.md,home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/{rust-guidelines,nix-config-update}`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, `~/.cargo/config.toml`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
         if cfg.mcpServers == { } then
           "`~/.gemini/config/mcp_config.json` and `~/.gemini/config/config.json` are local runtime state."
         else
@@ -1802,6 +1802,7 @@ in
               "L+ /var/lib/antigravity/home/.gemini/config/rules/home-assistant.md - - - - ${pkgs.antigravity-customizations}/rules/home-assistant.md"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/nix-config.md - - - - ${nixConfigRuleFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/rules/rust-guidelines.md - - - - ${pkgs.antigravity-customizations}/rules/rust-guidelines.md"
+              "L+ /var/lib/antigravity/home/.gemini/config/rules/fish-shell.md - - - - ${pkgs.antigravity-customizations}/rules/fish-shell.md"
               "L+ /var/lib/antigravity/home/.gemini/config/skills/rust-guidelines - - - - ${pkgs.antigravity-customizations}/skills/rust-guidelines"
               "L+ /var/lib/antigravity/home/.gemini/config/skills/nix-config-update - - - - ${pkgs.antigravity-customizations}/skills/nix-config-update"
               "L+ /var/lib/antigravity/home/.gemini/config/plugins/egm - - - - ${pkgs.antigravity-customizations}/plugins/egm"

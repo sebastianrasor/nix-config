@@ -413,6 +413,7 @@ let
     assert carbonCfg.sebastianrasor.antigravity-sandbox.stateVolumeSize == 65536;
     assert carbonCfg.sebastianrasor.antigravity-sandbox.autoUpdate.timeoutSeconds == 10800;
     assert hasRulePrefix "L+ /var/lib/antigravity/home/workspace/AGENTS.md";
+    assert hasRulePrefix "L+ /var/lib/antigravity/home/.gemini/config/rules/fish-shell.md";
     assert hasRulePrefix "L+ /var/lib/antigravity/home/ha-monitor/workspace/AGENTS.md";
     assert hasRulePrefix "L+ /var/lib/antigravity/home/.cargo/config.toml";
     assert hasRulePrefix "L+ /var/lib/antigravity/home/.config/agy-ws/includes.json";
