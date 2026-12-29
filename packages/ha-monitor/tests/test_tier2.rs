@@ -292,6 +292,109 @@ async fn run_baseline_review_resumes_falls_back_and_uses_workspace_baseline_path
 }
 
 #[tokio::test]
+async fn post_audit_followup_runs_in_followup_workspace_and_resumes() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls_clone = Arc::clone(&calls);
+    let runner = FnRunner(move |cmd: &[String], cwd: &Path, _timeout: Duration| {
+        calls_clone
+            .lock()
+            .unwrap()
+            .push((cmd.to_vec(), cwd.to_path_buf()));
+        if cmd.iter().any(|a| a == "--resume") {
+            return Ok(CommandOutput {
+                returncode: 1,
+                stdout: String::new(),
+                stderr: "unknown conversation".to_owned(),
+            });
+        }
+        Ok(CommandOutput {
+            returncode: 0,
+            stdout: json!({
+                "status": "SUCCESS",
+                "conversation_id": "rolling-audit-42",
+                "response": "1. Mini fridge at 0W.",
+            })
+            .to_string(),
+            stderr: String::new(),
+        })
+    });
+
+    let tmp = tempdir().unwrap();
+    let followup_dir = tmp.path().join("interactive-workspace");
+    let inv = make_inv(tmp.path(), runner).with_followup_workspace_dir(&followup_dir);
+    let verdict = ha_monitor::tier2::Tier2Verdict {
+        alert: true,
+        severity: Severity::Warning,
+        fingerprint: "deep_audit_test".to_owned(),
+        title: "Deep Audit: Mini Fridge 0W".to_owned(),
+        summary: "Mini fridge at 0W for 22h.".to_owned(),
+        message: "1. **Mini Fridge** drawing 0W while plug is on.".to_owned(),
+        evidence: vec!["sensor.bedroom_2_mini_fridge_plug_power=0.0".to_owned()],
+        suggested_baseline_note: String::new(),
+        proposed_actions: vec![],
+        raw_status: "SUCCESS".to_owned(),
+        conversation_id: "raw-readonly-audit".to_owned(),
+    };
+
+    let (conv_id, response) = inv
+        .post_audit_followup(&verdict, Some("stale-audit-id"), "gemini-4-neon-low")
+        .await
+        .unwrap();
+    assert_eq!(conv_id, "rolling-audit-42");
+    assert_eq!(response, "1. Mini fridge at 0W.");
+
+    let calls_guard = calls.lock().unwrap();
+    assert_eq!(calls_guard.len(), 2);
+    assert_eq!(calls_guard[0].1, followup_dir);
+    assert_eq!(calls_guard[1].1, followup_dir);
+    assert!(calls_guard[0].0.iter().any(|a| a == "--resume"));
+    assert!(calls_guard[0].0.iter().any(|a| a == "stale-audit-id"));
+    assert!(!calls_guard[1].0.iter().any(|a| a == "--resume"));
+    assert!(calls_guard[1].0.iter().any(|a| a == "--settings"));
+    let p_idx = calls_guard[1].0.iter().position(|a| a == "-p").unwrap();
+    let prompt = &calls_guard[1].0[p_idx + 1];
+    assert!(prompt.contains("HA Deep Audit"));
+    assert!(prompt.contains("Do NOT call any tools"));
+    assert!(prompt.contains(&followup_dir.display().to_string()));
+    assert!(prompt.contains(&tmp.path().join("home-baseline.md").display().to_string()));
+    assert!(prompt.contains("sensor.bedroom_2_mini_fridge_plug_power=0.0"));
+    drop(calls_guard);
+}
+
+#[test]
+fn config_parses_followup_workspace_dir_and_home_default() {
+    let default_env = HashMap::from([
+        (
+            "HA_BASE_URL".to_owned(),
+            "https://ha.example.invalid".to_owned(),
+        ),
+        ("HOME".to_owned(), "/var/lib/antigravity/home".to_owned()),
+    ]);
+    let cfg = MonitorConfig::from_env_map(&default_env).unwrap();
+    assert_eq!(
+        cfg.followup_workspace_dir(),
+        std::path::PathBuf::from("/var/lib/antigravity/home/workspace")
+    );
+
+    let explicit_env = HashMap::from([
+        (
+            "HA_BASE_URL".to_owned(),
+            "https://ha.example.invalid".to_owned(),
+        ),
+        ("HOME".to_owned(), "/var/lib/antigravity/home".to_owned()),
+        (
+            "FOLLOWUP_WORKSPACE_DIR".to_owned(),
+            "/srv/custom-workspace".to_owned(),
+        ),
+    ]);
+    let cfg2 = MonitorConfig::from_env_map(&explicit_env).unwrap();
+    assert_eq!(
+        cfg2.followup_workspace_dir(),
+        std::path::PathBuf::from("/srv/custom-workspace")
+    );
+}
+
+#[tokio::test]
 async fn archive_and_clean_conversation_copies_prunes_and_cleans() {
     let cleaned_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let cmds_clone = Arc::clone(&cleaned_cmds);

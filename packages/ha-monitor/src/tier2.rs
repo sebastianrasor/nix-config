@@ -26,8 +26,8 @@ use crate::filter::SemanticEvent;
 use crate::ops::LiveAuditContext;
 use crate::tier1::{Tier1Verdict, extract_json_object, format_episode};
 use crate::{
-    Severity, format_bullets, format_str_list, json_scalar_to_str, truncate_chars,
-    truncate_utf8_bytes, write_atomic,
+    Severity, format_bullets, format_local_time, format_str_list, json_scalar_to_str,
+    truncate_chars, truncate_utf8_bytes, write_atomic,
 };
 
 pub const READONLY_MCP_TOOLS: &[&str] = &[
@@ -260,6 +260,13 @@ pub trait Tier2Runner: Send + Sync {
         &self,
         baseline_text: &str,
         suggested_notes: &[String],
+        conversation_id: Option<&str>,
+        model: &str,
+    ) -> impl Future<Output = Result<(String, String), Tier2Error>> + Send;
+
+    fn post_audit_followup(
+        &self,
+        verdict: &Tier2Verdict,
         conversation_id: Option<&str>,
         model: &str,
     ) -> impl Future<Output = Result<(String, String), Tier2Error>> + Send;
@@ -678,6 +685,7 @@ pub struct Tier2Investigator<R = ProcessRunner> {
     agy_bin: PathBuf,
     agy_project: Option<String>,
     workspace_dir: PathBuf,
+    followup_workspace_dir: PathBuf,
     settings_file: PathBuf,
     schema_file: PathBuf,
     tier2_model: String,
@@ -695,10 +703,12 @@ impl Tier2Investigator<ProcessRunner> {
         settings_file: impl Into<PathBuf>,
         schema_file: impl Into<PathBuf>,
     ) -> Self {
+        let workspace_dir = workspace_dir.into();
         Self {
             agy_bin: agy_bin.into(),
             agy_project: None,
-            workspace_dir: workspace_dir.into(),
+            followup_workspace_dir: workspace_dir.clone(),
+            workspace_dir,
             settings_file: settings_file.into(),
             schema_file: schema_file.into(),
             tier2_model: "gemini-4-neon-medium".to_owned(),
@@ -717,6 +727,7 @@ impl Tier2Investigator<ProcessRunner> {
             config.monitor_settings_file(),
             config.verdict_schema_file(),
         )
+        .with_followup_workspace_dir(config.followup_workspace_dir())
         .with_models(&config.tier2_model, &config.audit_model)
         .with_timeouts(config.tier2_timeout, config.audit_timeout);
         if let Some(project) = &config.agy_project {
@@ -727,6 +738,12 @@ impl Tier2Investigator<ProcessRunner> {
 }
 
 impl<R> Tier2Investigator<R> {
+    #[must_use]
+    pub fn with_followup_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.followup_workspace_dir = dir.into();
+        self
+    }
+
     #[must_use]
     pub fn with_project(mut self, project: impl Into<String>) -> Self {
         let trimmed = project.into().trim().to_owned();
@@ -758,6 +775,7 @@ impl<R> Tier2Investigator<R> {
             agy_bin: self.agy_bin,
             agy_project: self.agy_project,
             workspace_dir: self.workspace_dir,
+            followup_workspace_dir: self.followup_workspace_dir,
             settings_file: self.settings_file,
             schema_file: self.schema_file,
             tier2_model: self.tier2_model,
@@ -914,7 +932,7 @@ Only call strictly read-only ha-mcp tools (ha_get_*, ha_list_*, ha_search, ha_ev
 Look for slow-burn anomalies, repeating integration errors, sensor drift/flatlines, \
 unusual energy creep, or automation gaps that haven't been automated yet.\n\
 In user-facing title, summary, and message text, refer to power circuits and devices by their human-recognizable alias or load name from home-baseline.md / the entity registry (e.g., 'Kitchen GFCI / Peninsula circuit' instead of bare 'CT Clamp 3').\n\
-Set `summary` to a concise plain-text mobile push preview (<=280 chars, no Markdown like `**` or backticks; short headline bullets work well; empty when alert=false), and put the full Markdown audit report in `message` (rendered in Home Assistant's persistent notification panel).\n\
+Set `summary` to a concise plain-text preview (<=280 chars, no Markdown like `**` or backticks; empty when alert=false), and put the full Markdown audit report in `message` (posted to the rolling `HA Deep Audit` follow-up conversation).\n\
 Set alert=true (severity='info' for digest/recommendations, 'warning' for real issues needing attention) \
 only if there is something actionable to surface. Include `proposed_actions` (max 2, safe-direction \
 services only: {safe_services}) only if immediately helpful, else [].\n\n\
@@ -985,14 +1003,83 @@ Your job:\n\
             );
         }
         let prompt = format!("{header}{clamped_baseline}{notes_section}");
-        let safe_prompt = clamp_prompt_with_warn(&prompt);
+        self.run_rolling_conversation(
+            &self.workspace_dir,
+            &prompt,
+            conversation_id,
+            model,
+            "baseline review",
+        )
+        .await
+    }
 
+    /// Post an actionable deep audit report into the rolling write-capable follow-up conversation.
+    ///
+    /// Runs in `followup_workspace_dir` (e.g. `/var/lib/antigravity/home/workspace`) while passing
+    /// session-only `--settings` (`monitor-settings.json`, never saved) so the automated handoff
+    /// turn cannot mutate anything, whereas subsequent interactive replies have full workspace and
+    /// `ha-mcp` access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Tier2Error`] on subprocess, timeout, or output parsing failure.
+    pub async fn post_audit_followup(
+        &self,
+        verdict: &Tier2Verdict,
+        conversation_id: Option<&str>,
+        model: &str,
+    ) -> Result<(String, String), Tier2Error> {
+        let baseline_path = self.workspace_dir.join("home-baseline.md");
+        let stamp = format_local_time(Utc::now(), "%Y-%m-%d %H:%M");
+        let prompt = format!(
+            "Automated Home Assistant deep audit handoff ({stamp}) into the rolling `HA Deep Audit` \
+follow-up thread. Do NOT call any tools or edit any files during this automated pass.\n\
+When the user replies interactively, this conversation runs in `{}` with full `ha-mcp` and \
+repository access (and the watchdog baseline file lives at `{}`).\n\
+Present a concise numbered summary of the actionable findings below (noting anything resolved or \
+still open if relevant from earlier turns in this thread) and invite the user to reply with which \
+items to investigate, fix, add to `home-baseline.md`, or ignore.\n\n\
+## Audit Verdict\n\
+- Severity: {}\n\
+- Fingerprint: `{}`\n\
+- Title: {}\n\n\
+## Full Report\n\
+{}\n\n\
+## Evidence\n\
+{}\n",
+            self.followup_workspace_dir.display(),
+            baseline_path.display(),
+            verdict.severity,
+            verdict.fingerprint,
+            verdict.title,
+            verdict.message,
+            format_bullets(&verdict.evidence),
+        );
+        self.run_rolling_conversation(
+            &self.followup_workspace_dir,
+            &prompt,
+            conversation_id,
+            model,
+            "audit follow-up",
+        )
+        .await
+    }
+
+    async fn run_rolling_conversation(
+        &self,
+        cwd: &Path,
+        prompt: &str,
+        conversation_id: Option<&str>,
+        model: &str,
+        label: &str,
+    ) -> Result<(String, String), Tier2Error> {
+        let safe_prompt = clamp_prompt_with_warn(prompt);
         let valid_resume_id = conversation_id.filter(|id| {
             let valid = is_valid_conversation_id(id);
             if !valid {
                 warn!(
                     conversation_id = id,
-                    "Ignoring invalid curator conversation_id; starting fresh"
+                    label, "Ignoring invalid rolling conversation_id; starting fresh"
                 );
             }
             valid
@@ -1003,32 +1090,26 @@ Your job:\n\
             cmd.extend(["--resume".to_owned(), id.to_owned()]);
         }
         let exec_timeout = self.timeout + Duration::from_secs(30);
-        let mut result = self
-            .runner
-            .run(&cmd, &self.workspace_dir, exec_timeout)
-            .await?;
+        let mut result = self.runner.run(&cmd, cwd, exec_timeout).await?;
         if result.returncode != 0
             && valid_resume_id.is_some()
             && is_missing_conversation_error(&result)
         {
             warn!(
                 conversation_id = valid_resume_id.unwrap_or_default(),
-                "Curator conversation missing or stale; retrying without --resume"
+                label, "Rolling conversation missing or stale; retrying without --resume"
             );
             let fresh_cmd = self.build_agy_cmd(&safe_prompt, model, self.timeout);
-            result = self
-                .runner
-                .run(&fresh_cmd, &self.workspace_dir, exec_timeout)
-                .await?;
+            result = self.runner.run(&fresh_cmd, cwd, exec_timeout).await?;
         }
         if result.returncode != 0 {
             return Err(Tier2Error::AgyFailed(format!(
-                "agy baseline review failed (rc={}): {}",
+                "agy {label} failed (rc={}): {}",
                 result.returncode,
                 cmd_failure_detail(&result, 400)
             )));
         }
-        let envelope = parse_agy_envelope(&result.stdout, "agy baseline review failed: ")?;
+        let envelope = parse_agy_envelope(&result.stdout, &format!("agy {label} failed: "))?;
         let returned_id = opt_trimmed(envelope.conversation_id.as_ref());
         let final_id = if returned_id.is_empty() {
             valid_resume_id.unwrap_or_default().to_owned()
@@ -1075,5 +1156,14 @@ impl<R: CommandRunner> Tier2Runner for Tier2Investigator<R> {
     ) -> Result<(String, String), Tier2Error> {
         Self::run_baseline_review(self, baseline_text, suggested_notes, conversation_id, model)
             .await
+    }
+
+    async fn post_audit_followup(
+        &self,
+        verdict: &Tier2Verdict,
+        conversation_id: Option<&str>,
+        model: &str,
+    ) -> Result<(String, String), Tier2Error> {
+        Self::post_audit_followup(self, verdict, conversation_id, model).await
     }
 }

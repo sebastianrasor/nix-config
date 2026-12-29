@@ -141,6 +141,15 @@ impl Tier2Runner for BlockingTier2 {
     ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
         std::future::poll_fn(|_| unreachable!("not used"))
     }
+
+    fn post_audit_followup(
+        &self,
+        _verdict: &Tier2Verdict,
+        _conversation_id: Option<&str>,
+        _model: &str,
+    ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!("not used"))
+    }
 }
 
 fn test_config(dir: &std::path::Path) -> MonitorConfig {
@@ -459,6 +468,15 @@ impl Tier2Runner for StubAuditTier2 {
     ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
         std::future::poll_fn(|_| unreachable!())
     }
+
+    fn post_audit_followup(
+        &self,
+        _verdict: &Tier2Verdict,
+        _conversation_id: Option<&str>,
+        _model: &str,
+    ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!())
+    }
 }
 
 #[tokio::test]
@@ -513,44 +531,64 @@ async fn run_audit_uses_compact_journal_summary() {
     assert!(journal_raw.contains("\"fingerprint\":\"audit_clean\""));
 }
 
-#[tokio::test]
-async fn run_audit_with_omits_learn_button_and_keeps_safe_actions() {
-    struct ActionableAuditTier2(Tier2Verdict);
+struct RollingAuditTier2 {
+    verdict: Mutex<Tier2Verdict>,
+    seen_resume_ids: Mutex<Vec<Option<String>>>,
+    next_followup_id: String,
+}
 
-    impl Tier2Runner for ActionableAuditTier2 {
-        fn investigate_escalation(
-            &self,
-            _events: &[SemanticEvent],
-            _context_summary: &str,
-            _tier1_verdict: &Tier1Verdict,
-            _recent_episodes: &[String],
-        ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
-            std::future::poll_fn(|_| unreachable!())
-        }
-
-        fn run_deep_audit(
-            &self,
-            _journal_excerpt: &str,
-            _active_alerts: &[String],
-            _live_context: Option<&LiveAuditContext>,
-        ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
-            std::future::ready(Ok(self.0.clone()))
-        }
-
-        fn run_baseline_review(
-            &self,
-            _baseline_text: &str,
-            _suggested_notes: &[String],
-            _conversation_id: Option<&str>,
-            _model: &str,
-        ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send
-        {
-            std::future::poll_fn(|_| unreachable!())
-        }
+impl Tier2Runner for RollingAuditTier2 {
+    fn investigate_escalation(
+        &self,
+        _events: &[SemanticEvent],
+        _context_summary: &str,
+        _tier1_verdict: &Tier1Verdict,
+        _recent_episodes: &[String],
+    ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!())
     }
 
+    fn run_deep_audit(
+        &self,
+        _journal_excerpt: &str,
+        _active_alerts: &[String],
+        _live_context: Option<&LiveAuditContext>,
+    ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+        std::future::ready(Ok(self.verdict.lock().unwrap().clone()))
+    }
+
+    fn run_baseline_review(
+        &self,
+        _baseline_text: &str,
+        _suggested_notes: &[String],
+        _conversation_id: Option<&str>,
+        _model: &str,
+    ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!())
+    }
+
+    fn post_audit_followup(
+        &self,
+        _verdict: &Tier2Verdict,
+        conversation_id: Option<&str>,
+        _model: &str,
+    ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
+        self.seen_resume_ids
+            .lock()
+            .unwrap()
+            .push(conversation_id.map(str::to_owned));
+        std::future::ready(Ok((
+            self.next_followup_id.clone(),
+            "Posted audit findings.".to_owned(),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn run_audit_posts_to_rolling_followup_thread_without_ha_webhook() {
     let tmp = tempdir().unwrap();
-    let cfg = test_config(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.agy_project = Some("workspace".to_owned());
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/webhook/audit"))
@@ -573,42 +611,62 @@ async fn run_audit_with_omits_learn_button_and_keeps_safe_actions() {
         active_clearances: vec![],
         valid_entities: std::collections::BTreeSet::from(["cover.garage_door".to_owned()]),
     };
-    let stub = ActionableAuditTier2(Tier2Verdict {
-        alert: true,
-        severity: Severity::Warning,
-        fingerprint: "deep_audit_2026_12_29".to_owned(),
-        title: "Daily Deep Audit".to_owned(),
-        summary: "Garage open; two minor issues found.".to_owned(),
-        message: "1. Garage door left open.\n2. Sensor flatline.".to_owned(),
-        evidence: vec!["cover.garage_door=open".to_owned()],
-        suggested_baseline_note: "Review garage door threshold.".to_owned(),
-        proposed_actions: vec![ProposedAction {
-            title: "Close Garage".to_owned(),
-            service: "cover.close_cover".to_owned(),
-            entity_id: "cover.garage_door".to_owned(),
-        }],
-        raw_status: "SUCCESS".to_owned(),
-        conversation_id: String::new(),
-    });
+    let stub = RollingAuditTier2 {
+        verdict: Mutex::new(Tier2Verdict {
+            alert: true,
+            severity: Severity::Warning,
+            fingerprint: "deep_audit_2026_12_29".to_owned(),
+            title: "Daily Deep Audit".to_owned(),
+            summary: "Mini fridge 0W; vacuum stalled.".to_owned(),
+            message: "1. Mini fridge at 0W.\n2. Vacuum stalled.".to_owned(),
+            evidence: vec!["sensor.bedroom_2_mini_fridge_plug_power=0.0".to_owned()],
+            suggested_baseline_note: "Review mini fridge baseline.".to_owned(),
+            proposed_actions: vec![ProposedAction {
+                title: "Close Garage".to_owned(),
+                service: "cover.close_cover".to_owned(),
+                entity_id: "cover.garage_door".to_owned(),
+            }],
+            raw_status: "SUCCESS".to_owned(),
+            conversation_id: String::new(),
+        }),
+        seen_resume_ids: Mutex::new(Vec::new()),
+        next_followup_id: "rolling-audit-1".to_owned(),
+    };
 
+    // First actionable audit creates the rolling thread without posting to HA webhook.
     run_audit_with(&cfg, &stub, &alerts, Some(&live))
         .await
         .unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(*stub.seen_resume_ids.lock().unwrap(), vec![None]);
+    assert_eq!(
+        std::fs::read_to_string(cfg.audit_followup_conversation_id_file())
+            .unwrap()
+            .trim(),
+        "rolling-audit-1"
+    );
+    assert_eq!(alerts.audit_followup_conversation_project(), "workspace");
+    assert_eq!(
+        alerts.read_suggested_notes(),
+        vec!["- `deep_audit_2026_12_29`: Review mini fridge baseline."]
+    );
 
-    let reqs = server.received_requests().await.unwrap();
-    assert_eq!(reqs.len(), 1);
-    let payload: Value = serde_json::from_slice(&reqs[0].body).unwrap();
-    let actions = payload["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 1);
-    let action_id = actions[0]["action"].as_str().unwrap();
-    assert!(action_id.starts_with("HAMON|cover.close_cover|cover.garage_door|"));
-    assert_eq!(actions[0]["title"], json!("Close Garage"));
-    assert!(!actions.iter().any(|a| {
-        a["action"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("HAMON_LEARN|"))
-            || a["title"] == json!("Normal (Learn)")
-    }));
+    // Repeat with the same fingerprint within cooldown does not duplicate into the rolling thread.
+    run_audit_with(&cfg, &stub, &alerts, Some(&live))
+        .await
+        .unwrap();
+    assert_eq!(stub.seen_resume_ids.lock().unwrap().len(), 1);
+
+    // A new fingerprint resumes the saved rolling thread ID.
+    stub.verdict.lock().unwrap().fingerprint = "deep_audit_2026_12_30".to_owned();
+    run_audit_with(&cfg, &stub, &alerts, Some(&live))
+        .await
+        .unwrap();
+    assert_eq!(
+        *stub.seen_resume_ids.lock().unwrap(),
+        vec![None, Some("rolling-audit-1".to_owned())]
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -785,106 +843,45 @@ async fn benign_clearance_ignores_unrelated_entities_of_interest() {
 }
 
 #[tokio::test]
-async fn run_audit_validates_actions_against_live_valid_entities() {
-    use ha_monitor::tier2::ProposedAction;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    struct ActionAuditTier2;
-    impl Tier2Runner for ActionAuditTier2 {
-        fn investigate_escalation(
-            &self,
-            _e: &[SemanticEvent],
-            _c: &str,
-            _t: &Tier1Verdict,
-            _r: &[String],
-        ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
-            std::future::poll_fn(|_| unreachable!())
-        }
-        fn run_deep_audit(
-            &self,
-            _j: &str,
-            _a: &[String],
-            _l: Option<&LiveAuditContext>,
-        ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
-            std::future::ready(Ok(Tier2Verdict {
-                alert: true,
-                severity: Severity::Warning,
-                fingerprint: "audit_action_check".to_owned(),
-                title: "Check actions".to_owned(),
-                summary: String::new(),
-                message: "Proposed actions".to_owned(),
-                evidence: vec![],
-                suggested_baseline_note: String::new(),
-                proposed_actions: vec![
-                    ProposedAction {
-                        title: "Turn off real".to_owned(),
-                        service: "light.turn_off".to_owned(),
-                        entity_id: "light.real".to_owned(),
-                    },
-                    ProposedAction {
-                        title: "Turn off ghost".to_owned(),
-                        service: "light.turn_off".to_owned(),
-                        entity_id: "light.ghost".to_owned(),
-                    },
-                ],
-                raw_status: "SUCCESS".to_owned(),
-                conversation_id: String::new(),
-            }))
-        }
-        fn run_baseline_review(
-            &self,
-            _b: &str,
-            _s: &[String],
-            _c: Option<&str>,
-            _m: &str,
-        ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send
-        {
-            std::future::poll_fn(|_| unreachable!())
-        }
-    }
-
+async fn run_audit_rolls_over_followup_thread_on_project_change() {
     let tmp = tempdir().unwrap();
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/hook"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&server)
-        .await;
-    let webhook = tmp.path().join("webhook");
-    std::fs::write(&webhook, format!("{}/hook\n", server.uri())).unwrap();
-    let audit_cfg = MonitorConfig {
-        notify_webhook_url_file: webhook,
-        ..test_config(tmp.path())
-    };
-    let audit_alerts = AlertManager::from_config(
-        &audit_cfg,
-        MonitorStore::open(tmp.path().join("audit.db")).unwrap(),
+    let mut cfg = test_config(tmp.path());
+    cfg.agy_project = Some("workspace".to_owned());
+    std::fs::create_dir_all(cfg.data_dir()).unwrap();
+    std::fs::write(cfg.audit_followup_conversation_id_file(), "old-audit-id\n").unwrap();
+
+    let alerts = AlertManager::from_config(
+        &cfg,
+        MonitorStore::open(cfg.db_file()).unwrap(),
         build_http_client().unwrap(),
     );
-    let live = LiveAuditContext {
-        ws_connected: true,
-        entity_count: 1,
-        context_summary: "ok".to_owned(),
-        active_clearances: vec![],
-        valid_entities: std::collections::BTreeSet::from(["light.real".to_owned()]),
+    let stub = RollingAuditTier2 {
+        verdict: Mutex::new(Tier2Verdict {
+            alert: true,
+            severity: Severity::Warning,
+            fingerprint: "audit_rollover_check".to_owned(),
+            title: "Check rollover".to_owned(),
+            summary: "One issue".to_owned(),
+            message: "Details".to_owned(),
+            evidence: vec![],
+            suggested_baseline_note: String::new(),
+            proposed_actions: vec![],
+            raw_status: "SUCCESS".to_owned(),
+            conversation_id: String::new(),
+        }),
+        seen_resume_ids: Mutex::new(Vec::new()),
+        next_followup_id: "new-project-audit-id".to_owned(),
     };
-    run_audit_with(&audit_cfg, &ActionAuditTier2, &audit_alerts, Some(&live))
-        .await
-        .unwrap();
-    let reqs = server.received_requests().await.unwrap();
-    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
-    let actions = body["actions"].as_array().unwrap();
-    assert!(
-        actions
-            .iter()
-            .any(|a| a["action"].as_str().unwrap().contains("light.real"))
+
+    run_audit_with(&cfg, &stub, &alerts, None).await.unwrap();
+    assert_eq!(*stub.seen_resume_ids.lock().unwrap(), vec![None]);
+    assert_eq!(
+        std::fs::read_to_string(cfg.audit_followup_conversation_id_file())
+            .unwrap()
+            .trim(),
+        "new-project-audit-id"
     );
-    assert!(
-        !actions
-            .iter()
-            .any(|a| a["action"].as_str().unwrap().contains("light.ghost"))
-    );
+    assert_eq!(alerts.audit_followup_conversation_project(), "workspace");
 }
 
 #[tokio::test]
@@ -971,6 +968,15 @@ impl Tier2Runner for StubCuratorTier2 {
             "workspace-curator-1".to_owned(),
             "1. Proposed rule".to_owned(),
         )))
+    }
+
+    fn post_audit_followup(
+        &self,
+        _verdict: &Tier2Verdict,
+        _conversation_id: Option<&str>,
+        _model: &str,
+    ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send {
+        std::future::poll_fn(|_| unreachable!())
     }
 }
 

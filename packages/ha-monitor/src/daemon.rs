@@ -1505,17 +1505,18 @@ fn unique_sorted_entities(events: &[SemanticEvent]) -> Vec<String> {
         .collect()
 }
 
-async fn archive_benign_transcript(
+async fn archive_conversation(
     config: &MonitorConfig,
-    verdict: &Tier2Verdict,
+    conversation_id: &str,
+    fingerprint: &str,
 ) -> Option<String> {
-    if verdict.alert || verdict.conversation_id.is_empty() {
+    if conversation_id.is_empty() {
         return None;
     }
     archive_and_clean_conversation(
         &config.agy_bin,
-        &verdict.conversation_id,
-        &verdict.fingerprint,
+        conversation_id,
+        fingerprint,
         config.transcripts_dir(),
         None,
         config.max_saved_transcripts,
@@ -1523,6 +1524,16 @@ async fn archive_benign_transcript(
     )
     .await
     .map(|p| p.to_string_lossy().into_owned())
+}
+
+async fn archive_benign_transcript(
+    config: &MonitorConfig,
+    verdict: &Tier2Verdict,
+) -> Option<String> {
+    if verdict.alert {
+        return None;
+    }
+    archive_conversation(config, &verdict.conversation_id, &verdict.fingerprint).await
 }
 
 fn read_trimmed_or_empty(path: &Path) -> Result<String, io::Error> {
@@ -1837,11 +1848,61 @@ pub async fn run_daemon(config: &MonitorConfig) -> Result<(), DaemonError> {
     result
 }
 
+async fn handoff_audit_followup<T2: Tier2Runner>(
+    config: &MonitorConfig,
+    tier2: &T2,
+    alerts: &AlertManager,
+    verdict: &Tier2Verdict,
+) -> Result<String, DaemonError> {
+    let init_cfg = config.clone();
+    let init_alerts = alerts.clone();
+    let (saved_id, saved_project) =
+        tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
+            Ok((
+                read_trimmed_or_empty(&init_cfg.audit_followup_conversation_id_file())?,
+                init_alerts.audit_followup_conversation_project(),
+            ))
+        })
+        .await
+        .map_err(|err| DaemonError::TaskFailed(format!("audit follow-up init failed: {err}")))??;
+
+    let configured_project = config.agy_project.as_deref().unwrap_or("");
+    let resume_id =
+        (!saved_id.is_empty() && saved_project == configured_project).then_some(saved_id.as_str());
+    let (conv_id, _) = tier2
+        .post_audit_followup(verdict, resume_id, &config.curator_model)
+        .await?;
+    if conv_id.is_empty() || !is_valid_conversation_id(&conv_id) {
+        return Ok(String::new());
+    }
+    let write_id = conv_id != saved_id;
+    let followup_path = config.audit_followup_conversation_id_file();
+    let conv_bytes = format!("{conv_id}\n");
+    let meta_alerts = alerts.clone();
+    let project_owned = configured_project.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
+        if write_id {
+            write_atomic(&followup_path, conv_bytes.as_bytes(), None)?;
+        }
+        meta_alerts.record_audit_followup_conversation_project(&project_owned);
+        Ok(())
+    })
+    .await
+    .map_err(|err| {
+        DaemonError::TaskFailed(format!("audit follow-up metadata write failed: {err}"))
+    })??;
+    Ok(conv_id)
+}
+
 /// Execute a scheduled deep audit using an injectable [`Tier2Runner`].
+///
+/// Actionable findings are handed off into the rolling write-capable Antigravity follow-up thread
+/// (so Antigravity itself handles notifications and interactive follow-up) rather than posting a
+/// Home Assistant alert webhook.
 ///
 /// # Errors
 ///
-/// Returns [`DaemonError`] if the audit or webhook dispatch fails.
+/// Returns [`DaemonError`] if the audit, follow-up handoff, or SQLite persistence fails.
 pub async fn run_audit_with<T2: Tier2Runner>(
     config: &MonitorConfig,
     tier2: &T2,
@@ -1863,15 +1924,46 @@ pub async fn run_audit_with<T2: Tier2Runner>(
     let verdict = tier2
         .run_deep_audit(&journal_excerpt, &active, live_context)
         .await?;
-    // When live entity state is unavailable, pass an empty allowlist so unvalidated actions are skipped.
-    let empty_entities = BTreeSet::new();
-    let valid_entities = live_context.map_or(&empty_entities, |ctx| &ctx.valid_entities);
-    let notified = alerts
-        .dispatch(&verdict, now, Some(valid_entities), LearnButton::Omit)
-        .await?;
-    let saved_transcript = archive_benign_transcript(config, &verdict).await;
+    if !verdict.suggested_baseline_note.is_empty() {
+        let a = alerts.clone();
+        let note = verdict.suggested_baseline_note.clone();
+        let fp = verdict.fingerprint.clone();
+        let _ = tokio::task::spawn_blocking(move || a.record_baseline_note(&note, &fp)).await;
+    }
+
+    let should_notify = {
+        let a = alerts.clone();
+        let v = verdict.clone();
+        tokio::task::spawn_blocking(move || a.should_notify(&v, now))
+            .await
+            .map_err(|err| DaemonError::TaskFailed(format!("audit cooldown check failed: {err}")))?
+    };
+
+    let (notified, followup_conv_id) = if should_notify {
+        let conv_id = handoff_audit_followup(config, tier2, alerts, &verdict).await?;
+        alerts
+            .record_alert_sent(&verdict, now, LearnButton::Omit)
+            .await?;
+        (true, conv_id)
+    } else {
+        (false, String::new())
+    };
+
+    let should_archive_raw = (!verdict.alert || !should_notify || !followup_conv_id.is_empty())
+        && followup_conv_id != verdict.conversation_id;
+    let saved_transcript = if should_archive_raw {
+        archive_conversation(config, &verdict.conversation_id, &verdict.fingerprint).await
+    } else {
+        None
+    };
+
     let a = alerts.clone();
-    let verdict_for_log = verdict.clone();
+    let mut verdict_for_log = verdict.clone();
+    if !followup_conv_id.is_empty() {
+        verdict_for_log
+            .conversation_id
+            .clone_from(&followup_conv_id);
+    }
     let saved_for_journal = saved_transcript.clone();
     tokio::task::spawn_blocking(move || {
         a.append_journal_entry(
@@ -1891,6 +1983,7 @@ pub async fn run_audit_with<T2: Tier2Runner>(
         alert = verdict.alert,
         severity = %verdict.severity,
         fingerprint = %verdict.fingerprint,
+        followup_conversation_id = %followup_conv_id,
         notified,
         "Deep audit complete"
     );

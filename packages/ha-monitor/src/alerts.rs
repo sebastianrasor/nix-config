@@ -500,6 +500,31 @@ impl AlertManager {
     }
 
     #[must_use]
+    pub fn audit_followup_conversation_project(&self) -> String {
+        match self
+            .inner
+            .store
+            .get_meta("audit_followup_conversation_project")
+        {
+            Ok(opt) => opt.unwrap_or_default(),
+            Err(err) => {
+                warn!(error = %err, "Failed to read audit follow-up conversation project");
+                String::new()
+            }
+        }
+    }
+
+    pub fn record_audit_followup_conversation_project(&self, project: &str) {
+        if let Err(err) = self
+            .inner
+            .store
+            .set_meta("audit_followup_conversation_project", project)
+        {
+            warn!(error = %err, "Failed to persist audit follow-up conversation project");
+        }
+    }
+
+    #[must_use]
     pub fn should_notify(&self, verdict: &Tier2Verdict, now: DateTime<Utc>) -> bool {
         if !verdict.alert || !verdict.severity.is_alertable() {
             return false;
@@ -646,6 +671,54 @@ impl AlertManager {
         self.post_webhook(&webhook_url, &payload).await
     }
 
+    /// Persist an active alert record in SQLite so cooldown tracking reflects delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlertError`] if the SQLite write fails.
+    pub async fn record_alert_sent(
+        &self,
+        verdict: &Tier2Verdict,
+        now: DateTime<Utc>,
+        learn_button: LearnButton,
+    ) -> Result<(), AlertError> {
+        let push_summary = build_push_summary(&verdict.summary, &verdict.message);
+        let safe_fp = sanitize_token_segment(&verdict.fingerprint, 80);
+        let learned_note = if verdict.suggested_baseline_note.trim().is_empty() {
+            format!(
+                "{}: {}",
+                verdict.title,
+                truncate_chars(&verdict.message, 160)
+            )
+            .trim_matches(|c: char| c == ':' || c.is_whitespace())
+            .to_owned()
+        } else {
+            verdict.suggested_baseline_note.trim().to_owned()
+        };
+        let record = ActiveAlertRecord {
+            last_sent_at: now,
+            severity: verdict.severity,
+            suggested_baseline_note: learned_note.clone(),
+            summary: truncate_chars(&push_summary, 240).to_owned(),
+            title: verdict.title.clone(),
+        };
+        let store = self.inner.store.clone();
+        let fp = verdict.fingerprint.clone();
+        tokio::task::spawn_blocking(move || {
+            let (pending_fp, pending_note) = match learn_button {
+                LearnButton::Include => (
+                    (!safe_fp.is_empty()).then_some(safe_fp.as_str()),
+                    (!learned_note.is_empty()).then_some(learned_note.as_str()),
+                ),
+                LearnButton::Omit => (None, None),
+            };
+            store.upsert_active_alert(&fp, &record, pending_fp, pending_note)
+        })
+        .await
+        .map_err(|err| AlertError::Io(std::io::Error::other(err)))??;
+        Ok(())
+    }
+
     /// Record any baseline note and deliver an alert webhook when cooldown rules permit.
     ///
     /// # Errors
@@ -710,39 +783,7 @@ impl AlertManager {
         if !self.post_webhook(&webhook_url, &payload).await? {
             return Ok(false);
         }
-        let safe_fp = sanitize_token_segment(&verdict.fingerprint, 80);
-        let learned_note = if verdict.suggested_baseline_note.trim().is_empty() {
-            format!(
-                "{}: {}",
-                verdict.title,
-                truncate_chars(&verdict.message, 160)
-            )
-            .trim_matches(|c: char| c == ':' || c.is_whitespace())
-            .to_owned()
-        } else {
-            verdict.suggested_baseline_note.trim().to_owned()
-        };
-        let record = ActiveAlertRecord {
-            last_sent_at: now,
-            severity: verdict.severity,
-            suggested_baseline_note: learned_note.clone(),
-            summary: truncate_chars(&push_summary, 240).to_owned(),
-            title: verdict.title.clone(),
-        };
-        let store = self.inner.store.clone();
-        let fp = verdict.fingerprint.clone();
-        tokio::task::spawn_blocking(move || {
-            let (pending_fp, pending_note) = match learn_button {
-                LearnButton::Include => (
-                    (!safe_fp.is_empty()).then_some(safe_fp.as_str()),
-                    (!learned_note.is_empty()).then_some(learned_note.as_str()),
-                ),
-                LearnButton::Omit => (None, None),
-            };
-            store.upsert_active_alert(&fp, &record, pending_fp, pending_note)
-        })
-        .await
-        .map_err(|err| AlertError::Io(std::io::Error::other(err)))??;
+        self.record_alert_sent(verdict, now, learn_button).await?;
         Ok(true)
     }
 }

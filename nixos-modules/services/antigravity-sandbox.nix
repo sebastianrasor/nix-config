@@ -453,6 +453,7 @@ let
     HA_BASE_URL = cfg.haMonitor.haBaseUrl;
     LLAMA_URL = cfg.haMonitor.llamaUrl;
     HA_MONITOR_DIR = haMonitorDir;
+    FOLLOWUP_WORKSPACE_DIR = "/var/lib/antigravity/home/workspace";
     TIER2_MODEL = cfg.haMonitor.tier2Model;
     AUDIT_MODEL = cfg.haMonitor.auditModel;
     AUDIT_TIMEOUT_SECONDS = toString cfg.haMonitor.auditTimeoutSeconds;

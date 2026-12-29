@@ -17,6 +17,7 @@ const KNOWN_ENV_KEYS: &[&str] = &[
     "HA_BASE_URL",
     "LLAMA_URL",
     "HA_MONITOR_DIR",
+    "FOLLOWUP_WORKSPACE_DIR",
     "HOME",
     "HA_TOKEN_FILE",
     "NOTIFY_WEBHOOK_URL_FILE",
@@ -70,6 +71,7 @@ struct RawEnvConfig {
     ha_base_url: Option<String>,
     llama_url: Option<String>,
     ha_monitor_dir: Option<PathBuf>,
+    followup_workspace_dir: Option<PathBuf>,
     home: Option<PathBuf>,
     ha_token_file: Option<PathBuf>,
     notify_webhook_url_file: Option<PathBuf>,
@@ -99,6 +101,7 @@ pub struct MonitorConfig {
     pub ha_base_url: Url,
     pub llama_url: Url,
     pub monitor_dir: PathBuf,
+    pub followup_workspace_dir: PathBuf,
     pub ha_token_file: PathBuf,
     pub notify_webhook_url_file: PathBuf,
     pub global_mcp_config_file: PathBuf,
@@ -234,6 +237,7 @@ impl MonitorConfig {
             notify_webhook_url_file: secrets.join("notify-webhook-url"),
             global_mcp_config_file: PathBuf::new(),
             monitor_dir: dir,
+            followup_workspace_dir: PathBuf::new(),
             tier2_model: "gemini-4-neon-medium".to_owned(),
             audit_model: "gemini-4-neon-high".to_owned(),
             curator_model: "gemini-4-neon-low".to_owned(),
@@ -316,9 +320,14 @@ impl MonitorConfig {
             cfg.llama_url = parse_http_url("LLAMA_URL", &llama_raw)?;
         }
         cfg.global_mcp_config_file = raw.global_mcp_config_file.unwrap_or_else(|| {
-            raw.home.map_or_else(PathBuf::new, |home| {
+            raw.home.as_ref().map_or_else(PathBuf::new, |home| {
                 home.join(".gemini/config/mcp_config.json")
             })
+        });
+        cfg.followup_workspace_dir = raw.followup_workspace_dir.unwrap_or_else(|| {
+            raw.home
+                .as_ref()
+                .map_or_else(PathBuf::new, |home| home.join("workspace"))
         });
         cfg.ha_token_file = raw.ha_token_file.unwrap_or(cfg.ha_token_file);
         cfg.notify_webhook_url_file = raw
@@ -344,6 +353,14 @@ impl MonitorConfig {
     #[must_use]
     pub fn workspace_dir(&self) -> PathBuf {
         self.monitor_dir.join("workspace")
+    }
+    #[must_use]
+    pub fn followup_workspace_dir(&self) -> PathBuf {
+        if self.followup_workspace_dir.as_os_str().is_empty() {
+            self.workspace_dir()
+        } else {
+            self.followup_workspace_dir.clone()
+        }
     }
     #[must_use]
     pub fn data_dir(&self) -> PathBuf {
@@ -392,6 +409,10 @@ impl MonitorConfig {
     #[must_use]
     pub fn curator_conversation_id_file(&self) -> PathBuf {
         self.data_dir().join("curator-conversation-id")
+    }
+    #[must_use]
+    pub fn audit_followup_conversation_id_file(&self) -> PathBuf {
+        self.data_dir().join("audit-followup-conversation-id")
     }
     #[must_use]
     pub fn transcripts_dir(&self) -> PathBuf {
