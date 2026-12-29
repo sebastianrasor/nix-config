@@ -16,7 +16,10 @@ use crate::config::MonitorConfig;
 use crate::journal::{JournalEntry, summarize_audit_journal};
 use crate::storage::{ActiveAlertRecord, MonitorStore, StorageError};
 use crate::tier2::Tier2Verdict;
-use crate::{Severity, entity_domain, normalize_whitespace, truncate_chars, write_atomic};
+use crate::{
+    Severity, entity_domain, normalize_whitespace, truncate_chars, truncate_with_ellipsis,
+    write_atomic,
+};
 
 pub const SAFE_REMEDIATION_SERVICES: &[&str] = &[
     "cover.close_cover",
@@ -31,6 +34,12 @@ pub const SAFE_REMEDIATION_SERVICES: &[&str] = &[
 
 pub const MAX_PROPOSED_ACTIONS: usize = 2;
 pub const MAX_ACTION_TITLE_LEN: usize = 24;
+/// Maximum character length for mobile push notification summaries.
+///
+/// Android `BigTextStyle` notifications truncate around ~450 chars; keeping push summaries at or
+/// below 300 chars keeps the full preview visible above action buttons while the full Markdown
+/// report lives in Home Assistant's persistent notification panel.
+pub const MAX_PUSH_SUMMARY_CHARS: usize = 300;
 
 /// Errors returned when delivering webhooks or persisting alert state.
 #[derive(Debug, thiserror::Error)]
@@ -64,9 +73,27 @@ struct WebhookPayload<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     notify_info: bool,
     title: &'a str,
+    summary: &'a str,
     message: &'a str,
     evidence: &'a [String],
     actions: &'a [NotificationAction],
+}
+
+/// Build a concise plain-text mobile push preview from `summary`, falling back to `message`.
+#[must_use]
+pub fn build_push_summary(summary: &str, message: &str) -> String {
+    let primary = summary
+        .lines()
+        .map(|line| normalize_whitespace(&line.replace("**", "").replace('`', "")))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let candidate = if primary.is_empty() {
+        normalize_whitespace(&message.replace("**", "").replace('`', ""))
+    } else {
+        primary
+    };
+    truncate_with_ellipsis(&candidate, MAX_PUSH_SUMMARY_CHARS)
 }
 
 fn sanitize_token_segment(value: &str, max_len: usize) -> String {
@@ -595,11 +622,13 @@ impl AlertManager {
             );
             return Ok(false);
         };
+        let push_summary = build_push_summary("", message);
         let payload = WebhookPayload {
             fingerprint,
             severity: Severity::Info,
             notify_info: true,
             title,
+            summary: &push_summary,
             message,
             evidence: &[],
             actions: &[],
@@ -651,11 +680,13 @@ impl AlertManager {
         };
         let actions =
             build_notification_actions(verdict, valid_entities, now, self.inner.options.action_ttl);
+        let push_summary = build_push_summary(&verdict.summary, &verdict.message);
         let payload = WebhookPayload {
             fingerprint: &verdict.fingerprint,
             severity: verdict.severity,
             notify_info: false,
             title: &verdict.title,
+            summary: &push_summary,
             message: &verdict.message,
             evidence: &verdict.evidence,
             actions: &actions,
@@ -679,7 +710,7 @@ impl AlertManager {
             last_sent_at: now,
             severity: verdict.severity,
             suggested_baseline_note: learned_note.clone(),
-            summary: truncate_chars(&verdict.message, 240).to_owned(),
+            summary: truncate_chars(&push_summary, 240).to_owned(),
             title: verdict.title.clone(),
         };
         let store = self.inner.store.clone();

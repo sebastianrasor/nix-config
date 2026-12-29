@@ -183,6 +183,9 @@ let
         title = {
           type = "string";
         };
+        summary = {
+          type = "string";
+        };
         message = {
           type = "string";
         };
@@ -235,6 +238,7 @@ let
         "severity"
         "fingerprint"
         "title"
+        "summary"
         "message"
         "evidence"
         "suggested_baseline_note"
@@ -253,7 +257,8 @@ let
     - Never call `ha_manage_*` (e.g., `ha_manage_backup`, `ha_manage_updates`, `ha_manage_logs`, `ha_manage_blueprints`), `ha_call_*`, `ha_set_*`, `ha_remove_*`, `ha_config_set_*`, `ha_config_remove_*`, `ha_config_delete_*`, `ha_write_file`, `ha_delete_file`, `ha_reload_core`, `ha_restart`, or `ha_report_issue` — they are permission-denied in this sandbox and calling one aborts the run.
     - Do not duplicate alerts already handled by existing native Home Assistant automations unless the automation itself appears broken or silent.
     - Return concise, evidence-backed structured JSON matching the provided schema.
-    - In user-facing `title` and `message` text, refer to power circuits and devices by their human-recognizable alias or load name from `home-baseline.md` or the entity registry (e.g., "Kitchen GFCI / Peninsula circuit" instead of bare "CT Clamp 3").
+    - In user-facing `title`, `summary`, and `message` text, refer to power circuits and devices by their human-recognizable alias or load name from `home-baseline.md` or the entity registry (e.g., "Kitchen GFCI / Peninsula circuit" instead of bare "CT Clamp 3").
+    - Set `summary` to a concise plain-text mobile push preview (<=280 chars, no Markdown like `**` or backticks; empty when `alert: false`), and put the full Markdown report in `message` (rendered in Home Assistant's persistent notification panel).
     - When `alert: true` and a safe-direction one-tap action directly resolves the issue, include up to 2 `proposed_actions` (short <=20 char `title`, allowlisted `service`, exact `entity_id`); otherwise return `proposed_actions: []`.
     - When an escalation turns out to be benign or expected, set `alert: false`, `severity: "none"`, `proposed_actions: []`, and provide a one-line `suggested_baseline_note` describing the normal pattern (for autonomous, thermostatic, or scheduled systems, describe them as state-independent — do not qualify them with "while Asleep", "while Awake", or time of day).
   '';

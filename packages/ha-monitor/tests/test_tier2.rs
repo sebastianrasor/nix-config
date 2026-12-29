@@ -156,6 +156,7 @@ async fn parse_agy_output_and_investigate_command() {
             "severity": "warning",
             "fingerprint": "back_door_night",
             "title": "Back door unlocked",
+            "summary": "Back door unlocked while asleep at 02:14.",
             "message": "Unlocked while asleep.",
             "evidence": ["lock.back_door changed at 02:14"],
             "suggested_baseline_note": "",
@@ -174,6 +175,7 @@ async fn parse_agy_output_and_investigate_command() {
     assert!(verdict.alert);
     assert_eq!(verdict.severity, Severity::Warning);
     assert_eq!(verdict.fingerprint, "back_door_night");
+    assert_eq!(verdict.summary, "Back door unlocked while asleep at 02:14.");
     assert_eq!(verdict.proposed_actions.len(), 1);
     assert_eq!(verdict.proposed_actions[0].service, "lock.lock");
     assert_eq!(verdict.proposed_actions[0].entity_id, "lock.back_door");
@@ -228,6 +230,7 @@ async fn parse_agy_output_and_investigate_command() {
     assert!(prompt_text.contains("while Asleep"));
     assert!(prompt_text.contains("never call ha_manage_*"));
     assert!(prompt_text.contains("human-recognizable alias or load name"));
+    assert!(prompt_text.contains("plain-text mobile push preview"));
     let t_idx = cmd.iter().position(|a| a == "--print-timeout").unwrap();
     assert_eq!(cmd[t_idx + 1], "180s");
 }

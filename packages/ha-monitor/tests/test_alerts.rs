@@ -39,6 +39,7 @@ fn make_verdict(
         severity,
         fingerprint: fingerprint.to_owned(),
         title: title.to_owned(),
+        summary: String::new(),
         message: message.to_owned(),
         evidence: evidence.into_iter().map(str::to_owned).collect(),
         suggested_baseline_note: suggested_baseline_note.to_owned(),
@@ -350,6 +351,69 @@ async fn suggested_notes_reading_hash_and_info_nudge() {
     let payload: Value = serde_json::from_slice(&reqs[0].body).unwrap();
     assert_eq!(payload["severity"], json!("info"));
     assert_eq!(payload["notify_info"], json!(true));
+    assert_eq!(payload["summary"], json!("1 note waiting"));
+    assert_eq!(payload["message"], json!("1 note waiting"));
+}
+
+#[tokio::test]
+async fn dispatch_sends_plain_text_push_summary_and_full_markdown_message() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let (server, webhook) = mock_webhook(root).await;
+    let mgr = make_mgr(
+        MonitorStore::open(root.join("ha-monitor.db")).unwrap(),
+        root,
+        webhook,
+        None,
+        AlertOptions::default(),
+    );
+
+    let full_markdown = format!(
+        "1. **Mini Fridge** at `0.0W` for 18.6h.\n2. **Vacuum** stalled. {}",
+        "detail ".repeat(80)
+    );
+    let mut explicit = make_verdict(
+        Severity::Warning,
+        "audit_explicit",
+        "Deep Audit",
+        &full_markdown,
+        vec!["ev1"],
+        "",
+        vec![],
+    );
+    explicit.summary =
+        "  - **Mini fridge** `0W` (18.6h)\n\n  - Vacuum stalled in resumable/pause  ".to_owned();
+    assert!(mgr.dispatch(&explicit, ts(1000), None).await.unwrap());
+
+    let fallback = make_verdict(
+        Severity::Warning,
+        "audit_fallback",
+        "Deep Audit Fallback",
+        &full_markdown,
+        vec![],
+        "",
+        vec![],
+    );
+    assert!(mgr.dispatch(&fallback, ts(1010), None).await.unwrap());
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+
+    let p1: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(
+        p1["summary"],
+        json!("- Mini fridge 0W (18.6h)\n- Vacuum stalled in resumable/pause")
+    );
+    assert_eq!(p1["message"], json!(full_markdown));
+
+    let p2: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    let fallback_summary = p2["summary"].as_str().unwrap();
+    assert!(fallback_summary.chars().count() <= ha_monitor::alerts::MAX_PUSH_SUMMARY_CHARS);
+    assert!(fallback_summary.ends_with("..."));
+    assert!(!fallback_summary.contains("**"));
+    assert!(!fallback_summary.contains('`'));
+    assert!(fallback_summary.starts_with("1. Mini Fridge at 0.0W for 18.6h."));
+    assert_eq!(p2["message"], json!(full_markdown));
 }
 
 #[test]

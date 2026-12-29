@@ -111,6 +111,7 @@ pub struct Tier2Verdict {
     pub severity: Severity,
     pub fingerprint: String,
     pub title: String,
+    pub summary: String,
     pub message: String,
     pub evidence: Vec<String>,
     pub suggested_baseline_note: String,
@@ -465,6 +466,7 @@ pub fn parse_agy_output(raw_stdout: &str) -> Result<Tier2Verdict, Tier2Error> {
             });
 
     let title = or_default("title", "Home Assistant Anomaly");
+    let summary = map_trimmed(&data, "summary");
     let message = map_trimmed(&data, "message");
     let conversation_id = opt_trimmed(envelope.conversation_id.as_ref());
     let fingerprint = {
@@ -481,6 +483,7 @@ pub fn parse_agy_output(raw_stdout: &str) -> Result<Tier2Verdict, Tier2Error> {
         severity,
         fingerprint,
         title,
+        summary,
         message,
         evidence,
         suggested_baseline_note: map_trimmed(&data, "suggested_baseline_note"),
@@ -840,7 +843,8 @@ ha_get_entity, ha_get_device). \
 Only call strictly read-only ha-mcp tools (ha_get_*, ha_list_*, ha_search, ha_eval_template, ha_config_get_*, ha_config_list_*, ha_read_file); never call ha_manage_* or mutating tools (they are permission-denied and abort the run). \
 If this turns out to be benign or expected, set alert=false, severity='none', \
 proposed_actions=[], and propose a concise one-line `suggested_baseline_note` so Tier 1 stops escalating it (for autonomous, thermostatic, or scheduled systems, state them as state-independent — do NOT qualify them with 'while Asleep', 'while Awake', or time of day).\n\
-In user-facing title and message text, refer to power circuits and devices by their human-recognizable alias or load name from home-baseline.md / the entity registry rather than bare clamp numbers (e.g., 'Kitchen GFCI / Peninsula circuit' instead of 'CT Clamp 3').\n\
+In user-facing title, summary, and message text, refer to power circuits and devices by their human-recognizable alias or load name from home-baseline.md / the entity registry rather than bare clamp numbers (e.g., 'Kitchen GFCI / Peninsula circuit' instead of 'CT Clamp 3').\n\
+Set `summary` to a concise plain-text mobile push preview (<=280 chars, no Markdown like `**` or backticks; empty when alert=false), and put the full Markdown report in `message` (rendered in Home Assistant's persistent notification panel).\n\
 When alert=true, you may include up to 2 `proposed_actions` (short <=20 char `title`, \
 `service`, and exact `entity_id`) ONLY from these safe-direction services when one-tap \
 remediation directly helps: {safe_services}; otherwise use []. \
@@ -909,7 +913,8 @@ Read `home-baseline.md`, inspect `ha_get_logs(source='system')`, \
 Only call strictly read-only ha-mcp tools (ha_get_*, ha_list_*, ha_search, ha_eval_template, ha_config_get_*, ha_config_list_*, ha_read_file); never call ha_manage_* (e.g. ha_manage_backup, ha_manage_updates) or any mutating tool, as they are permission-denied and abort this run.\n\
 Look for slow-burn anomalies, repeating integration errors, sensor drift/flatlines, \
 unusual energy creep, or automation gaps that haven't been automated yet.\n\
-In user-facing title and message text, refer to power circuits and devices by their human-recognizable alias or load name from home-baseline.md / the entity registry (e.g., 'Kitchen GFCI / Peninsula circuit' instead of bare 'CT Clamp 3').\n\
+In user-facing title, summary, and message text, refer to power circuits and devices by their human-recognizable alias or load name from home-baseline.md / the entity registry (e.g., 'Kitchen GFCI / Peninsula circuit' instead of bare 'CT Clamp 3').\n\
+Set `summary` to a concise plain-text mobile push preview (<=280 chars, no Markdown like `**` or backticks; short headline bullets work well; empty when alert=false), and put the full Markdown audit report in `message` (rendered in Home Assistant's persistent notification panel).\n\
 Set alert=true (severity='info' for digest/recommendations, 'warning' for real issues needing attention) \
 only if there is something actionable to surface. Include `proposed_actions` (max 2, safe-direction \
 services only: {safe_services}) only if immediately helpful, else [].\n\n\
