@@ -1,8 +1,15 @@
 ---
 network:
+  enable_ipv4: true
   enable_ipv6: true
+  min_ipv6_addr_count: 1
 
 openthread:
   tlv: !secret thread_tlv
+
+esp32:
+  framework:
+    sdkconfig_options:
+      CONFIG_OPENTHREAD_DNS_SERVER_ADDR: '"10.0.107.1"'
 ...
 
