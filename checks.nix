@@ -58,6 +58,13 @@ let
                   type = lib.types.listOf lib.types.anything;
                   default = [ ];
                 };
+                unas = {
+                  enable = lib.mkEnableOption "UNAS";
+                  host = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                  };
+                };
               };
               options.sops = {
                 secrets = lib.mkOption {
@@ -203,7 +210,10 @@ let
           cli = mkCli { hostName = "cli"; };
           vps = mkCli {
             hostName = "vps";
-            extraConfig.sebastianrasor.wireguard.listenPort = 51820;
+            extraConfig = {
+              sebastianrasor.wireguard.listenPort = 51820;
+              sebastianrasor.deploy.peerHoldScope = "fleet-shared";
+            };
           };
         };
       };
@@ -223,6 +233,20 @@ let
       cliSvc = cliCfg.systemd.services;
       vpsSvc = vpsCfg.systemd.services;
       srvCriticalUnits = srvCfg.sebastianrasor.deploy.rollback.criticalUnits;
+      srvHealthUnits = builtins.fromJSON srvCfg.environment.etc."deploy-agent/health-units.json".text;
+      srvHydraQueueUnit = lib.findFirst (
+        u: u.unit == "hydra-queue-runner.service"
+      ) null srvHealthUnits.stateful_units;
+      carbonCfg = self.nixosConfigurations.carbon.config;
+      nepheleCfg = self.nixosConfigurations.nephele.config;
+      carbonHealth = builtins.fromJSON carbonCfg.environment.etc."deploy-agent/health-units.json".text;
+      carbonUnitNames = map (u: u.unit) carbonHealth.stateful_units;
+      carbonImmichUnit = lib.findFirst (
+        u: u.unit == "immich-server.service"
+      ) null carbonHealth.stateful_units;
+      carbonPaperlessUnit = lib.findFirst (
+        u: u.unit == "paperless-web.service"
+      ) null carbonHealth.stateful_units;
       srvServerKey = srvCfg.sops.secrets."deploy/irohKeys/server";
       srvAgentKey = srvCfg.sops.secrets."deploy/irohKeys/srv";
       cliAgentKey = cliCfg.sops.secrets."deploy/irohKeys/cli";
@@ -350,6 +374,31 @@ let
     assert
       cliCfg.environment.etc."deploy-agent/critical-units.json".text
       == builtins.toJSON cliCfg.sebastianrasor.deploy.rollback.criticalUnits;
+    assert lib.hasInfix "--fleet-shared-peer vps" srvSvc.deploy-server.serviceConfig.ExecStart;
+    assert !(lib.hasInfix "--fleet-shared-peer cli" srvSvc.deploy-server.serviceConfig.ExecStart);
+    assert srvHealthUnits.soak_secs == 15;
+    assert srvHealthUnits.unas_host == null;
+    assert srvHealthUnits.critical_units == srvCriticalUnits;
+    assert srvHydraQueueUnit != null;
+    assert !(srvHydraQueueUnit ? soak_secs);
+    assert carbonCfg.sebastianrasor.deploy.rollback.confirmTimeoutSeconds == 90;
+    assert nepheleCfg.sebastianrasor.deploy.peerHoldScope == "fleet-shared";
+    assert lib.hasInfix "--fleet-shared-peer nephele"
+      carbonCfg.systemd.services.deploy-server.serviceConfig.ExecStart;
+    assert carbonHealth.unas_host == "10.0.0.103";
+    assert lib.elem "redis-immich.service" carbonUnitNames;
+    assert carbonImmichUnit != null && carbonImmichUnit.soak_secs == 30;
+    assert lib.elem "authentik-migrate.service" carbonUnitNames;
+    assert lib.elem "redis-paperless.service" carbonUnitNames;
+    assert carbonPaperlessUnit != null && carbonPaperlessUnit.soak_secs == 30;
+    assert !(lib.elem "hydra-auto-merge.service" carbonUnitNames);
+    assert !(lib.elem "hydra-send-stats.service" carbonUnitNames);
+    assert !(lib.elem "tailscaled.service" carbonUnitNames);
+    assert !(lib.elem "tailscaled.service" carbonHealth.critical_units);
+    assert lib.elem "noauto" carbonCfg.fileSystems."/srv/immich/backups".options;
+    assert lib.elem "x-systemd.automount" carbonCfg.fileSystems."/srv/immich/backups".options;
+    assert lib.elem "noauto" carbonCfg.fileSystems."/srv/immich/upload".options;
+    assert lib.elem "x-systemd.automount" carbonCfg.fileSystems."/srv/immich/upload".options;
     pkgs.runCommand "check-deploy-iroh-eval" { } ''
       touch "$out"
     '';

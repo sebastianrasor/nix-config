@@ -57,6 +57,18 @@ in
         "Music" = "/media/music";
         "Shows" = "/media/shows";
       };
+
+      deploy.rollback.statefulUnits = [
+        {
+          unit = "jellyfin.service";
+          externalMountDeps = [
+            "${config.services.jellyfin.dataDir}/data/backups"
+            "/media/movies"
+            "/media/music"
+            "/media/shows"
+          ];
+        }
+      ];
     };
   };
 }

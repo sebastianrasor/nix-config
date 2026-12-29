@@ -1,56 +1,67 @@
 //! Durable deployment state helpers and system symlink readers.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use deploy_protocol::PhaseReport;
-use serde::Serialize;
-use tempfile::NamedTempFile;
+use deploy_protocol::{DeployPhase, PhaseReport};
+use serde::{Deserialize, Serialize};
 
 const ACTIVE_DEPLOYMENT_FILE: &str = "active-deployment.json";
 const PENDING_REPORTS_DIR: &str = "pending-reports";
 
-fn atomic_write_json<T: Serialize>(
-    dir: &Path,
-    dest: &Path,
-    value: &T,
-    label: &str,
-) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("create state dir {}", dir.display()))?;
-    let payload = serde_json::to_vec(value).with_context(|| format!("serialize {label}"))?;
-    let mut tmp = NamedTempFile::new_in(dir)
-        .with_context(|| format!("create temp file in {}", dir.display()))?;
-    tmp.write_all(&payload)
-        .and_then(|()| tmp.flush())
-        .and_then(|()| tmp.as_file().sync_all())
-        .with_context(|| format!("write {label} temp file"))?;
-    tmp.persist(dest)
-        .map_err(|err| err.error)
-        .with_context(|| format!("persist {label} {}", dest.display()))?;
-    Ok(())
+/// Persisted metadata for an in-flight `deploy-switch` worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveDeploymentRecord {
+    pub deployment_id: u64,
+    pub store_path: String,
+    #[serde(default)]
+    pub previous_path: Option<String>,
+    #[serde(default)]
+    pub is_rollback: bool,
+    #[serde(default)]
+    pub last_phase: Option<DeployPhase>,
 }
 
-/// Path to the persisted active deployment ID marker inside `state_dir`.
+fn atomic_write_json<T: Serialize>(dest: &Path, value: &T, label: &str) -> anyhow::Result<()> {
+    deploy_recovery::write_json_atomic(dest, value)
+        .with_context(|| format!("persist {label} {}", dest.display()))
+}
+
+/// Path to the persisted active deployment marker inside `state_dir`.
 #[must_use]
 pub fn active_deployment_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ACTIVE_DEPLOYMENT_FILE)
 }
 
-/// Atomically persist the active `deployment_id` in `<state_dir>/active-deployment.json`.
+/// Atomically persist `record` in `<state_dir>/active-deployment.json`.
 ///
 /// # Errors
 /// Returns an error if creating `state_dir`, serializing, syncing, or persisting fails.
-pub fn write_active_deployment(state_dir: &Path, deployment_id: u64) -> anyhow::Result<()> {
+pub fn write_active_deployment(
+    state_dir: &Path,
+    record: &ActiveDeploymentRecord,
+) -> anyhow::Result<()> {
     let dest = active_deployment_path(state_dir);
-    atomic_write_json(state_dir, &dest, &deployment_id, "active deployment")
+    atomic_write_json(&dest, record, "active deployment")
 }
 
 /// Read `<state_dir>/active-deployment.json` if present and valid.
+///
+/// Accepts legacy bare-`u64` deployment ID markers written by earlier agent releases.
 #[must_use]
-pub fn read_active_deployment(state_dir: &Path) -> Option<u64> {
+pub fn read_active_deployment(state_dir: &Path) -> Option<ActiveDeploymentRecord> {
     let raw = std::fs::read(active_deployment_path(state_dir)).ok()?;
-    serde_json::from_slice(&raw).ok()
+    if let Ok(record) = serde_json::from_slice::<ActiveDeploymentRecord>(&raw) {
+        return Some(record);
+    }
+    let deployment_id = serde_json::from_slice::<u64>(&raw).ok()?;
+    Some(ActiveDeploymentRecord {
+        deployment_id,
+        store_path: String::new(),
+        previous_path: None,
+        is_rollback: false,
+        last_phase: None,
+    })
 }
 
 /// Remove `<state_dir>/active-deployment.json` if present.
@@ -75,9 +86,8 @@ pub fn pending_report_path(state_dir: &Path, deployment_id: u64) -> PathBuf {
 /// # Errors
 /// Returns an error if creating the directory, serializing, syncing, or persisting fails.
 pub fn write_pending_report(state_dir: &Path, report: &PhaseReport) -> anyhow::Result<()> {
-    let dir = pending_reports_dir(state_dir);
     let dest = pending_report_path(state_dir, report.deployment_id);
-    atomic_write_json(&dir, &dest, report, "pending report")
+    atomic_write_json(&dest, report, "pending report")
 }
 
 /// List all valid pending reports under `<state_dir>/pending-reports`, sorted by `deployment_id`.

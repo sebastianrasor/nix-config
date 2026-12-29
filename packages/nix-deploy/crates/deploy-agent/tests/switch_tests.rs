@@ -1,19 +1,19 @@
 use std::future::{Future, ready};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use deploy_agent::recovery::UnitHealthRecord;
 use deploy_agent::state::{
-    find_previous_generation, list_pending_reports, read_active_deployment,
+    ActiveDeploymentRecord, find_previous_generation, list_pending_reports, read_active_deployment,
     remove_active_deployment, remove_pending_report, write_active_deployment, write_pending_report,
 };
 use deploy_agent::switch::{
-    HostRole, RollbackMode, SleepInhibit, SwitchAction, SwitchConfig, SwitchKind, SwitchOps,
-    SwitchPolicy, execute_switch, read_target_critical_units,
+    HostRole, InhibitGuard, RollbackMode, SleepInhibit, SwitchAction, SwitchConfig, SwitchKind,
+    SwitchOps, SwitchPolicy, execute_switch, read_target_critical_units,
 };
 use deploy_protocol::{DeployPhase, PhaseReport};
 
-#[derive(Default)]
 struct MockState {
     realise_attempts: usize,
     realise_fail_times: usize,
@@ -22,32 +22,59 @@ struct MockState {
     set_profile_fail_paths: Vec<String>,
     verify_ok: bool,
     units_ok: bool,
+    active_system: String,
+    profile_target: Option<String>,
+    now_instant: Instant,
     checked_units: Vec<Vec<String>>,
     phases: Vec<DeployPhase>,
-    actions: Vec<(String, SwitchAction, SleepInhibit)>,
+    actions: Vec<(String, SwitchAction)>,
     profile_sets: Vec<String>,
+    deleted_gens: Vec<String>,
+    gcroots_pinned: Vec<(String, String)>,
+    gcroots_cleaned: bool,
+    inhibit_modes: Vec<SleepInhibit>,
     submitted: Option<PhaseReport>,
+}
+
+impl MockState {
+    fn new(current: &str) -> Self {
+        Self {
+            realise_attempts: 0,
+            realise_fail_times: 0,
+            switch_test_fail_paths: Vec::new(),
+            boot_fail_paths: Vec::new(),
+            set_profile_fail_paths: Vec::new(),
+            verify_ok: true,
+            units_ok: true,
+            active_system: current.to_owned(),
+            profile_target: Some(current.to_owned()),
+            now_instant: Instant::now(),
+            checked_units: Vec::new(),
+            phases: Vec::new(),
+            actions: Vec::new(),
+            profile_sets: Vec::new(),
+            deleted_gens: Vec::new(),
+            gcroots_pinned: Vec::new(),
+            gcroots_cleaned: false,
+            inhibit_modes: Vec::new(),
+            submitted: None,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct FakeOps {
     state: Arc<Mutex<MockState>>,
-    current: String,
     prev_gen: Option<String>,
     target_critical_units: Option<Vec<String>>,
 }
 
 impl FakeOps {
     fn new(current: &str) -> (Self, Arc<Mutex<MockState>>) {
-        let state = Arc::new(Mutex::new(MockState {
-            verify_ok: true,
-            units_ok: true,
-            ..Default::default()
-        }));
+        let state = Arc::new(Mutex::new(MockState::new(current)));
         (
             Self {
                 state: Arc::clone(&state),
-                current: current.to_owned(),
                 prev_gen: Some("/nix/store/aaaa-nixos-system-prev".to_owned()),
                 target_critical_units: None,
             },
@@ -56,13 +83,48 @@ impl FakeOps {
     }
 }
 
+fn healthy_record(unit: &str) -> UnitHealthRecord {
+    UnitHealthRecord {
+        unit: unit.to_owned(),
+        load_state: "loaded".to_owned(),
+        unit_type: "simple".to_owned(),
+        active_state: "active".to_owned(),
+        sub_state: "running".to_owned(),
+        result: "success".to_owned(),
+        exec_main_status: 0,
+        remain_after_exit: false,
+        n_restarts: 0,
+        main_pid: 42,
+        invocation_id: "inv-1".to_owned(),
+    }
+}
+
+fn failed_record(unit: &str) -> UnitHealthRecord {
+    UnitHealthRecord {
+        active_state: "failed".to_owned(),
+        sub_state: "failed".to_owned(),
+        result: "exit-code".to_owned(),
+        exec_main_status: 1,
+        main_pid: 0,
+        ..healthy_record(unit)
+    }
+}
+
 impl SwitchOps for FakeOps {
     fn now_secs(&self) -> i64 {
         1_700_000_000
     }
 
+    fn monotonic_now(&self) -> Instant {
+        self.state.lock().expect("lock").now_instant
+    }
+
     fn current_system(&self) -> Option<String> {
-        Some(self.current.clone())
+        Some(self.state.lock().expect("lock").active_system.clone())
+    }
+
+    fn system_profile_target(&self) -> Option<String> {
+        self.state.lock().expect("lock").profile_target.clone()
     }
 
     fn previous_generation(&self, _current: &str) -> Option<String> {
@@ -78,6 +140,27 @@ impl SwitchOps for FakeOps {
         ready(ok)
     }
 
+    fn pin_gc_root(&self, name: &str, store_path: &str) -> impl Future<Output = bool> + Send {
+        self.state
+            .lock()
+            .expect("lock")
+            .gcroots_pinned
+            .push((name.to_owned(), store_path.to_owned()));
+        ready(true)
+    }
+
+    fn cleanup_gc_roots(&self) {
+        self.state.lock().expect("lock").gcroots_cleaned = true;
+    }
+
+    fn acquire_inhibit_guard(
+        &self,
+        mode: SleepInhibit,
+    ) -> impl Future<Output = InhibitGuard> + Send {
+        self.state.lock().expect("lock").inhibit_modes.push(mode);
+        ready(InhibitGuard::noop())
+    }
+
     fn diff_closures(
         &self,
         _prev: &str,
@@ -90,17 +173,19 @@ impl SwitchOps for FakeOps {
         &self,
         store_path: &str,
         action: SwitchAction,
-        inhibit_sleep: SleepInhibit,
     ) -> impl Future<Output = bool> + Send {
         let ok = {
             let mut st = self.state.lock().expect("lock");
-            st.actions
-                .push((store_path.to_owned(), action, inhibit_sleep));
-            if action == SwitchAction::Boot {
+            st.actions.push((store_path.to_owned(), action));
+            let ok = if action == SwitchAction::Boot {
                 !st.boot_fail_paths.iter().any(|p| p == store_path)
             } else {
                 !st.switch_test_fail_paths.iter().any(|p| p == store_path)
+            };
+            if ok && matches!(action, SwitchAction::Test | SwitchAction::Switch) {
+                store_path.clone_into(&mut st.active_system);
             }
+            ok
         };
         ready(ok)
     }
@@ -109,25 +194,49 @@ impl SwitchOps for FakeOps {
         let ok = {
             let mut st = self.state.lock().expect("lock");
             st.profile_sets.push(store_path.to_owned());
-            !st.set_profile_fail_paths.iter().any(|p| p == store_path)
+            let ok = !st.set_profile_fail_paths.iter().any(|p| p == store_path);
+            if ok {
+                st.profile_target = Some(store_path.to_owned());
+            }
+            ok
         };
         ready(ok)
+    }
+
+    fn delete_generations_for_path(&self, store_path: &str) -> impl Future<Output = bool> + Send {
+        self.state
+            .lock()
+            .expect("lock")
+            .deleted_gens
+            .push(store_path.to_owned());
+        ready(true)
     }
 
     fn target_critical_units(&self, _store_path: &str) -> Option<Vec<String>> {
         self.target_critical_units.clone()
     }
 
-    fn units_active(
+    fn query_unit_health(
         &self,
         units: &[String],
         _timeout: Duration,
-    ) -> impl Future<Output = bool> + Send {
-        let mut st = self.state.lock().expect("lock");
-        st.checked_units.push(units.to_vec());
-        let ok = st.units_ok;
-        drop(st);
-        ready(ok)
+    ) -> impl Future<Output = Option<Vec<UnitHealthRecord>>> + Send {
+        let units_ok = {
+            let mut st = self.state.lock().expect("lock");
+            st.checked_units.push(units.to_vec());
+            st.units_ok
+        };
+        let records = units
+            .iter()
+            .map(|unit| {
+                if units_ok {
+                    healthy_record(unit)
+                } else {
+                    failed_record(unit)
+                }
+            })
+            .collect();
+        ready(Some(records))
     }
 
     fn verify_connectivity(&self, _timeout: Duration) -> impl Future<Output = bool> + Send {
@@ -145,7 +254,8 @@ impl SwitchOps for FakeOps {
         ready(())
     }
 
-    fn sleep(&self, _dur: Duration) -> impl Future<Output = ()> + Send {
+    fn sleep(&self, dur: Duration) -> impl Future<Output = ()> + Send {
+        self.state.lock().expect("lock").now_instant += dur;
         ready(())
     }
 }
@@ -166,6 +276,7 @@ fn base_cfg(tmp: &Path, rollback: RollbackMode, kind: SwitchKind) -> SwitchConfi
             inhibit_sleep: SleepInhibit::Disabled,
         },
         kind,
+        force: false,
     }
 }
 
@@ -189,19 +300,12 @@ async fn rollback_flow_test_verify_commit_succeeds() {
     assert_eq!(
         st.actions,
         vec![
-            (
-                cfg.store_path.clone(),
-                SwitchAction::Test,
-                SleepInhibit::Disabled
-            ),
-            (
-                cfg.store_path.clone(),
-                SwitchAction::Boot,
-                SleepInhibit::Disabled
-            ),
+            (cfg.store_path.clone(), SwitchAction::Test),
+            (cfg.store_path.clone(), SwitchAction::Boot),
         ]
     );
     assert_eq!(st.profile_sets, vec![cfg.store_path]);
+    assert!(st.gcroots_cleaned);
     assert_eq!(
         st.submitted.as_ref().map(|r| r.phase),
         Some(DeployPhase::Succeeded)
@@ -220,13 +324,12 @@ async fn rollback_flow_reverts_when_verify_times_out() {
     let st = st.lock().expect("lock");
     assert!(st.phases.contains(&DeployPhase::RollingBack));
     assert_eq!(st.profile_sets, Vec::<String>::new());
-    // Rollback must never depend on systemd-inhibit even when policy enables sleep inhibition.
+    assert_eq!(st.inhibit_modes, vec![SleepInhibit::Enabled]);
     assert_eq!(
         st.actions.last(),
         Some(&(
             "/nix/store/aaaa-nixos-system-prev".to_owned(),
             SwitchAction::Test,
-            SleepInhibit::Disabled,
         ))
     );
 }
@@ -265,23 +368,18 @@ async fn partial_commit_boot_failure_reverts_profile_and_boot() {
         st.profile_sets,
         vec![cfg.store_path.clone(), prev.to_owned()]
     );
+    assert_eq!(st.deleted_gens, vec![cfg.store_path.clone()]);
     assert_eq!(
         st.actions,
         vec![
-            (
-                cfg.store_path.clone(),
-                SwitchAction::Test,
-                SleepInhibit::Enabled
-            ),
-            (
-                cfg.store_path.clone(),
-                SwitchAction::Boot,
-                SleepInhibit::Enabled
-            ),
-            (prev.to_owned(), SwitchAction::Test, SleepInhibit::Disabled),
-            (prev.to_owned(), SwitchAction::Boot, SleepInhibit::Disabled),
+            (cfg.store_path.clone(), SwitchAction::Test),
+            (cfg.store_path.clone(), SwitchAction::Boot),
+            (prev.to_owned(), SwitchAction::Boot),
+            (prev.to_owned(), SwitchAction::Test),
         ]
     );
+    assert!(st.gcroots_cleaned);
+    drop(st);
 }
 
 #[tokio::test]
@@ -325,7 +423,7 @@ async fn partial_commit_boot_and_rollback_test_failure_still_reverts_profile() {
     );
     assert_eq!(
         st.actions.last(),
-        Some(&(prev.to_owned(), SwitchAction::Boot, SleepInhibit::Disabled))
+        Some(&(prev.to_owned(), SwitchAction::Test))
     );
 }
 
@@ -346,7 +444,7 @@ async fn execute_deploy_rejects_unsafe_store_path() {
         )
     };
     assert_eq!(realise_attempts, 0);
-    assert_eq!(actions, Vec::<(String, SwitchAction, SleepInhibit)>::new());
+    assert_eq!(actions, Vec::<(String, SwitchAction)>::new());
     assert_eq!(profile_sets, Vec::<String>::new());
 }
 
@@ -362,7 +460,7 @@ async fn realise_failure_leaves_system_untouched() {
         (guard.realise_attempts, guard.actions.clone())
     };
     assert_eq!(attempts, 6);
-    assert_eq!(actions, Vec::<(String, SwitchAction, SleepInhibit)>::new());
+    assert_eq!(actions, Vec::<(String, SwitchAction)>::new());
 }
 
 #[tokio::test]
@@ -463,8 +561,15 @@ fn pending_reports_and_active_deployment_round_trip() {
     remove_pending_report(tmp.path(), 20);
     assert_eq!(list_pending_reports(tmp.path()), Vec::<PhaseReport>::new());
 
-    write_active_deployment(tmp.path(), 77).expect("write active");
-    assert_eq!(read_active_deployment(tmp.path()), Some(77));
+    let rec = ActiveDeploymentRecord {
+        deployment_id: 77,
+        store_path: "/nix/store/active".to_owned(),
+        previous_path: Some("/nix/store/prev".to_owned()),
+        is_rollback: false,
+        last_phase: Some(DeployPhase::Switching),
+    };
+    write_active_deployment(tmp.path(), &rec).expect("write active");
+    assert_eq!(read_active_deployment(tmp.path()), Some(rec));
     remove_active_deployment(tmp.path());
     assert_eq!(read_active_deployment(tmp.path()), None);
 }
@@ -553,9 +658,12 @@ async fn verify_generation_prefers_target_critical_units_and_falls_back_when_abs
     let (mut ops, st) = FakeOps::new("/nix/store/aaaa-nixos-system-prev");
     ops.target_critical_units = Some(vec!["NetworkManager.service".to_owned()]);
     assert_eq!(execute_switch(&cfg, &ops).await, DeployPhase::Succeeded);
-    assert_eq!(
-        st.lock().expect("lock").checked_units,
-        vec![vec!["NetworkManager.service".to_owned()]]
+    let checked = st.lock().expect("lock").checked_units.clone();
+    assert_ne!(checked, Vec::<Vec<String>>::new());
+    assert!(
+        checked
+            .iter()
+            .all(|list| list == &vec!["NetworkManager.service".to_owned()])
     );
 
     // Explicit empty target manifest must not fall back to daemon policy.
@@ -564,14 +672,17 @@ async fn verify_generation_prefers_target_critical_units_and_falls_back_when_abs
     assert_eq!(execute_switch(&cfg, &ops).await, DeployPhase::Succeeded);
     assert_eq!(
         st.lock().expect("lock").checked_units,
-        vec![Vec::<String>::new()]
+        Vec::<Vec<String>>::new()
     );
 
     // Absent target manifest (older generation) falls back to daemon policy.
     let (ops, st) = FakeOps::new("/nix/store/aaaa-nixos-system-prev");
     assert_eq!(execute_switch(&cfg, &ops).await, DeployPhase::Succeeded);
-    assert_eq!(
-        st.lock().expect("lock").checked_units,
-        vec![cfg.policy.critical_units]
+    let checked = st.lock().expect("lock").checked_units.clone();
+    assert_ne!(checked, Vec::<Vec<String>>::new());
+    assert!(
+        checked
+            .iter()
+            .all(|list| list == &cfg.policy.critical_units)
     );
 }

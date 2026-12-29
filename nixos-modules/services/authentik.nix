@@ -31,8 +31,22 @@ in
       };
     };
 
-    sebastianrasor.reverse-proxy.proxies."authentik.${constants.domain}" = {
-      public = true;
+    sebastianrasor = {
+      deploy.rollback.statefulUnits = [
+        { unit = "authentik-migrate.service"; }
+        {
+          unit = "authentik.service";
+          soakSecs = 30;
+        }
+        {
+          unit = "authentik-worker.service";
+          soakSecs = 30;
+        }
+      ];
+
+      reverse-proxy.proxies."authentik.${constants.domain}" = {
+        public = true;
+      };
     };
 
     sops = {

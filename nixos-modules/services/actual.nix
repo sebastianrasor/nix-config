@@ -23,8 +23,11 @@ in
       };
     };
 
-    sebastianrasor.reverse-proxy.proxies."actual" =
-      "http://127.0.0.1:${toString config.services.actual.settings.port}";
+    sebastianrasor = {
+      deploy.rollback.statefulUnits = [ { unit = "actual.service"; } ];
+      reverse-proxy.proxies."actual" =
+        "http://127.0.0.1:${toString config.services.actual.settings.port}";
+    };
 
     # I really can't be bothered to try to figure out the best way to persist
     # the individual StateDirectory of a service with DynamicUser enabled.

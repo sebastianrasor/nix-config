@@ -19,6 +19,8 @@ in
     };
 
     sebastianrasor = {
+      deploy.rollback.statefulUnits = [ { unit = "homebox.service"; } ];
+
       persistence.directories = [
         {
           directory = "/var/lib/homebox";

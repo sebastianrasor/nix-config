@@ -13,8 +13,9 @@ use std::time::Duration;
 use anyhow::Context;
 use deploy_protocol::frames::{read_frame, write_frame};
 use deploy_protocol::{
-    AgentMessage, DEPLOY_ALPN, DeployCommand, DeployPhase, PathKind, PhaseReport, ServerMessage,
-    StreamKind, WorkerMessage, WorkerReply, is_safe_store_path,
+    AgentMessage, DEPLOY_ALPN, DeployCommand, DeployPhase, FailedRollbackStage, PathKind,
+    PhaseReport, RecoverySummary, ServerMessage, StreamKind, WorkerMessage, WorkerReply,
+    is_safe_store_path,
 };
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
@@ -27,10 +28,13 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::cache_proxy::{CacheProxyHandle, connection_path_kind, start_cache_proxy};
+use crate::recovery::{
+    RejectedClosureRecord, clear_rejected_closure, find_rejected_closure, record_rejected_closure,
+};
 use crate::state::{
-    list_pending_reports, pending_report_path, read_active_deployment, read_pending_report,
-    read_system_link, remove_active_deployment, remove_pending_report, write_active_deployment,
-    write_pending_report,
+    ActiveDeploymentRecord, list_pending_reports, pending_report_path, read_active_deployment,
+    read_pending_report, read_system_link, remove_active_deployment, remove_pending_report,
+    write_active_deployment, write_pending_report,
 };
 use crate::switch::{HostRole, RollbackMode, SleepInhibit, SwitchPolicy};
 
@@ -99,6 +103,7 @@ pub fn switch_subcommand_args(
     deployment_id: u64,
     store_path: &str,
     rollback_only: bool,
+    force: bool,
 ) -> Vec<std::ffi::OsString> {
     let mut args = vec![
         "switch".into(),
@@ -128,6 +133,8 @@ pub fn switch_subcommand_args(
     }
     if rollback_only {
         args.push("--rollback-only".into());
+    } else if force {
+        args.push("--force".into());
     }
     args
 }
@@ -138,6 +145,7 @@ impl SystemdSwitchLauncher {
         deployment_id: u64,
         store_path: &str,
         rollback_only: bool,
+        force: bool,
     ) -> anyhow::Result<Command> {
         let exe = std::env::current_exe().context("resolve deploy-agent binary path")?;
         let mut cmd = Command::new("systemd-run");
@@ -159,6 +167,7 @@ impl SystemdSwitchLauncher {
             deployment_id,
             store_path,
             rollback_only,
+            force,
         ));
         Ok(cmd)
     }
@@ -197,7 +206,13 @@ impl SwitchLauncher for SystemdSwitchLauncher {
         cache_proxy_url: &str,
         cache_priority: u16,
     ) -> anyhow::Result<()> {
-        let mut cmd = Self::base_args(cfg, deploy.deployment_id, &deploy.store_path, false)?;
+        let mut cmd = Self::base_args(
+            cfg,
+            deploy.deployment_id,
+            &deploy.store_path,
+            false,
+            deploy.force,
+        )?;
         if cfg.policy.role == HostRole::Agent {
             cmd.args([
                 "--cache-proxy-url",
@@ -210,7 +225,7 @@ impl SwitchLauncher for SystemdSwitchLauncher {
     }
 
     async fn launch_rollback(&self, cfg: &DaemonConfig, deployment_id: u64) -> anyhow::Result<()> {
-        let cmd = Self::base_args(cfg, deployment_id, "", true)?;
+        let cmd = Self::base_args(cfg, deployment_id, "", true, false)?;
         Self::run_cmd(cmd).await
     }
 }
@@ -226,14 +241,14 @@ struct SharedState {
     outbox: Mutex<Option<Outbox>>,
     verify_waiters: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     ack_waiters: Mutex<HashMap<u64, oneshot::Sender<()>>>,
-    active_deployment: Mutex<Option<u64>>,
+    active_deployment: Mutex<Option<ActiveDeploymentRecord>>,
     next_nonce: AtomicU64,
     resync_pending: AtomicBool,
     resync_watcher_active: AtomicBool,
 }
 
 impl SharedState {
-    fn new(initial_active: Option<u64>) -> Self {
+    fn new(initial_active: Option<ActiveDeploymentRecord>) -> Self {
         let (conn_tx, _) = watch::channel(None);
         Self {
             conn_tx,
@@ -247,24 +262,73 @@ impl SharedState {
         }
     }
 
-    async fn set_active_deployment(&self, state_dir: &Path, deployment_id: u64) {
+    async fn set_active_deployment(&self, state_dir: &Path, record: ActiveDeploymentRecord) {
         let mut guard = self.active_deployment.lock().await;
-        if let Err(err) = write_active_deployment(state_dir, deployment_id) {
+        if let Err(err) = write_active_deployment(state_dir, &record) {
             tracing::warn!(
-                deployment_id,
+                deployment_id = record.deployment_id,
                 error = %format!("{err:#}"),
                 "failed to persist active-deployment.json"
             );
         }
-        *guard = Some(deployment_id);
+        *guard = Some(record);
+    }
+
+    async fn update_active_phase(&self, state_dir: &Path, report: &PhaseReport) {
+        let mut guard = self.active_deployment.lock().await;
+        let record = if let Some(mut existing) = guard
+            .take()
+            .filter(|rec| rec.deployment_id == report.deployment_id)
+        {
+            if existing.store_path.is_empty() {
+                existing.store_path.clone_from(&report.store_path);
+            }
+            if existing.previous_path.is_none() {
+                existing.previous_path.clone_from(&report.previous_path);
+            }
+            existing.last_phase = Some(report.phase);
+            existing
+        } else {
+            ActiveDeploymentRecord {
+                deployment_id: report.deployment_id,
+                store_path: report.store_path.clone(),
+                previous_path: report.previous_path.clone(),
+                is_rollback: false,
+                last_phase: Some(report.phase),
+            }
+        };
+        if let Err(err) = write_active_deployment(state_dir, &record) {
+            tracing::warn!(
+                deployment_id = record.deployment_id,
+                error = %format!("{err:#}"),
+                "failed to update active-deployment.json"
+            );
+        }
+        *guard = Some(record);
     }
 
     async fn clear_active_deployment(&self, state_dir: &Path, only_if_matches: Option<u64>) {
         let mut guard = self.active_deployment.lock().await;
-        if only_if_matches.is_none_or(|id| *guard == Some(id)) {
+        if only_if_matches.is_none_or(|id| guard.as_ref().map(|r| r.deployment_id) == Some(id)) {
             remove_active_deployment(state_dir);
             *guard = None;
         }
+    }
+
+    async fn take_active_if_matches(
+        &self,
+        state_dir: &Path,
+        only_if_matches: Option<u64>,
+    ) -> Option<ActiveDeploymentRecord> {
+        let mut guard = self.active_deployment.lock().await;
+        let cur = guard.as_ref()?;
+        if only_if_matches.is_some_and(|id| cur.deployment_id != id) {
+            return None;
+        }
+        let rec = guard.take();
+        drop(guard);
+        remove_active_deployment(state_dir);
+        rec
     }
 
     async fn send_control(&self, msg: AgentMessage) -> bool {
@@ -409,9 +473,7 @@ async fn handle_worker_conn(
                     .clear_active_deployment(&state_dir, Some(report.deployment_id))
                     .await;
             } else {
-                state
-                    .set_active_deployment(&state_dir, report.deployment_id)
-                    .await;
+                state.update_active_phase(&state_dir, &report).await;
             }
             let _ = state.send_control(AgentMessage::PhaseUpdate(report)).await;
             Some(WorkerReply::Ok)
@@ -449,6 +511,16 @@ async fn handle_final_report(
             "failed to persist pending report"
         );
         return None;
+    }
+    if report.phase == DeployPhase::Succeeded {
+        let now = jiff::Timestamp::now().as_second();
+        if let Err(err) = clear_rejected_closure(state_dir, &report.store_path, now) {
+            tracing::warn!(
+                deployment_id = dep_id,
+                error = %format!("{err:#}"),
+                "failed to clear rejected closure on success"
+            );
+        }
     }
     state.clear_active_deployment(state_dir, Some(dep_id)).await;
 
@@ -601,8 +673,123 @@ async fn write_session_handshake<W: AsyncWrite + Unpin + Send>(
     Ok(())
 }
 
+async fn reap_abandoned_active_deployment(
+    state_dir: &Path,
+    state: &SharedState,
+    only_if_matches: Option<u64>,
+    now: i64,
+) {
+    let Some(rec) = state
+        .take_active_if_matches(state_dir, only_if_matches)
+        .await
+    else {
+        return;
+    };
+    if pending_report_path(state_dir, rec.deployment_id).exists() {
+        return;
+    }
+    let (phase, recovery, quarantined) = if !rec.is_rollback
+        && matches!(rec.last_phase, None | Some(DeployPhase::Realising))
+    {
+        (DeployPhase::FailedRealise, None, false)
+    } else {
+        let q = !rec.is_rollback && !rec.store_path.is_empty();
+        if q && let Err(err) = record_rejected_closure(
+            state_dir,
+            RejectedClosureRecord {
+                store_path: rec.store_path.clone(),
+                deployment_id: rec.deployment_id,
+                rejected_at: now,
+                reason: "abandoned in flight".to_owned(),
+                failed_stage: Some(FailedRollbackStage::AbandonedInFlight),
+            },
+        ) {
+            tracing::warn!(
+                deployment_id = rec.deployment_id,
+                error = %format!("{err:#}"),
+                "failed to persist rejected closure for abandoned switch"
+            );
+        }
+        (
+            DeployPhase::FailedRollback,
+            Some(RecoverySummary {
+                failed_stage: Some(FailedRollbackStage::AbandonedInFlight),
+                detail: Some("deploy-switch exited without writing a completion report".to_owned()),
+                ..RecoverySummary::default()
+            }),
+            q,
+        )
+    };
+    let report = PhaseReport {
+        deployment_id: rec.deployment_id,
+        store_path: if rec.store_path.is_empty() {
+            "unknown".to_owned()
+        } else {
+            rec.store_path
+        },
+        previous_path: rec.previous_path,
+        phase,
+        started_at: now,
+        finished_at: Some(now),
+        diff: None,
+        recovery,
+        quarantined,
+    };
+    if let Err(err) = write_pending_report(state_dir, &report) {
+        tracing::error!(
+            deployment_id = rec.deployment_id,
+            error = %format!("{err:#}"),
+            "failed to persist abandoned-switch report"
+        );
+    }
+    let _ = state
+        .send_control(AgentMessage::PendingReport(report))
+        .await;
+}
+
+fn spawn_unit_exit_watcher<L: SwitchLauncher>(
+    state_dir: PathBuf,
+    state: Arc<SharedState>,
+    launcher: Arc<L>,
+    shutdown: CancellationToken,
+    deployment_id: u64,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(RESYNC_POLL_INTERVAL) => {}
+            }
+            let matches = state
+                .active_deployment
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|rec| rec.deployment_id == deployment_id);
+            if !matches {
+                return;
+            }
+            if !launcher.is_active().await {
+                reap_abandoned_active_deployment(
+                    &state_dir,
+                    &state,
+                    Some(deployment_id),
+                    jiff::Timestamp::now().as_second(),
+                )
+                .await;
+                return;
+            }
+        }
+    });
+}
+
 async fn build_hello(cfg: &DaemonConfig, conn: &Connection, state: &SharedState) -> AgentMessage {
-    let active_deployment_id = *state.active_deployment.lock().await;
+    let active_deployment_id = state
+        .active_deployment
+        .lock()
+        .await
+        .as_ref()
+        .map(|rec| rec.deployment_id);
     AgentMessage::Hello {
         host: cfg.host.clone(),
         current_system: read_system_link("/run/current-system"),
@@ -749,6 +936,91 @@ async fn replay_if_pending_report(
     true
 }
 
+async fn persist_and_send_report(
+    cfg: &DaemonConfig,
+    state: &SharedState,
+    report: PhaseReport,
+    label: &str,
+) {
+    if let Err(err) = write_pending_report(&cfg.state_dir, &report) {
+        tracing::error!(
+            deployment_id = report.deployment_id,
+            error = %format!("{err:#}"),
+            "failed to persist {label} report"
+        );
+    }
+    let _ = state
+        .send_control(AgentMessage::PendingReport(report))
+        .await;
+}
+
+async fn reject_if_quarantined(
+    cfg: &DaemonConfig,
+    state: &SharedState,
+    deploy: &DeployCommand,
+    current: Option<&str>,
+    now: i64,
+) -> bool {
+    if deploy.force {
+        return false;
+    }
+    let Some(rej) = find_rejected_closure(&cfg.state_dir, &deploy.store_path, now) else {
+        return false;
+    };
+    let report = PhaseReport {
+        deployment_id: deploy.deployment_id,
+        store_path: deploy.store_path.clone(),
+        previous_path: current.map(str::to_owned),
+        phase: DeployPhase::RejectedByAgent,
+        started_at: now,
+        finished_at: Some(now),
+        diff: None,
+        recovery: Some(RecoverySummary {
+            failed_stage: rej.failed_stage,
+            detail: Some(format!(
+                "closure rejected after prior failure in deployment #{}: {}",
+                rej.deployment_id, rej.reason
+            )),
+            ..RecoverySummary::default()
+        }),
+        quarantined: true,
+    };
+    persist_and_send_report(cfg, state, report, "rejected-by-agent").await;
+    true
+}
+
+async fn complete_if_already_current(
+    cfg: &DaemonConfig,
+    state: &SharedState,
+    deploy: &DeployCommand,
+    current: Option<&str>,
+    now: i64,
+) -> bool {
+    if deploy.force || current != Some(deploy.store_path.as_str()) {
+        return false;
+    }
+    if let Err(err) = clear_rejected_closure(&cfg.state_dir, &deploy.store_path, now) {
+        tracing::warn!(
+            deployment_id = deploy.deployment_id,
+            error = %format!("{err:#}"),
+            "failed to clear rejected closure on already-current deploy"
+        );
+    }
+    let report = PhaseReport {
+        deployment_id: deploy.deployment_id,
+        store_path: deploy.store_path.clone(),
+        previous_path: current.map(str::to_owned),
+        phase: DeployPhase::Succeeded,
+        started_at: now,
+        finished_at: Some(now),
+        diff: None,
+        recovery: None,
+        quarantined: false,
+    };
+    persist_and_send_report(cfg, state, report, "already-current").await;
+    true
+}
+
 async fn handle_deploy_cmd<L: SwitchLauncher>(
     cfg: &DaemonConfig,
     conn: &Connection,
@@ -787,29 +1059,11 @@ async fn handle_deploy_cmd<L: SwitchLauncher>(
         .await;
         return;
     }
-    if !deploy.force && current.as_deref() == Some(deploy.store_path.as_str()) {
-        let now = jiff::Timestamp::now().as_second();
-        let report = PhaseReport {
-            deployment_id: deploy.deployment_id,
-            store_path: deploy.store_path,
-            previous_path: current,
-            phase: DeployPhase::Succeeded,
-            started_at: now,
-            finished_at: Some(now),
-            diff: None,
-            recovery: None,
-            quarantined: false,
-        };
-        if let Err(err) = write_pending_report(&cfg.state_dir, &report) {
-            tracing::error!(
-                deployment_id = deploy.deployment_id,
-                error = %format!("{err:#}"),
-                "failed to persist already-current report"
-            );
-        }
-        let _ = state
-            .send_control(AgentMessage::PendingReport(report))
-            .await;
+    let now = jiff::Timestamp::now().as_second();
+    if reject_if_quarantined(cfg, state, &deploy, current.as_deref(), now).await {
+        return;
+    }
+    if complete_if_already_current(cfg, state, &deploy, current.as_deref(), now).await {
         return;
     }
     let prio = if connection_path_kind(conn) == PathKind::Direct {
@@ -818,7 +1072,16 @@ async fn handle_deploy_cmd<L: SwitchLauncher>(
         proxy.current_priority()
     };
     state
-        .set_active_deployment(&cfg.state_dir, deploy.deployment_id)
+        .set_active_deployment(
+            &cfg.state_dir,
+            ActiveDeploymentRecord {
+                deployment_id: deploy.deployment_id,
+                store_path: deploy.store_path.clone(),
+                previous_path: current.clone(),
+                is_rollback: false,
+                last_phase: None,
+            },
+        )
         .await;
     if let Err(err) = launcher
         .launch_deploy(cfg, &deploy, &proxy.url(), prio)
@@ -841,6 +1104,14 @@ async fn handle_deploy_cmd<L: SwitchLauncher>(
             DeployPhase::FailedSwitch,
         )
         .await;
+    } else {
+        spawn_unit_exit_watcher(
+            cfg.state_dir.clone(),
+            Arc::clone(state),
+            Arc::clone(launcher),
+            session_cancel.clone(),
+            deploy.deployment_id,
+        );
     }
 }
 
@@ -863,8 +1134,18 @@ async fn handle_rollback_cmd<L: SwitchLauncher>(
         schedule_resync(cfg, conn, state, launcher, session_cancel);
         return;
     }
+    let current = read_system_link("/run/current-system");
     state
-        .set_active_deployment(&cfg.state_dir, deployment_id)
+        .set_active_deployment(
+            &cfg.state_dir,
+            ActiveDeploymentRecord {
+                deployment_id,
+                store_path: String::new(),
+                previous_path: current.clone(),
+                is_rollback: true,
+                last_phase: None,
+            },
+        )
         .await;
     if let Err(err) = launcher.launch_rollback(cfg, deployment_id).await {
         state
@@ -875,7 +1156,6 @@ async fn handle_rollback_cmd<L: SwitchLauncher>(
             error = %format!("{err:#}"),
             "failed to launch rollback switch"
         );
-        let current = read_system_link("/run/current-system");
         let store_path = current.clone().unwrap_or_else(|| "unknown".to_owned());
         report_launch_failure(
             cfg,
@@ -886,6 +1166,14 @@ async fn handle_rollback_cmd<L: SwitchLauncher>(
             DeployPhase::FailedRollback,
         )
         .await;
+    } else {
+        spawn_unit_exit_watcher(
+            cfg.state_dir.clone(),
+            Arc::clone(state),
+            Arc::clone(launcher),
+            session_cancel.clone(),
+            deployment_id,
+        );
     }
 }
 
@@ -1041,17 +1329,13 @@ pub async fn run_agent_with_endpoint<L: SwitchLauncher>(
     std::fs::create_dir_all(&cfg.state_dir)
         .with_context(|| format!("create state dir {}", cfg.state_dir.display()))?;
     let expected_uid = own_uid()?;
-    let initial_active = if launcher.is_active().await {
-        read_active_deployment(&cfg.state_dir)
-    } else {
-        remove_active_deployment(&cfg.state_dir);
-        None
-    };
+    let active_at_boot = read_active_deployment(&cfg.state_dir);
+    let unit_active_at_boot = launcher.is_active().await;
 
     register_mdns(cfg, &endpoint);
 
     let launcher = Arc::new(launcher);
-    let state = Arc::new(SharedState::new(initial_active));
+    let state = Arc::new(SharedState::new(active_at_boot));
     let proxy = start_cache_proxy(state.conn_tx.subscribe(), shutdown.clone()).await?;
     let (worker_listener, worker_socket_id) = bind_worker_socket(&cfg.worker_socket)?;
     let worker_task = spawn_worker_accept_loop(
@@ -1063,6 +1347,15 @@ pub async fn run_agent_with_endpoint<L: SwitchLauncher>(
     );
 
     let _ = sd_notify::notify(false, &[sd_notify::NotifyState::Ready]);
+    if !unit_active_at_boot {
+        reap_abandoned_active_deployment(
+            &cfg.state_dir,
+            &state,
+            None,
+            jiff::Timestamp::now().as_second(),
+        )
+        .await;
+    }
     tracing::info!(
         host = %cfg.host,
         endpoint_id = %endpoint.id(),
@@ -1139,13 +1432,39 @@ mod tests {
     async fn active_deployment_persists_and_checks_matching_id() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = SharedState::new(None);
-        state.set_active_deployment(tmp.path(), 42).await;
-        assert_eq!(read_active_deployment(tmp.path()), Some(42));
+        let rec = ActiveDeploymentRecord {
+            deployment_id: 42,
+            store_path: "/nix/store/next".to_owned(),
+            previous_path: Some("/nix/store/prev".to_owned()),
+            is_rollback: false,
+            last_phase: Some(DeployPhase::Realising),
+        };
+        state.set_active_deployment(tmp.path(), rec.clone()).await;
+        assert_eq!(read_active_deployment(tmp.path()), Some(rec.clone()));
+
+        // PhaseUpdate preserves store_path and previous_path while updating last_phase.
+        state
+            .update_active_phase(tmp.path(), &sample_report(42, DeployPhase::Switching))
+            .await;
+        let updated = read_active_deployment(tmp.path()).expect("updated");
+        assert_eq!(updated.store_path, "/nix/store/next");
+        assert_eq!(updated.last_phase, Some(DeployPhase::Switching));
 
         // Mismatched terminal ID must not clear deployment 42.
         state.clear_active_deployment(tmp.path(), Some(41)).await;
-        assert_eq!(read_active_deployment(tmp.path()), Some(42));
-        assert_eq!(*state.active_deployment.lock().await, Some(42));
+        assert_eq!(
+            read_active_deployment(tmp.path()).map(|r| r.deployment_id),
+            Some(42)
+        );
+        assert_eq!(
+            state
+                .active_deployment
+                .lock()
+                .await
+                .as_ref()
+                .map(|r| r.deployment_id),
+            Some(42)
+        );
 
         state.clear_active_deployment(tmp.path(), Some(42)).await;
         assert_eq!(read_active_deployment(tmp.path()), None);
@@ -1195,7 +1514,13 @@ mod tests {
     #[tokio::test]
     async fn final_report_and_terminal_phase_update_isolate_ids() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(SharedState::new(Some(10)));
+        let state = Arc::new(SharedState::new(Some(ActiveDeploymentRecord {
+            deployment_id: 10,
+            store_path: "/nix/store/active".to_owned(),
+            previous_path: None,
+            is_rollback: false,
+            last_phase: Some(DeployPhase::Switching),
+        })));
         let sock = tmp.path().join("sub").join("worker.sock");
         let (listener, sock_id) = bind_worker_socket(&sock).expect("bind worker socket");
         let mode = std::fs::metadata(sock.parent().expect("parent"))
@@ -1230,7 +1555,15 @@ mod tests {
         assert_eq!(reply, WorkerReply::Ok);
         server_task.await.expect("server");
         // Terminal report for deployment 9 must not clear active deployment 10.
-        assert_eq!(*state.active_deployment.lock().await, Some(10));
+        assert_eq!(
+            state
+                .active_deployment
+                .lock()
+                .await
+                .as_ref()
+                .map(|r| r.deployment_id),
+            Some(10)
+        );
 
         // Replacing the socket path atomically (before the old inode is freed) guarantees a
         // distinct (dev, ino) so remove_socket_if_matches must leave the replacement intact.
@@ -1394,5 +1727,183 @@ mod tests {
             Some(AgentMessage::PendingReport(pending))
         );
         assert!(!replay_if_pending_report(&cfg, &state, 89).await);
+    }
+
+    #[tokio::test]
+    async fn rejected_closure_blocks_deploy_unless_forced() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_, server_id) = deploy_protocol::keys::generate_keypair();
+        let cfg = DaemonConfig {
+            host: "nephele".to_owned(),
+            server_endpoint_id: server_id,
+            state_dir: tmp.path().to_path_buf(),
+            worker_socket: tmp.path().join("worker.sock"),
+            policy: SwitchPolicy {
+                role: HostRole::Agent,
+                rollback: RollbackMode::Enabled,
+                confirm_timeout_secs: 10,
+                critical_units: Vec::new(),
+                inhibit_sleep: SleepInhibit::Disabled,
+            },
+            server_addr_hints: Vec::new(),
+            mdns: MdnsMode::Disabled,
+        };
+        let state = SharedState::new(None);
+        let (control_tx, mut control_rx) = mpsc::channel(4);
+        let (log_tx, _log_rx) = mpsc::channel(1);
+        *state.outbox.lock().await = Some(Outbox { control_tx, log_tx });
+
+        let bad_path = "/nix/store/bad-nixos-system";
+        let now = 1_700_000_000_i64;
+        record_rejected_closure(
+            tmp.path(),
+            RejectedClosureRecord {
+                store_path: bad_path.to_owned(),
+                deployment_id: 12,
+                rejected_at: now,
+                reason: "rollback failed".to_owned(),
+                failed_stage: Some(FailedRollbackStage::StateRecoveryDisabled),
+            },
+        )
+        .expect("record rejection");
+
+        let normal = DeployCommand {
+            deployment_id: 13,
+            store_path: bad_path.to_owned(),
+            build_id: None,
+            force: false,
+        };
+        assert!(reject_if_quarantined(&cfg, &state, &normal, None, now).await);
+        match control_rx.recv().await {
+            Some(AgentMessage::PendingReport(report)) => {
+                assert_eq!(report.phase, DeployPhase::RejectedByAgent);
+                assert!(report.quarantined);
+            }
+            other => panic!("expected RejectedByAgent pending report, got {other:?}"),
+        }
+
+        let forced = DeployCommand {
+            force: true,
+            ..normal
+        };
+        assert!(!reject_if_quarantined(&cfg, &state, &forced, None, now).await);
+    }
+
+    #[tokio::test]
+    async fn reap_abandoned_active_deployment_classifies_phase_and_quarantine() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = SharedState::new(Some(ActiveDeploymentRecord {
+            deployment_id: 31,
+            store_path: "/nix/store/realise-crash".to_owned(),
+            previous_path: None,
+            is_rollback: false,
+            last_phase: Some(DeployPhase::Realising),
+        }));
+        let (control_tx, mut control_rx) = mpsc::channel(4);
+        let (log_tx, _log_rx) = mpsc::channel(1);
+        *state.outbox.lock().await = Some(Outbox { control_tx, log_tx });
+
+        reap_abandoned_active_deployment(tmp.path(), &state, None, 1_700_000_000).await;
+        match control_rx.recv().await {
+            Some(AgentMessage::PendingReport(report)) => {
+                assert_eq!(report.phase, DeployPhase::FailedRealise);
+                assert!(!report.quarantined);
+            }
+            other => panic!("expected FailedRealise report, got {other:?}"),
+        }
+        assert!(
+            find_rejected_closure(tmp.path(), "/nix/store/realise-crash", 1_700_000_000).is_none()
+        );
+
+        state
+            .set_active_deployment(
+                tmp.path(),
+                ActiveDeploymentRecord {
+                    deployment_id: 32,
+                    store_path: "/nix/store/switch-crash".to_owned(),
+                    previous_path: Some("/nix/store/prev".to_owned()),
+                    is_rollback: false,
+                    last_phase: Some(DeployPhase::Switching),
+                },
+            )
+            .await;
+        reap_abandoned_active_deployment(tmp.path(), &state, Some(32), 1_700_000_010).await;
+        match control_rx.recv().await {
+            Some(AgentMessage::PendingReport(report)) => {
+                assert_eq!(report.phase, DeployPhase::FailedRollback);
+                assert!(report.quarantined);
+                assert_eq!(
+                    report.recovery.and_then(|r| r.failed_stage),
+                    Some(FailedRollbackStage::AbandonedInFlight)
+                );
+            }
+            other => panic!("expected FailedRollback report, got {other:?}"),
+        }
+        assert!(
+            find_rejected_closure(tmp.path(), "/nix/store/switch-crash", 1_700_000_010).is_some()
+        );
+    }
+
+    struct InactiveLauncher;
+
+    impl SwitchLauncher for InactiveLauncher {
+        fn is_active(&self) -> impl Future<Output = bool> + Send {
+            std::future::ready(false)
+        }
+
+        fn launch_deploy(
+            &self,
+            _cfg: &DaemonConfig,
+            _cmd: &DeployCommand,
+            _cache_proxy_url: &str,
+            _cache_priority: u16,
+        ) -> impl Future<Output = anyhow::Result<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn launch_rollback(
+            &self,
+            _cfg: &DaemonConfig,
+            _deployment_id: u64,
+        ) -> impl Future<Output = anyhow::Result<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn unit_exit_watcher_reaps_inactive_switch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(SharedState::new(Some(ActiveDeploymentRecord {
+            deployment_id: 44,
+            store_path: "/nix/store/vanished".to_owned(),
+            previous_path: None,
+            is_rollback: false,
+            last_phase: Some(DeployPhase::Switching),
+        })));
+        let (control_tx, mut control_rx) = mpsc::channel(4);
+        let (log_tx, _log_rx) = mpsc::channel(1);
+        *state.outbox.lock().await = Some(Outbox { control_tx, log_tx });
+        let cancel = CancellationToken::new();
+        spawn_unit_exit_watcher(
+            tmp.path().to_path_buf(),
+            Arc::clone(&state),
+            Arc::new(InactiveLauncher),
+            cancel.clone(),
+            44,
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(3), control_rx.recv())
+            .await
+            .expect("watcher timeout")
+            .expect("report");
+        assert!(matches!(
+            msg,
+            AgentMessage::PendingReport(PhaseReport {
+                deployment_id: 44,
+                phase: DeployPhase::FailedRollback,
+                quarantined: true,
+                ..
+            })
+        ));
+        cancel.cancel();
     }
 }

@@ -53,6 +53,15 @@ in
     server.enable = lib.mkEnableOption "NixOS deployment server";
     client.enable = lib.mkEnableOption "pull-based NixOS deployment agent";
 
+    peerHoldScope = lib.mkOption {
+      type = lib.types.enum [
+        "fleet-shared"
+        "peripheral"
+      ];
+      default = "peripheral";
+      description = "Whether this host holds fleet-shared rollback recovery peers during deployment.";
+    };
+
     iroh = {
       endpointId = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -103,6 +112,37 @@ in
         default = defaultCriticalUnits;
         description = "Systemd units that must be active before committing a generation (never include tailscaled).";
       };
+
+      soakSecs = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 15;
+        description = "Default continuous stability soak window in seconds before committing a generation.";
+      };
+
+      statefulUnits = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              unit = lib.mkOption {
+                type = lib.types.str;
+                description = "Systemd unit name to monitor during deploy and rollback verification.";
+              };
+              externalMountDeps = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                description = "External mount paths (e.g. NFS/UNAS) required by this unit.";
+              };
+              soakSecs = lib.mkOption {
+                type = lib.types.nullOr lib.types.ints.unsigned;
+                default = null;
+                description = "Optional per-unit continuous stability soak override in seconds.";
+              };
+            };
+          }
+        );
+        default = [ ];
+        description = "Co-located stateful service units monitored during deploy and rollback verification.";
+      };
     };
   };
 
@@ -141,8 +181,23 @@ in
     })
 
     (lib.mkIf irohClientActive {
-      environment.etc."deploy-agent/critical-units.json".text =
-        builtins.toJSON cfg.rollback.criticalUnits;
+      environment.etc = {
+        "deploy-agent/critical-units.json".text = builtins.toJSON cfg.rollback.criticalUnits;
+        "deploy-agent/health-units.json".text = builtins.toJSON {
+          soak_secs = cfg.rollback.soakSecs;
+          unas_host =
+            if config.sebastianrasor.unas.enable or false then config.sebastianrasor.unas.host else null;
+          critical_units = cfg.rollback.criticalUnits;
+          stateful_units = map (
+            spec:
+            {
+              inherit (spec) unit;
+              external_mount_deps = spec.externalMountDeps;
+            }
+            // lib.optionalAttrs (spec.soakSecs != null) { soak_secs = spec.soakSecs; }
+          ) cfg.rollback.statefulUnits;
+        };
+      };
 
       sops.secrets."deploy/irohKeys/${hostName}" = lib.mkIf (cfg.iroh.secretKeyFile == null) {
         owner = "root";

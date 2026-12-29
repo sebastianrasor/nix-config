@@ -101,6 +101,8 @@ struct SwitchArgs {
     cache_priority: u16,
     #[arg(long)]
     rollback_only: bool,
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -187,6 +189,7 @@ async fn run() -> anyhow::Result<ExitCode> {
                 } else {
                     SwitchKind::Deploy
                 },
+                force: args.force,
             };
             let is_rollback_only = cfg.kind == SwitchKind::RollbackOnly;
             let (ops, mut log_task) =
@@ -305,6 +308,7 @@ mod tests {
             42,
             "/nix/store/next",
             false,
+            true,
         ));
         let parsed = Cli::try_parse_from(argv).expect("parse switch args with rollback enabled");
         let Commands::Switch(switch_args) = parsed.command else {
@@ -313,10 +317,11 @@ mod tests {
         let (_, _, policy) = switch_args.common.into_parts();
         assert_eq!(policy, enabled_cfg.policy);
         assert!(!switch_args.rollback_only);
+        assert!(switch_args.force);
 
         let disabled_cfg = test_daemon_cfg(RollbackMode::Disabled);
         let mut argv = vec![OsString::from("deploy-agent")];
-        argv.extend(switch_subcommand_args(&disabled_cfg, 43, "", true));
+        argv.extend(switch_subcommand_args(&disabled_cfg, 43, "", true, true));
         let parsed = Cli::try_parse_from(argv).expect("parse switch args with rollback disabled");
         let Commands::Switch(switch_args) = parsed.command else {
             panic!("expected switch subcommand");
@@ -324,5 +329,6 @@ mod tests {
         let (_, _, policy) = switch_args.common.into_parts();
         assert_eq!(policy, disabled_cfg.policy);
         assert!(switch_args.rollback_only);
+        assert!(!switch_args.force);
     }
 }

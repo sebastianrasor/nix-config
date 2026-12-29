@@ -41,6 +41,8 @@ in
           "bind"
           "_netdev"
           "nofail"
+          "noauto"
+          "x-systemd.automount"
         ];
         depends = [ "/media/immich" ];
       };
@@ -51,6 +53,8 @@ in
           "bind"
           "_netdev"
           "nofail"
+          "noauto"
+          "x-systemd.automount"
         ];
         depends = [ "/media/immich" ];
       };
@@ -73,6 +77,20 @@ in
       };
 
       unas.mounts."Immich" = "/media/immich";
+
+      deploy.rollback.statefulUnits = [
+        { unit = "redis-immich.service"; }
+        { unit = "immich-machine-learning.service"; }
+        {
+          unit = "immich-server.service";
+          externalMountDeps = [
+            "/media/immich"
+            "/srv/immich/backups"
+            "/srv/immich/upload"
+          ];
+          soakSecs = 30;
+        }
+      ];
     };
 
     sebastianrasor.persistence.directories = [

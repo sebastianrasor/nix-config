@@ -53,17 +53,30 @@ in
       '';
     };
 
-    sebastianrasor.persistence.directories = [
-      {
-        inherit (config.services.paperless) user;
-        directory = config.services.paperless.dataDir;
-      }
-    ];
+    sebastianrasor = {
+      deploy.rollback.statefulUnits = [
+        { unit = "redis-paperless.service"; }
+        { unit = "paperless-scheduler.service"; }
+        { unit = "paperless-consumer.service"; }
+        { unit = "paperless-task-queue.service"; }
+        {
+          unit = "paperless-web.service";
+          soakSecs = 30;
+        }
+      ];
 
-    sebastianrasor.reverse-proxy.proxies."paperless" = {
-      target = "http://127.0.0.1:${toString config.services.paperless.port}";
-      maxBodySize = "200m";
-      timeout = "300s";
+      persistence.directories = [
+        {
+          inherit (config.services.paperless) user;
+          directory = config.services.paperless.dataDir;
+        }
+      ];
+
+      reverse-proxy.proxies."paperless" = {
+        target = "http://127.0.0.1:${toString config.services.paperless.port}";
+        maxBodySize = "200m";
+        timeout = "300s";
+      };
     };
   };
 }

@@ -61,9 +61,12 @@
     };
     authentik.enable = true;
     cheaters-swear-jar.enable = true;
-    deploy.iroh = {
-      endpointId = "be5292dfbd30bfa2d2ccee2d4cdc41d32061dec759782d97191237258b02f120";
-      serverEndpointId = "5fec9267e05d61a7d08e7cfaaf892a51d5d6a23714828bc92a138e8d5eb5c5d1";
+    deploy = {
+      iroh = {
+        endpointId = "be5292dfbd30bfa2d2ccee2d4cdc41d32061dec759782d97191237258b02f120";
+        serverEndpointId = "5fec9267e05d61a7d08e7cfaaf892a51d5d6a23714828bc92a138e8d5eb5c5d1";
+      };
+      rollback.confirmTimeoutSeconds = 90;
     };
     harmonia.enable = true;
     headscale.enable = true;

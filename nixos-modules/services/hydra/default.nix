@@ -44,6 +44,19 @@ let
     ))
     lib.concatLists
   ];
+  fleetSharedPeerArgs = lib.pipe self.nixosConfigurations [
+    (lib.mapAttrsToList (
+      host: hostCfg:
+      let
+        d = hostCfg.config.sebastianrasor.deploy;
+      in
+      lib.optionals (d.iroh.endpointId != null && d.peerHoldScope == "fleet-shared") [
+        "--fleet-shared-peer"
+        host
+      ]
+    ))
+    lib.concatLists
+  ];
 
   allowedSignersFile = pkgs.writeText "hydra-allowed-signers" (
     lib.concatMapStringsSep "\n" (
@@ -206,6 +219,15 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    sebastianrasor.deploy.rollback.statefulUnits = [
+      { unit = "hydra-init.service"; }
+      { unit = "hydra-queue-runner.service"; }
+      { unit = "hydra-evaluator.service"; }
+      { unit = "hydra-notify.service"; }
+      { unit = "hydra-ws.service"; }
+    ]
+    ++ lib.optional config.services.hydra-builder.enable { unit = "hydra-builder.service"; };
+
     assertions = [
       {
         assertion = !cfg.readOnlyProxy.enable || config.services.nginx.enable;
@@ -431,6 +453,7 @@ in
               )
               ++ lib.optional (!deployCfg.iroh.mdns.enable) "--disable-mdns"
               ++ irohPeerArgs
+              ++ fleetSharedPeerArgs
               ++ githubAppArgs
             );
           };

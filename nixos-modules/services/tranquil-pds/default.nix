@@ -89,6 +89,8 @@ in
     };
 
     sebastianrasor = {
+      deploy.rollback.statefulUnits = [ { unit = "tranquil-pds.service"; } ];
+
       persistence.directories = [
         {
           directory = config.services.tranquil-pds.dataDir;

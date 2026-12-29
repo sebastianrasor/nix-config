@@ -41,6 +41,7 @@ in
     };
 
     sebastianrasor = {
+      deploy.rollback.statefulUnits = [ { unit = "vaultwarden.service"; } ];
       persistence.directories = [ "/var/lib/vaultwarden" ];
       reverse-proxy.proxies."vaultwarden" =
         "http://127.0.0.1:${toString config.services.vaultwarden.config.ROCKET_PORT}";

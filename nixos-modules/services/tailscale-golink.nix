@@ -78,14 +78,18 @@ in
       };
     };
 
-    sebastianrasor.persistence.directories = [
-      {
-        directory = dataDir;
-        user = "golink";
-        group = "golink";
-        mode = "0750";
-      }
-    ];
+    sebastianrasor = {
+      deploy.rollback.statefulUnits = [ { unit = "golink.service"; } ];
+
+      persistence.directories = [
+        {
+          directory = dataDir;
+          user = "golink";
+          group = "golink";
+          mode = "0750";
+        }
+      ];
+    };
 
     sops.secrets."tailscale/authKey" = { };
   };

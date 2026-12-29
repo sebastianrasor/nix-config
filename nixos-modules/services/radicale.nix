@@ -30,6 +30,13 @@ in
 
       unas.mounts."Radicale" = "/media/radicale";
 
+      deploy.rollback.statefulUnits = [
+        {
+          unit = "radicale.service";
+          externalMountDeps = [ "/media/radicale" ];
+        }
+      ];
+
       persistence.directories = [
         (
           if lib.hasAttrByPath [ "storage" "filesystem_folder" ] config.services.radicale.settings then
