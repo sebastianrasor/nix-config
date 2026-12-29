@@ -155,9 +155,16 @@ in
         message = "sebastianrasor.wireguard supports at most one endpoint peer sharing routeTable (${toString cfg.routeTable}); found ${toString (builtins.length endpointPeers)} on ${config.networking.hostName}.";
       }
     ];
-    boot.kernel.sysctl = {
-      "net.ipv4.ip_nonlocal_bind" = true;
-      "net.ipv6.ip_nonlocal_bind" = true;
+    boot = {
+      # WireGuard peers multiplex forwarded WAN ingress over a single outer UDP
+      # 5-tuple; use BBR so non-congestion transit LAG/ECMP packet loss does not
+      # collapse inner TCP throughput across carbon <-> nephele.
+      kernel.sysctl = {
+        "net.ipv4.ip_nonlocal_bind" = true;
+        "net.ipv4.tcp_congestion_control" = "bbr";
+        "net.ipv6.ip_nonlocal_bind" = true;
+      };
+      kernelModules = [ "tcp_bbr" ];
     };
 
     sops.secrets."wireguard/privateKeys/${config.networking.hostName}" =
