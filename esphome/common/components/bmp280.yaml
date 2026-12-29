@@ -1,0 +1,26 @@
+# Expects an I2C bus.
+# Optional vars: `address` (0x76), `name_prefix` ("BMP280"), `enable_temperature` (true), `update_interval` (60s)
+---
+defaults:
+  address: 0x76
+  name_prefix: BMP280
+  enable_temperature: true
+  update_interval: 60s
+
+substitutions:
+  components:
+    - BMP280
+
+sensor:
+  - platform: bmp280_i2c
+    address: $address
+    temperature:
+      name: "${ (name_prefix ~ ' ') if name_prefix else '' }Temperature"
+      oversampling: 16x
+      internal: "${ not enable_temperature }"
+    pressure:
+      name: "${ (name_prefix ~ ' ') if name_prefix else '' }Pressure"
+      oversampling: 16x
+    iir_filter: 16x
+    update_interval: $update_interval
+...

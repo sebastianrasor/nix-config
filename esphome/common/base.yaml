@@ -1,0 +1,49 @@
+# Core configuration shared by all devices.
+# Expects `area` and `friendly_name` (from node config) and `device_name` (from device package).
+# Optional override: `name` (defaults to slugified `<area>-<friendly_name>`).
+---
+substitutions:
+  name: "${ (area ~ '-' ~ friendly_name) | lower | replace(' ', '-') }"
+  components: []
+  firmware_version: "dev"
+  ca_cert_path: "isrg-roots.pem"
+
+packages:
+  - !include components/diagnostics.yaml
+
+esphome:
+  name: $name
+  friendly_name: $friendly_name
+  area: $area
+  comment: "${ device_name ~ (' + ' ~ (components | join(', ')) if components else '') }"
+  project:
+    name: sebastianrasor.esphome-configs
+    version: $firmware_version
+  min_version: 2026.12.0
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+http_request:
+  verify_ssl: true
+  ca_certificate_path: $ca_cert_path
+
+logger:
+  level: INFO
+
+ota:
+  - platform: esphome
+    encryption:
+  - platform: http_request
+
+update:
+  - platform: http_request
+    name: "Firmware"
+    source: !secret firmware_manifest_url
+    update_interval: 6h
+
+time:
+  - platform: homeassistant
+    id: homeassistant_time
+...

@@ -1,0 +1,161 @@
+{
+  "baseUrl": "https://components-file.espressif.com",
+  "components": [
+    {
+      "namespace": "espressif",
+      "name": "mdns",
+      "versions": [
+        {
+          "version": "1.15.0",
+          "component_hash": "ae75315ecdc03357e40b490cf5b3e8177f98c184236dd93a0e4c6647a18fed67",
+          "url": "components/espressif/mdns/1.15.0/espressif__mdns-v1.15.0.zip",
+          "zipSha256": "de426a561c5a7b262267db81afaeb02bb2f5b52d141aba58c30f37804fc45182",
+          "checksums": "components/espressif/mdns/1.15.0/CHECKSUMS.json",
+          "checksumsSha256": "e208dcf066ffd4a01c3e7fb0e7c612bbfba2cc6e492e2d2fb8eea1601d3fadaf",
+          "targets": [],
+          "dependencies": [
+            {
+              "spec": ">=5.0",
+              "source": "idf",
+              "registry_url": null,
+              "is_public": false,
+              "require": true,
+              "name": null,
+              "namespace": null,
+              "rules": [],
+              "matches": []
+            }
+          ],
+          "docs": {},
+          "license": null
+        }
+      ]
+    },
+    {
+      "namespace": "esphome",
+      "name": "noise-c",
+      "versions": [
+        {
+          "version": "0.1.31",
+          "component_hash": "12dcc72a8ca1ba82f703aaba07dcddeab6037135a7fa7e73e99af80efd6e565f",
+          "url": "components/esphome/noise-c/0.1.31/esphome__noise-c-v0.1.31.zip",
+          "zipSha256": "dd535e575bb8fae1e300eb3fb7346144b81a2f3c393a63d6e6358f5d043f6af2",
+          "checksums": "components/esphome/noise-c/0.1.31/CHECKSUMS.json",
+          "checksumsSha256": "43328734357870c1be6616e3997029d610cad6da28382591980e088c2b33f646",
+          "targets": [],
+          "dependencies": [
+            {
+              "spec": "1.10021.12",
+              "source": "service",
+              "registry_url": "https://components.espressif.com",
+              "is_public": false,
+              "require": true,
+              "name": "libsodium",
+              "namespace": "esphome",
+              "rules": [],
+              "matches": []
+            }
+          ],
+          "docs": {},
+          "license": null
+        }
+      ]
+    },
+    {
+      "namespace": "esphome",
+      "name": "libsodium",
+      "versions": [
+        {
+          "version": "1.10021.12",
+          "component_hash": "39bee6f58d2d7fb8f2d30e04133afe60d0b642792196d36cde3a6dd07738fb08",
+          "url": "components/esphome/libsodium/1.10021.12/esphome__libsodium-v1.10021.12.zip",
+          "zipSha256": "97e4173d41e3e196e5a7265a15a2b9a93a2e520925f2ca104274c938693eda23",
+          "checksums": "components/esphome/libsodium/1.10021.12/CHECKSUMS.json",
+          "checksumsSha256": "acb2c61e5a250cf968da3d0796071b619c5a7cd16fc9fa7c548ffeed7b0f68eb",
+          "targets": [],
+          "dependencies": [],
+          "docs": {},
+          "license": null
+        }
+      ]
+    },
+    {
+      "namespace": "bblanchon",
+      "name": "arduinojson",
+      "versions": [
+        {
+          "version": "7.4.3",
+          "component_hash": "5e6aff2bc5bc988b36c8e90c01e637495ee895ad3af93911860c21ec6da79b6a",
+          "url": "components/bblanchon/arduinojson/7.4.3/bblanchon__arduinojson-v7.4.3.zip",
+          "zipSha256": "76bcec050add645b4947a72ef68bbdca6f1774ea4cb8bf86fef7418d730bc35e",
+          "checksums": "components/bblanchon/arduinojson/7.4.3/CHECKSUMS.json",
+          "checksumsSha256": "4a1349239fb56caa5aa78148cd39b093cdeee3b8979f57ed7b51927946568537",
+          "targets": [],
+          "dependencies": [],
+          "docs": {},
+          "license": null
+        }
+      ]
+    },
+    {
+      "namespace": "espressif",
+      "name": "ip101",
+      "versions": [
+        {
+          "version": "1.1.0",
+          "component_hash": "ca74de570dda7c2e79ce501b935638b2957fd9ac42424ed30d854f1962970471",
+          "url": "components/espressif/ip101/1.1.0/espressif__ip101-v1.1.0.zip",
+          "zipSha256": "ec37c0628f6a413d78707125bff3dfb401bab001e3eba1289c18e28d6b22f2e5",
+          "checksums": "components/espressif/ip101/1.1.0/CHECKSUMS.json",
+          "checksumsSha256": "ee3e0008337540afa1b0dd22ed5fa17abaa651895d968f48497c27242452fddb",
+          "targets": ["esp32", "esp32p4", "esp32s31"],
+          "dependencies": [
+            {
+              "spec": ">=6.0",
+              "source": "idf",
+              "registry_url": null,
+              "is_public": false,
+              "require": true,
+              "name": null,
+              "namespace": null,
+              "rules": [],
+              "matches": []
+            }
+          ],
+          "docs": {},
+          "license": null
+        }
+      ]
+    },
+    {
+      "namespace": "espressif",
+      "name": "rtl8201",
+      "versions": [
+        {
+          "version": "1.1.0",
+          "component_hash": "5722159625a63f3fa005cc8796a9db8844586a3764f3bfb74ffc976e1277eb75",
+          "url": "components/espressif/rtl8201/1.1.0/espressif__rtl8201-v1.1.0.zip",
+          "zipSha256": "4afa252e3f7a9f921f3df9382a890b479c223fd805bb6a469141d1e99a95a57d",
+          "checksums": "components/espressif/rtl8201/1.1.0/CHECKSUMS.json",
+          "checksumsSha256": "6d3e5604f02434e11140fc06d4d396ce89f1598d0a973f59dd1e5946b16d9090",
+          "targets": ["esp32", "esp32p4", "esp32s31"],
+          "dependencies": [
+            {
+              "spec": ">=6.0",
+              "source": "idf",
+              "registry_url": null,
+              "is_public": false,
+              "require": true,
+              "name": null,
+              "namespace": null,
+              "rules": [],
+              "matches": []
+            }
+          ],
+          "docs": {},
+          "license": null
+        }
+      ]
+    }
+  ]
+}

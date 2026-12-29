@@ -41,3 +41,11 @@ During `nix-config` updates (both autonomous scheduled runs and interactive upda
 - **Detection / Guard:** `substituteInPlace pyproject.toml --replace-fail 'flit_core >=3.2,<4' 'flit_core >=3.2'` in `overlays/solaar.nix`.
 - **How to verify fixed:** Temporarily remove `overlays/solaar.nix` and run `nix build --no-link --option allow-import-from-derivation false .#nixosConfigurations.sakura.pkgs.solaar` (or check whether `--replace-fail` fails after `nix flake update`).
 - **Removal:** Delete `overlays/solaar.nix`.
+
+### esphome-platformio-marshmallow-flit-core: Relax `flit_core` upper bound in `platformio-core`'s pinned `marshmallow`
+- **Added:** 2026-12-29
+- **Files:** `packages/esphome-builder/default.nix`
+- **Upstream:** `nixpkgs` `platformio-core` 6.2.0 — internally overrides `python3` to pin `marshmallow` 3.26.1, whose `pyproject.toml` requires `flit_core<4`, failing against `flit-core` 4.2.0.
+- **Detection / Guard:** `assert platformio-core.version == "6.2.0";` and `substituteInPlace pyproject.toml --replace-fail 'requires = ["flit_core<4"]' 'requires = ["flit_core"]'` in `packages/esphome-builder/default.nix`.
+- **How to verify fixed:** Temporarily remove `python3RelaxedMarshmallow`, `platformioCoreFixed`, `platformioFixed`, and the `esphome.override` block in `packages/esphome-builder/default.nix`, then run `nix build --no-link --option allow-import-from-derivation false .#packages.x86_64-linux.esphome-builder` (or check whether the version assertion fails after `nix flake update`).
+- **Removal:** Remove `platformio`/`platformio-core` arguments, `python3RelaxedMarshmallow`, `platformioCoreFixed`, `platformioFixed`, and the `esphome.override` wrapper in `packages/esphome-builder/default.nix`, keeping only `esphome.overrideAttrs` for `esphome-source-date-epoch.patch`.

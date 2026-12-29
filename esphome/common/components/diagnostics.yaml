@@ -1,0 +1,12 @@
+# Shared diagnostic entities for all nodes (does not add to `components` list)
+---
+button:
+  - platform: restart
+    name: "Restart"
+  - platform: safe_mode
+    name: "Safe Mode Boot"
+
+binary_sensor:
+  - platform: status
+    name: "Status"
+...

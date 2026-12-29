@@ -1,0 +1,32 @@
+# Provides I2C bus on GPIO16 (SDA) / GPIO17 (SCL)
+---
+substitutions:
+  device_name: PoESP32
+
+esp32:
+  board: m5stack-core-esp32
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+      sram1_as_iram: true
+
+ethernet:
+  type: IP101
+  mdc_pin: GPIO23
+  mdio_pin: GPIO18
+  clk:
+    pin:
+      number: GPIO0
+      ignore_strapping_warning: true
+    mode: CLK_EXT_IN
+  power_pin:
+    number: GPIO5
+    ignore_strapping_warning: true
+  phy_addr: 1
+
+i2c:
+  sda: GPIO16
+  scl: GPIO17
+  scan: true
+...

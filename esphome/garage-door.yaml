@@ -1,0 +1,11 @@
+---
+substitutions:
+  area: Garage
+  friendly_name: Door
+
+packages:
+  - !include common/base.yaml
+  - !include common/thread.yaml
+  - !include common/devices/shelly-1-gen4.yaml
+  - !include common/components/garage-door.yaml
+...

@@ -1,0 +1,93 @@
+# Expects binary output `$output` (default `relay0`) and binary sensor `$switch` (default `switch0`).
+---
+defaults:
+  output: relay0
+  switch: switch0
+
+substitutions:
+  components:
+    - Garage Door
+
+esphome:
+  on_boot:
+    priority: -100
+    then:
+      - cover.template.publish:
+          id: garage_door
+          current_operation: IDLE
+          state: !lambda 'return id($switch).state ? COVER_OPEN : COVER_CLOSED;'
+
+binary_sensor:
+  - id: !extend $switch
+    filters:
+      - invert:
+      - delayed_on: 1500ms
+      - delayed_off: 4s
+    on_press:
+      - script.stop: garage_door_operation_timeout
+      - cover.template.publish:
+          id: garage_door
+          current_operation: IDLE
+          state: OPEN
+    on_release:
+      - script.stop: garage_door_operation_timeout
+      - cover.template.publish:
+          id: garage_door
+          current_operation: IDLE
+          state: CLOSED
+
+script:
+  - id: garage_door_operation_timeout
+    mode: restart
+    then:
+      - delay: 30s
+      - cover.template.publish:
+          id: garage_door
+          current_operation: IDLE
+          state: !lambda 'return id($switch).state ? COVER_OPEN : COVER_CLOSED;'
+
+button:
+  - platform: template
+    name: "Toggle"
+    disabled_by_default: true
+    on_press:
+      - output.turn_on: $output
+      - delay: 200ms
+      - output.turn_off: $output
+
+cover:
+  - platform: template
+    # Name is set in common/base.yaml
+    # https://esphome.io/components/esphome#esphome-configuration-variables
+    name: None
+    device_class: garage
+    id: garage_door
+    open_action:
+      - if:
+          condition:
+            and:
+              - lambda: 'return !id($switch).state;'
+              - lambda: 'return id(garage_door).current_operation == COVER_OPERATION_IDLE;'
+          then:
+            - cover.template.publish:
+                id: garage_door
+                current_operation: OPENING
+            - script.execute: garage_door_operation_timeout
+            - output.turn_on: $output
+            - delay: 200ms
+            - output.turn_off: $output
+    close_action:
+      - if:
+          condition:
+            and:
+              - lambda: 'return id($switch).state;'
+              - lambda: 'return id(garage_door).current_operation == COVER_OPERATION_IDLE;'
+          then:
+            - cover.template.publish:
+                id: garage_door
+                current_operation: CLOSING
+            - script.execute: garage_door_operation_timeout
+            - output.turn_on: $output
+            - delay: 200ms
+            - output.turn_off: $output
+...

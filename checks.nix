@@ -443,6 +443,200 @@ let
     pkgs.runCommand "check-antigravity-sandbox-eval" { } ''
       touch "$out"
     '';
+  esphomeEvalTest =
+    let
+      evalNixos = import (pkgs.path + "/nixos/lib/eval-config.nix");
+      acmeModule = ./nixos-modules/services/acme.nix;
+      reverseProxyModule = ./nixos-modules/services/reverse-proxy.nix;
+      esphomeModule = ./nixos-modules/services/esphome.nix;
+      constants = {
+        domain = "example.test";
+      };
+      evaluated = evalNixos {
+        system = "x86_64-linux";
+        modules = [
+          (lib.modules.importApply acmeModule { inherit constants; })
+          (lib.modules.importApply reverseProxyModule { inherit constants; })
+          (lib.modules.importApply esphomeModule { inherit constants; })
+          {
+            options.sebastianrasor = {
+              secrets.enable = lib.mkEnableOption "secrets";
+              persistence.directories = lib.mkOption {
+                type = lib.types.listOf lib.types.anything;
+                default = [ ];
+              };
+              wireguard = {
+                enable = lib.mkEnableOption "wireguard";
+                address = lib.mkOption {
+                  type = lib.types.str;
+                  default = "10.100.0.2/24";
+                };
+                ipv6Address = lib.mkOption {
+                  type = lib.types.str;
+                  default = "fd00::2/64";
+                };
+                domains = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                };
+                forwardPorts = lib.mkOption {
+                  type = lib.types.listOf lib.types.anything;
+                  default = [ ];
+                };
+              };
+            };
+            options.sops = {
+              secrets = lib.mkOption {
+                type = lib.types.attrsOf (
+                  lib.types.submodule (
+                    { name, ... }:
+                    {
+                      options = {
+                        path = lib.mkOption {
+                          type = lib.types.str;
+                          default = "/run/secrets/${name}";
+                        };
+                        owner = lib.mkOption {
+                          type = lib.types.str;
+                          default = "root";
+                        };
+                        group = lib.mkOption {
+                          type = lib.types.str;
+                          default = "root";
+                        };
+                        mode = lib.mkOption {
+                          type = lib.types.str;
+                          default = "0400";
+                        };
+                        restartUnits = lib.mkOption {
+                          type = lib.types.listOf lib.types.str;
+                          default = [ ];
+                        };
+                      };
+                    }
+                  )
+                );
+                default = { };
+              };
+              templates = lib.mkOption {
+                type = lib.types.attrsOf (
+                  lib.types.submodule (
+                    { name, ... }:
+                    {
+                      options = {
+                        owner = lib.mkOption {
+                          type = lib.types.str;
+                          default = "root";
+                        };
+                        group = lib.mkOption {
+                          type = lib.types.str;
+                          default = "root";
+                        };
+                        mode = lib.mkOption {
+                          type = lib.types.str;
+                          default = "0400";
+                        };
+                        content = lib.mkOption {
+                          type = lib.types.str;
+                          default = "";
+                        };
+                        path = lib.mkOption {
+                          type = lib.types.str;
+                          default = "/run/secrets/rendered/${name}";
+                        };
+                        file = lib.mkOption {
+                          type = lib.types.str;
+                          default = "/nix/store/dummy-${name}";
+                        };
+                        restartUnits = lib.mkOption {
+                          type = lib.types.listOf lib.types.str;
+                          default = [ ];
+                        };
+                      };
+                    }
+                  )
+                );
+                default = { };
+              };
+              placeholder = lib.mkOption {
+                type = lib.types.attrsOf lib.types.str;
+                default = { };
+              };
+            };
+            config = {
+              fileSystems."/" = {
+                device = "/dev/null";
+                fsType = "tmpfs";
+              };
+              boot.loader.systemd-boot.enable = true;
+              networking.hostName = "srv";
+              system.stateVersion = "25.11";
+              nixpkgs.pkgs = pkgs;
+              sops.placeholder = {
+                "cloudflare/dnsApiToken" = "<cf-token>";
+                "esphome/apiEncryptionKey" = "<api-key>";
+                "esphome/wifiSsid" = "<wifi-ssid>";
+                "esphome/wifiPassword" = "<wifi-password>";
+                "esphome/threadTlv" = "<thread-tlv>";
+              };
+              sebastianrasor = {
+                secrets.enable = true;
+                wireguard.enable = true;
+                acme.enable = true;
+                reverse-proxy = {
+                  enable = true;
+                  baseDomainName = "ts.example.test";
+                };
+                esphome.enable = true;
+              };
+            };
+          }
+        ];
+      };
+      cfg = evaluated.config;
+      domain = "esphome.lan.example.test";
+      vhost = cfg.services.nginx.virtualHosts.${domain};
+      expectedSubnets = [
+        "10.0.107.0/24"
+        "fd4d:91d0:5158::/48"
+        "100.64.0.0/10"
+        "fd7a:115c:a1e0::/48"
+        "127.0.0.1"
+        "::1"
+      ];
+      expectedSecrets = [
+        "esphome/apiEncryptionKey"
+        "esphome/wifiSsid"
+        "esphome/wifiPassword"
+        "esphome/threadTlv"
+        "esphome/firmwareToken"
+      ];
+      listenEntries = vhost.listen or [ ];
+      hasListen =
+        addr: lib.any (entry: entry.addr == addr && entry.port == 8443 && entry.ssl == true) listenEntries;
+    in
+    assert cfg.security.acme.certs ? ${domain};
+    assert vhost.onlySSL == true;
+    assert hasListen "0.0.0.0";
+    assert hasListen "[::]";
+    assert lib.hasInfix "gzip off;" vhost.extraConfig;
+    assert lib.hasInfix "autoindex off;" vhost.extraConfig;
+    assert lib.all (s: lib.hasInfix "allow ${s};" vhost.extraConfig) expectedSubnets;
+    assert lib.hasInfix "deny all;" vhost.extraConfig;
+    assert lib.elem 8443 cfg.networking.firewall.allowedTCPPorts;
+    assert !(lib.elem 443 cfg.networking.firewall.allowedTCPPorts);
+    assert cfg.systemd.services.esphome-firmware-build.serviceConfig.PrivateNetwork == true;
+    assert cfg.systemd.services.esphome-firmware-build.serviceConfig.RemainAfterExit == true;
+    assert builtins.length cfg.systemd.services.esphome-firmware-build.restartTriggers == 2;
+    assert lib.elem "esphome-firmware-build.service"
+      cfg.sops.secrets."esphome/firmwareToken".restartUnits;
+    assert lib.elem "esphome-firmware-build.service"
+      cfg.sops.templates."esphome-secrets.json".restartUnits;
+    assert lib.all (k: cfg.sops.secrets ? ${k}) expectedSecrets;
+    assert lib.elem "esphome-builder" cfg.users.users.nginx.extraGroups;
+    pkgs.runCommand "check-esphome-eval" { } ''
+      touch "$out"
+    '';
   workaroundsTrackedTest =
     let
       permanentOverlays = [
@@ -476,6 +670,7 @@ packages
 // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
   antigravity-sandbox-eval = antigravitySandboxEvalTest;
   deploy-iroh-eval = deployEvalTest;
+  esphome-eval = esphomeEvalTest;
   workarounds-tracked = workaroundsTrackedTest;
 }
 // {

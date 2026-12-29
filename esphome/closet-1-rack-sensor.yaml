@@ -1,0 +1,18 @@
+---
+substitutions:
+  area: Closet 1
+  friendly_name: Rack Sensor
+
+packages:
+  - !include common/base.yaml
+  - !include common/devices/poesp32.yaml
+  - !include
+    file: common/components/bmp280.yaml
+    vars:
+      name_prefix: ""
+      enable_temperature: false
+  - !include
+    file: common/components/sht4x.yaml
+    vars:
+      name_prefix: ""
+...

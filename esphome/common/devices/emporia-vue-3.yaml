@@ -1,0 +1,46 @@
+# Reusable Emporia Vue 3 hardware definition (Ethernet + I2C bus `i2c_a`).
+---
+substitutions:
+  device_name: Emporia Vue 3
+  emporia_vue_components_dir: "emporia-vue-components"
+
+external_components:
+  - source:
+      type: local
+      path: $emporia_vue_components_dir
+    components:
+      - emporia_vue
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    version: recommended
+    advanced:
+      flash_chip: generic
+      minimum_chip_revision: "3.1"
+      sram1_as_iram: true
+
+preferences:
+  flash_write_interval: "48h"
+
+ethernet:
+  type: RTL8201
+  mdc_pin: GPIO32
+  mdio_pin: GPIO33
+  clk:
+    pin:
+      number: GPIO0
+      ignore_strapping_warning: true
+    mode: CLK_EXT_IN
+
+i2c:
+  id: i2c_a
+  sda:
+    number: 5
+    ignore_strapping_warning: true
+  scl: 18
+  frequency: 400kHz
+  timeout: 1ms
+  scan: false
+...

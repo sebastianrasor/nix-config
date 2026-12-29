@@ -1,0 +1,218 @@
+---
+substitutions:
+  area: Garage
+  friendly_name: Power Monitor
+
+packages:
+  - !include common/base.yaml
+  - !include common/devices/emporia-vue-3.yaml
+
+.defaultfilters:
+  - &throttle_average
+    throttle_average: 10s
+  - &energy_throttle
+    throttle: 60s
+  - &pos
+    lambda: 'return max(x, 0.0f);'
+  - &abs
+    lambda: 'return abs(x);'
+
+sensor:
+  - platform: emporia_vue
+    variant: vue3
+    i2c_id: i2c_a
+
+    phases:
+      - id: phase_a
+        input: BLACK
+        calibration: 0.0191916642624566
+        voltage:
+          name: "Phase A Voltage"
+          filters:
+            - *throttle_average
+            - *pos
+        frequency:
+          name: "Phase A Frequency"
+          filters:
+            - *throttle_average
+            - *pos
+      - id: phase_b
+        input: RED
+        calibration: 0.019104791611297
+        voltage:
+          name: "Phase B Voltage"
+          filters:
+            - *throttle_average
+            - *pos
+        phase_angle:
+          name: "Phase Angle"
+          filters:
+            - *throttle_average
+            - *pos
+
+    ct_clamps:
+      - { input:  "A", phase_id: phase_a, power: { id: phase_a_power, filters: [ *pos ] } }
+      - { input:  "B", phase_id: phase_b, power: { id: phase_b_power, filters: [ *pos ] } }
+
+      - { input:  "1", phase_id: phase_b, power: { id:  ct_clamp_1_power, filters: [ *abs ] } }
+      - { input:  "2", phase_id: phase_b, power: { id:  ct_clamp_2_power, filters: [ *abs ] } }
+      - { input:  "3", phase_id: phase_a, power: { id:  ct_clamp_3_power, filters: [ *abs ] } }
+      - { input:  "4", phase_id: phase_a, power: { id:  ct_clamp_4_power, filters: [ *abs ] } }
+      - { input:  "5", phase_id: phase_b, power: { id:  ct_clamp_5_power, filters: [ *abs ] } }
+      - { input:  "6", phase_id: phase_b, power: { id:  ct_clamp_6_power, filters: [ *abs ] } }
+      - { input:  "7", phase_id: phase_a, power: { id:  ct_clamp_7_power, filters: [ *abs ] } }
+      - { input:  "8", phase_id: phase_a, power: { id:  ct_clamp_8_power, filters: [ *abs ] } }
+      - { input:  "9", phase_id: phase_b, power: { id:  ct_clamp_9_power, filters: [ *abs ] } }
+      - { input: "10", phase_id: phase_b, power: { id: ct_clamp_10_power, filters: [ *abs ] } }
+      - { input: "11", phase_id: phase_a, power: { id: ct_clamp_11_power, filters: [ *abs ] } }
+      - { input: "12", phase_id: phase_b, power: { id: ct_clamp_12_power, filters: [ *abs ] } }
+      - { input: "13", phase_id: phase_b, power: { id: ct_clamp_13_power, filters: [ *abs ] } }
+      - { input: "14", phase_id: phase_a, power: { id: ct_clamp_14_power, filters: [ *abs ] } }
+      - { input: "15", phase_id: phase_a, power: { id: ct_clamp_15_power, filters: [ *abs ] } }
+      - { input: "16", phase_id: phase_b, power: { id: ct_clamp_16_power, filters: [ *abs ] } }
+
+    on_update:
+      then:
+        - component.update: total_power
+        - component.update: ct_clamp_12_opposite_phase_power
+        - component.update: ct_clamp_15_opposite_phase_power
+
+  - platform: template
+    id: total_power
+    update_interval: never
+    device_class: power
+    state_class: measurement
+    unit_of_measurement: "W"
+    lambda: !lambda |-
+      if (std::isnan(id(phase_a_power).state) || std::isnan(id(phase_b_power).state))
+        return {};
+      return id(phase_a_power).state + id(phase_b_power).state;
+
+  - platform: template
+    id: ct_clamp_12_opposite_phase_power
+    update_interval: never
+    device_class: power
+    state_class: measurement
+    unit_of_measurement: "W"
+    lambda: !lambda |-
+      if (std::isnan(id(ct_clamp_12_power).state)
+          || std::isnan(id(phase_a_power).state)
+          || std::isnan(id(ct_clamp_3_power).state)
+          || std::isnan(id(ct_clamp_4_power).state)
+          || std::isnan(id(ct_clamp_7_power).state)
+          || std::isnan(id(ct_clamp_8_power).state)
+          || std::isnan(id(ct_clamp_11_power).state)
+          || std::isnan(id(ct_clamp_14_power).state)
+          || std::isnan(id(ct_clamp_15_power).state)) {
+        return {};
+      }
+      if (id(ct_clamp_12_power).state >= 25.0) {
+        return std::max(0.0f, id(phase_a_power).state
+          - id(ct_clamp_3_power).state
+          - id(ct_clamp_4_power).state
+          - id(ct_clamp_7_power).state
+          - id(ct_clamp_8_power).state
+          - id(ct_clamp_11_power).state
+          - id(ct_clamp_14_power).state
+          - id(ct_clamp_15_power).state);
+      } else {
+        return 0.0f;
+      }
+
+  - platform: template
+    id: ct_clamp_15_opposite_phase_power
+    update_interval: never
+    device_class: power
+    state_class: measurement
+    unit_of_measurement: "W"
+    lambda: !lambda |-
+      if (std::isnan(id(ct_clamp_15_power).state)
+          || std::isnan(id(phase_b_power).state)
+          || std::isnan(id(ct_clamp_1_power).state)
+          || std::isnan(id(ct_clamp_2_power).state)
+          || std::isnan(id(ct_clamp_5_power).state)
+          || std::isnan(id(ct_clamp_6_power).state)
+          || std::isnan(id(ct_clamp_9_power).state)
+          || std::isnan(id(ct_clamp_10_power).state)
+          || std::isnan(id(ct_clamp_12_power).state)
+          || std::isnan(id(ct_clamp_13_power).state)
+          || std::isnan(id(ct_clamp_16_power).state)) {
+        return {};
+      }
+      if (id(ct_clamp_15_power).state >= 25.0) {
+        return std::max(0.0f, id(phase_b_power).state
+          - id(ct_clamp_1_power).state
+          - id(ct_clamp_2_power).state
+          - id(ct_clamp_5_power).state
+          - id(ct_clamp_6_power).state
+          - id(ct_clamp_9_power).state
+          - id(ct_clamp_10_power).state
+          - id(ct_clamp_12_power).state
+          - id(ct_clamp_13_power).state
+          - id(ct_clamp_16_power).state);
+      } else {
+        return 0.0f;
+      }
+
+  - { platform: copy, name: "Total Power", source_id: total_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 12 Opposite Phase Power", source_id: ct_clamp_12_opposite_phase_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 15 Opposite Phase Power", source_id: ct_clamp_15_opposite_phase_power, filters: [ *throttle_average ] }
+
+  - { platform: copy, name: "Phase A Power", source_id: phase_a_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "Phase B Power", source_id: phase_b_power, filters: [ *throttle_average ] }
+
+  - { platform: copy, name:  "CT Clamp 1 Power", source_id:  ct_clamp_1_power, filters: [ *throttle_average ] }
+  - { platform: copy, name:  "CT Clamp 2 Power", source_id:  ct_clamp_2_power, filters: [ *throttle_average ] }
+  - { platform: copy, name:  "CT Clamp 3 Power", source_id:  ct_clamp_3_power, filters: [ *throttle_average ] }
+  - { platform: copy, name:  "CT Clamp 4 Power", source_id:  ct_clamp_4_power, filters: [ *throttle_average ] }
+  - { platform: copy, name:  "CT Clamp 5 Power", source_id:  ct_clamp_5_power, filters: [ *throttle_average ] }
+  - { platform: copy, name:  "CT Clamp 6 Power", source_id:  ct_clamp_6_power, filters: [ *throttle_average ] }
+  - { platform: copy, name:  "CT Clamp 7 Power", source_id:  ct_clamp_7_power, filters: [ *throttle_average ] }
+  - { platform: copy, name:  "CT Clamp 8 Power", source_id:  ct_clamp_8_power, filters: [ *throttle_average ] }
+  - { platform: copy, name:  "CT Clamp 9 Power", source_id:  ct_clamp_9_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 10 Power", source_id: ct_clamp_10_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 11 Power", source_id: ct_clamp_11_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 12 Power", source_id: ct_clamp_12_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 13 Power", source_id: ct_clamp_13_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 14 Power", source_id: ct_clamp_14_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 15 Power", source_id: ct_clamp_15_power, filters: [ *throttle_average ] }
+  - { platform: copy, name: "CT Clamp 16 Power", source_id: ct_clamp_16_power, filters: [ *throttle_average ] }
+
+  - platform: total_daily_energy
+    name: "Total Daily Energy"
+    power_id: total_power
+    restore: false
+    filters: [ *energy_throttle ]
+
+  - platform: total_daily_energy
+    name: "CT Clamp 12 Opposite Phase Daily Energy"
+    power_id: ct_clamp_12_opposite_phase_power
+    restore: false
+    filters: [ *energy_throttle ]
+
+  - platform: total_daily_energy
+    name: "CT Clamp 15 Opposite Phase Daily Energy"
+    power_id: ct_clamp_15_opposite_phase_power
+    restore: false
+    filters: [ *energy_throttle ]
+
+  - { platform: total_daily_energy, name: "Phase A Daily Energy", power_id: phase_a_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name: "Phase B Daily Energy", power_id: phase_b_power, restore: false, filters: [ *energy_throttle ] }
+
+  - { platform: total_daily_energy, name:  "CT Clamp 1 Daily Energy", power_id:  ct_clamp_1_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name:  "CT Clamp 2 Daily Energy", power_id:  ct_clamp_2_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name:  "CT Clamp 3 Daily Energy", power_id:  ct_clamp_3_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name:  "CT Clamp 4 Daily Energy", power_id:  ct_clamp_4_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name:  "CT Clamp 5 Daily Energy", power_id:  ct_clamp_5_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name:  "CT Clamp 6 Daily Energy", power_id:  ct_clamp_6_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name:  "CT Clamp 7 Daily Energy", power_id:  ct_clamp_7_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name:  "CT Clamp 8 Daily Energy", power_id:  ct_clamp_8_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name:  "CT Clamp 9 Daily Energy", power_id:  ct_clamp_9_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name: "CT Clamp 10 Daily Energy", power_id: ct_clamp_10_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name: "CT Clamp 11 Daily Energy", power_id: ct_clamp_11_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name: "CT Clamp 12 Daily Energy", power_id: ct_clamp_12_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name: "CT Clamp 13 Daily Energy", power_id: ct_clamp_13_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name: "CT Clamp 14 Daily Energy", power_id: ct_clamp_14_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name: "CT Clamp 15 Daily Energy", power_id: ct_clamp_15_power, restore: false, filters: [ *energy_throttle ] }
+  - { platform: total_daily_energy, name: "CT Clamp 16 Daily Energy", power_id: ct_clamp_16_power, restore: false, filters: [ *energy_throttle ] }
+...

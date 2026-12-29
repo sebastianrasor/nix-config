@@ -1,0 +1,44 @@
+# Provides binary sensor `button0`.
+# Optional vars: `enable_ir` (remote_transmitter on GPIO12), `enable_led` (RGB LED `led0` on GPIO27).
+---
+defaults:
+  enable_ir: false
+  enable_led: false
+  _ir_package:
+    remote_transmitter:
+      pin:
+        number: GPIO12
+        ignore_strapping_warning: true
+      carrier_duty_percent: 50%
+      non_blocking: true
+  _led_package:
+    light:
+      - platform: esp32_rmt_led_strip
+        id: led0
+        chipset: SK6812
+        pin: GPIO27
+        num_leds: 1
+        channel_colors: GRB
+        internal: true
+
+substitutions:
+  device_name: ATOM Lite
+
+packages:
+  - "${ _ir_package if enable_ir else {} }"
+  - "${ _led_package if enable_led else {} }"
+
+esp32:
+  board: m5stack-atom
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: gd
+      sram1_as_iram: true
+
+binary_sensor:
+  - platform: gpio
+    pin: GPIO39
+    id: button0
+    internal: true
+...

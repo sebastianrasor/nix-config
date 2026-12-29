@@ -1,0 +1,11 @@
+---
+substitutions:
+  area: Bedroom 2
+  friendly_name: Bluetooth Proxy
+
+packages:
+  - !include common/base.yaml
+  - !include common/wifi.yaml
+  - !include common/devices/atom-lite.yaml
+  - !include common/components/proxy.yaml
+...

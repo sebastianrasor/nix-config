@@ -1,0 +1,8 @@
+---
+network:
+  enable_ipv6: true
+
+openthread:
+  tlv: !secret thread_tlv
+...
+

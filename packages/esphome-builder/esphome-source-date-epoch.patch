@@ -1,0 +1,17 @@
+--- a/esphome/writer.py
++++ b/esphome/writer.py
+@@ -443,8 +443,13 @@ def get_build_info() -> tuple[int, int, str, str]:
+         Tuple of (config_hash, build_time, build_time_str, comment)
+     """
+     config_hash = CORE.config_hash
+-    build_time = int(time.time())
+-    build_time_str = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(build_time))
++    sde = os.environ.get("SOURCE_DATE_EPOCH")
++    if sde:
++        build_time = int(sde)
++        build_time_str = time.strftime("%Y-%m-%d %H:%M:%S +0000", time.gmtime(build_time))
++    else:
++        build_time = int(time.time())
++        build_time_str = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(build_time))
+     comment = CORE.comment or ""
+     return config_hash, build_time, build_time_str, comment

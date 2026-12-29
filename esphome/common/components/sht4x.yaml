@@ -1,0 +1,22 @@
+# Expects an I2C bus.
+# Optional vars: `address` (0x44), `name_prefix` ("SHT4X"), `update_interval` (60s)
+---
+defaults:
+  address: 0x44
+  name_prefix: SHT4X
+  update_interval: 60s
+
+substitutions:
+  components:
+    - SHT4X
+
+sensor:
+  - platform: sht4x
+    address: $address
+    temperature:
+      name: "${ (name_prefix ~ ' ') if name_prefix else '' }Temperature"
+    humidity:
+      name: "${ (name_prefix ~ ' ') if name_prefix else '' }Humidity"
+    precision: High
+    update_interval: $update_interval
+...

@@ -1,0 +1,9 @@
+# Enables active Bluetooth proxy.
+---
+substitutions:
+  components:
+    - Bluetooth Proxy
+
+bluetooth_proxy:
+  active: true
+...
