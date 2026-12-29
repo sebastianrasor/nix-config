@@ -161,8 +161,10 @@ class NixConfigDixDiffTests(unittest.TestCase):
         self.assertNotIn("<details>", body)
         comments = sorted(split_dir.glob("comment-*.md"))
         self.assertEqual([p.name for p in comments], ["comment-1.md", "comment-2.md"])
-        for c in comments:
-            self.assertLessEqual(len(c.read_bytes()), 1301)
+        for idx, c in enumerate(comments, start=1):
+            text = c.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith(f"<!-- nix-config-dix-diff:comment-{idx} -->\n\n"))
+            self.assertLessEqual(len(text.encode("utf-8")), 1300)
 
     def test_notable_mode_deduplicates_across_hosts(self):
         old_a = self._mk_fake_path("old-a")
@@ -207,6 +209,20 @@ class NixConfigDixDiffTests(unittest.TestCase):
                     "versions": [{"kind": "changed", "old": {"name": "7.3"}, "new": {"name": "7.4"}}],
                 },
                 {
+                    "name": "redis",
+                    "status": "Upgraded",
+                    "kind": "version",
+                    "selection": "Unselected",
+                    "versions": [{"kind": "changed", "old": {"name": "8.6"}, "new": {"name": "8.10"}}],
+                },
+                {
+                    "name": "age-plugin-tpm",
+                    "status": "Upgraded",
+                    "kind": "version",
+                    "selection": "Unselected",
+                    "versions": [{"kind": "changed", "old": {"name": "1.0.1"}, "new": {"name": "1.1.0"}}],
+                },
+                {
                     "name": "custom-tool",
                     "status": "Added",
                     "kind": "version",
@@ -233,8 +249,79 @@ class NixConfigDixDiffTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         out = buf.getvalue()
         self.assertIn("- `linux`: `7.3` -> `7.4` (hosts: azalea, carbon)", out)
+        self.assertIn("- `redis`: `8.6` -> `8.10` (hosts: carbon)", out)
+        self.assertIn("- `age-plugin-tpm`: `1.0.1` -> `1.1.0` (hosts: carbon)", out)
         self.assertIn("- `custom-tool`: `0.1` (hosts: carbon)", out)
         self.assertNotIn("noise-lib", out)
+
+    def test_sync_pr_comments_lifecycle(self):
+        comments_db: list[dict] = [{"id": 100, "body": "Human review note"}]
+        next_id = [200]
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh_api(_gh_bin, endpoint, *, method="GET", payload=None, paginate=False):
+            calls.append((method, endpoint, payload))
+            if method == "GET":
+                return [dict(c) for c in comments_db]
+            if method == "POST":
+                cid = next_id[0]
+                next_id[0] += 1
+                comments_db.append({"id": cid, "body": payload["body"]})
+                return {"id": cid}
+            if method == "PATCH":
+                cid = int(endpoint.rsplit("/", 1)[1])
+                for c in comments_db:
+                    if c["id"] == cid:
+                        c["body"] = payload["body"]
+                return {"id": cid}
+            if method == "DELETE":
+                cid = int(endpoint.rsplit("/", 1)[1])
+                comments_db[:] = [c for c in comments_db if c["id"] != cid]
+                return None
+            raise AssertionError(f"Unexpected method: {method}")
+
+        with mock.patch.object(dix_diff, "run_gh_api", side_effect=fake_gh_api):
+            # Initial run creates two overflow comments.
+            res1 = dix_diff.sync_pr_comments(
+                "owner/repo",
+                77,
+                [
+                    "<!-- nix-config-dix-diff:comment-1 -->\n\nv1-c1\n",
+                    "<!-- nix-config-dix-diff:comment-2 -->\n\nv1-c2\n",
+                ],
+                "gh",
+            )
+            self.assertEqual(res1, {"updated": 0, "created": 2, "deleted": 0})
+            self.assertEqual([c["id"] for c in comments_db], [100, 200, 201])
+
+            # Inject a duplicate for comment-1; shrink to 1 comment -> update 200, delete dup & stale 201.
+            comments_db.append({"id": 205, "body": "<!-- nix-config-dix-diff:comment-1 -->\n\ndup\n"})
+            res2 = dix_diff.sync_pr_comments(
+                "owner/repo",
+                77,
+                ["<!-- nix-config-dix-diff:comment-1 -->\n\nv2-c1\n"],
+                "gh",
+            )
+            self.assertEqual(res2, {"updated": 1, "created": 0, "deleted": 2})
+            self.assertEqual(
+                comments_db,
+                [
+                    {"id": 100, "body": "Human review note"},
+                    {"id": 200, "body": "<!-- nix-config-dix-diff:comment-1 -->\n\nv2-c1\n"},
+                ],
+            )
+
+            # Empty desired list (diffs now fit in body.md) removes remaining marked comment, preserves human comment.
+            res3 = dix_diff.sync_pr_comments("owner/repo", 77, [], "gh")
+            self.assertEqual(res3, {"updated": 0, "created": 0, "deleted": 1})
+            self.assertEqual(comments_db, [{"id": 100, "body": "Human review note"}])
+
+    def test_sync_comments_cli_validation(self):
+        with self.assertRaisesRegex(RuntimeError, "--sync-comments requires pr_number"):
+            dix_diff.main(["--sync-comments", "--split-dir", str(self.root / "split")])
+
+        with self.assertRaisesRegex(RuntimeError, "--sync-comments requires --split-dir"):
+            dix_diff.main(["42", "--sync-comments"])
 
     def test_identical_store_paths_skip_dix(self):
         same = self._mk_fake_path("same")

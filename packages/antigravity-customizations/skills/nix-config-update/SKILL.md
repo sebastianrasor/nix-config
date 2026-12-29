@@ -43,7 +43,10 @@ Follow this procedure for both autonomous scheduled updates and interactive upda
 
 Run all checks with `--no-link --option allow-import-from-derivation false`:
 
-1. Full Hydra eval gate: `nix eval --option allow-import-from-derivation false .#hydraJobs.required.drvPath`
+1. Bounded parallel Hydra eval gate (keeps evaluation memory bounded inside the 8 GiB sandbox VM while evaluating all hosts, packages, and checks with IFD disabled):
+   ```bash
+   nix-eval-jobs --flake .#hydraJobs --select 'j: builtins.removeAttrs j [ "required" ]' --workers 2 --max-memory-size 2048 --no-instantiate --force-recurse --option eval-cache false --option allow-import-from-derivation false
+   ```
 2. Hjem eval gate: `nix eval --option allow-import-from-derivation false --json --apply 'builtins.mapAttrs (_: c: { files = builtins.length c.manifest.files; pkgs = builtins.length c.packages; })' .#hjemConfigurations`
 3. All `checks.x86_64-linux.*` with `--keep-going`.
 
@@ -74,27 +77,24 @@ and return `status: "needs_human_input"`, `archived: false`, with concrete `bloc
 
 After **all** Hydra checks on the PR are green:
 
-1. Generate per-host `dix` closure diffs (splitting into overflow comments if needed so GitHub's 65,536-byte body limit is never exceeded):
+1. Generate per-host `dix` closure diffs (splitting into overflow comments if needed so GitHub's 65,536-byte body limit is never exceeded, and creating/updating/pruning marked overflow comments idempotently on reruns):
    ```bash
    tmpdir="$(mktemp -d)"
-   nix-config-dix-diff <PR#> --split-dir "$tmpdir"
+   nix-config-dix-diff <PR#> --split-dir "$tmpdir" --sync-comments
    nix-config-dix-diff <PR#> --mode notable
    ```
-2. Check upstream changelogs / release notes (inspecting `/nix/store` docs where present, plus `search_web` or `gh api` release notes) for every updated flake input and every notably bumped stateful or core service surfaced by `--mode notable` (e.g., `authentik`, `immich`, `jellyfin`, `paperless`, `vaultwarden`, `headscale`, `postgresql`, `llama-cpp`, `radicale`, `homebox`, `tranquil-pds`, `linux`, `lanzaboote`, `jujutsu`, `nix`, `tailscale`, `cosmic-*`, `antigravity-cli`, `v86`).
+2. Check upstream changelogs / release notes (inspecting `/nix/store` docs where present, plus `search_web` or `gh api` release notes) for every updated flake input and every notably bumped stateful, auth, or core service surfaced by `--mode notable` (e.g., `authentik`, `immich`, `jellyfin`, `paperless`, `vaultwarden`, `headscale`, `postgresql`, `redis`/`valkey`, `llama-cpp`, `radicale`, `homebox`, `tranquil-pds`, `actual`, `age-plugin-tpm`, `pam_u2f`, `pam_rssh`, `btrfs-progs`, `linux`, `lanzaboote`, `jujutsu`, `nix`, `tailscale`, `cosmic-*`, `antigravity-cli`, `v86`).
 3. If an upstream changelog reveals:
-   - A **safe autonomous config fix** (e.g., a newly required option with an unambiguous value): apply it, re-verify locally, amend `@`, push, wait for Hydra green again, and re-run `nix-config-dix-diff`.
+   - A **safe autonomous config fix** (e.g., a newly required option with an unambiguous value): apply it, re-verify locally, amend `@`, push, wait for Hydra green again, and re-run `nix-config-dix-diff <PR#> --split-dir "$tmpdir" --sync-comments`.
    - A **manual migration or breaking change requiring human input**: warn clearly on the PR, do **not** archive the conversation, title it `"nix-config update (YYYY-MM-DD) — needs input"`, and return `status: "needs_human_input"`, `archived: false`.
    - **Notable caveats that did not surface during automated builds/evals** (e.g., automatic migration write locks, deprecated flags, behavioral shifts, security notices): capture them concisely under `### Upstream Changelog Notes`.
 4. Update the PR body via `gh pr edit <PR#> --body-file ...` with:
    - Flake input and package dependency summary
    - Issues resolved and workarounds added/removed (`WORKAROUNDS.md`)
-   - `### Upstream Changelog Notes`
+   - `### Upstream Changelog Notes` (include a compact **Stateful & Auth Service Bumps** bullet listing any bumped stateful/auth/boot components — `authentik`, `immich`, `jellyfin`, `paperless`, `vaultwarden`, `headscale`, `postgresql`, `redis`/`valkey`, `radicale`, `homebox`, `tranquil-pds`, `actual`, `age-plugin-tpm`, `pam_u2f`, `pam_rssh`, `lanzaboote` — and whether their changelogs mention schema, on-disk format, or auth changes)
    - `### Closure Diffs (dix)` (contents of `"$tmpdir/body.md"`)
    - Local and Hydra verification summary
-5. Post any overflow diff files (`"$tmpdir"/comment-*.md`) via:
-   ```bash
-   gh pr comment <PR#> --body-file "$comment_file"
-   ```
+5. Overflow diff comments (`"$tmpdir"/comment-*.md`) are already synced idempotently by `--sync-comments` in Step 5.1 using HTML markers (`<!-- nix-config-dix-diff:comment-N -->`); confirm the sync summary stderr line reported no errors.
 6. Remove `"$tmpdir"`.
 
 ## 6. Finalize

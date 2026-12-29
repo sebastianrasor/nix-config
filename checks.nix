@@ -362,6 +362,7 @@ let
       vars = guestCfg.environment.sessionVariables;
     in
     assert carbonCfg.sebastianrasor.antigravity-sandbox.stateVolumeSize == 65536;
+    assert carbonCfg.sebastianrasor.antigravity-sandbox.autoUpdate.timeoutSeconds == 10800;
     assert hasRulePrefix "L+ /var/lib/antigravity/home/workspace/AGENTS.md";
     assert hasRulePrefix "L+ /var/lib/antigravity/home/ha-monitor/workspace/AGENTS.md";
     assert hasRulePrefix "L+ /var/lib/antigravity/home/.cargo/config.toml";
@@ -393,6 +394,30 @@ let
     pkgs.runCommand "check-antigravity-sandbox-eval" { } ''
       touch "$out"
     '';
+  workaroundsTrackedTest =
+    let
+      permanentOverlays = [
+        "crane.nix"
+        "default.nix"
+        "packages.nix"
+      ];
+      overlayFiles = lib.pipe (builtins.readDir ./overlays) [
+        (lib.filterAttrs (name: type: type == "regular" && lib.hasSuffix ".nix" name))
+        builtins.attrNames
+        (lib.filter (name: !(lib.elem name permanentOverlays)))
+      ];
+      workaroundsText = builtins.readFile ./WORKAROUNDS.md;
+      untrackedOverlays = lib.filter (
+        name: !(lib.hasInfix "overlays/${name}" workaroundsText)
+      ) overlayFiles;
+    in
+    assert lib.assertMsg (untrackedOverlays == [ ]) (
+      "Temporary overlay(s) missing from WORKAROUNDS.md: "
+      + lib.concatStringsSep ", " (map (name: "overlays/${name}") untrackedOverlays)
+    );
+    pkgs.runCommand "check-workarounds-tracked" { } ''
+      touch "$out"
+    '';
 in
 packages
 // packageChecks
@@ -402,6 +427,7 @@ packages
 // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
   antigravity-sandbox-eval = antigravitySandboxEvalTest;
   deploy-iroh-eval = deployEvalTest;
+  workarounds-tracked = workaroundsTrackedTest;
 }
 // {
   formatting =

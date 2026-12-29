@@ -343,7 +343,7 @@ let
     Requirements:
     - Audit every entry in `WORKAROUNDS.md` and remove any workaround whose upstream fix has landed (along with its entry).
     - Record every newly introduced temporary workaround in `WORKAROUNDS.md` in the same commit with a loud failure guard (`assert` or `--replace-fail`) where practical.
-    - After all Hydra CI checks pass on the PR, attach per-host `dix` closure diffs via `nix-config-dix-diff <PR#> --split-dir <tmpdir>` (posting any overflow comment files) and search upstream changelogs for notable items that did not surface automatically during builds/evals (including `nix-config-dix-diff <PR#> --mode notable`).
+    - After all Hydra CI checks pass on the PR, attach per-host `dix` closure diffs via `nix-config-dix-diff <PR#> --split-dir <tmpdir> --sync-comments` (updating/pruning marked overflow comments idempotently) and search upstream changelogs for notable items that did not surface automatically during builds/evals (including `nix-config-dix-diff <PR#> --mode notable`).
     - On success (`pr_ready` or `up_to_date`), park `@` on `main@origin`, release the `agy-ws` lease, and archive this conversation via `agy-conversation-annotation --title "nix-config update (YYYY-MM-DD) — <outcome>" --archive`.
     - On failure or `needs_human_input`, do NOT archive this conversation; title it without `--archive` so it remains open in Antigravity as the notification, and return concrete `blockers`.
     - Never push to `main` and never merge the PR.
@@ -370,11 +370,17 @@ let
       fi
 
       branch=${lib.escapeShellArg cfg.autoUpdate.branchName}
-      open_prs="$(gh pr list --repo sebastianrasor/nix-config --state open --head "$branch" --json number,url)"
+      open_prs="$(gh pr list --repo sebastianrasor/nix-config --state open --head "$branch" --json number,url,body,createdAt)"
       open_count="$(jq 'length' <<<"$open_prs")"
       if [ "$open_count" -gt 0 ]; then
+        incomplete_prs="$(jq '[.[] | select((.body // "") | contains("### Closure Diffs (dix)") | not)]' <<<"$open_prs")"
+        if [ "$(jq 'length' <<<"$incomplete_prs")" -gt 0 ]; then
+          echo "Incomplete open PR exists for $branch (missing Closure Diffs section; likely an interrupted prior run):" >&2
+          jq -r '.[] | "  #\(.number) \(.url) (created \(.createdAt))"' <<<"$incomplete_prs" >&2
+          exit 1
+        fi
         echo "Open PR already exists for $branch; skipping update run:"
-        jq -r '.[] | "  #\(.number) \(.url)"' <<<"$open_prs"
+        jq -r '.[] | "  #\(.number) \(.url) (created \(.createdAt))"' <<<"$open_prs"
         exit 0
       fi
 
@@ -399,9 +405,11 @@ let
       agy_rc=0
       agy "''${args[@]}" >"$out_file" || agy_rc=$?
       if [ "$agy_rc" -ne 0 ]; then
-        echo "agy exited with status $agy_rc; leaving conversation open for review." >&2
         if [ -s "$out_file" ]; then
+          echo "agy exited with status $agy_rc; leaving conversation open for review." >&2
           cat "$out_file" >&2
+        else
+          echo "agy exited with status $agy_rc with empty JSON output (likely hit --print-timeout ${toString cfg.autoUpdate.timeoutSeconds}s or crashed before emitting JSON); leaving conversation open for review." >&2
         fi
         exit 1
       fi
@@ -1074,7 +1082,7 @@ in
 
       timeoutSeconds = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 5400;
+        default = 10800;
         description = "Print-mode timeout in seconds for scheduled autonomous nix-config updates.";
       };
 

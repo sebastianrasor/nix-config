@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -15,8 +16,10 @@ from typing import Any
 
 NOTABLE_PREFIXES = (
     "actual",
+    "age-plugin-tpm",
     "antigravity",
     "authentik",
+    "btrfs-progs",
     "cloud-hypervisor",
     "cosmic",
     "harmonia",
@@ -33,18 +36,134 @@ NOTABLE_PREFIXES = (
     "nginx",
     "nix",
     "openssh",
+    "pam_rssh",
+    "pam_u2f",
     "paperless",
     "postgresql",
     "radicale",
+    "redis",
     "solaar",
     "sops",
     "systemd",
     "tailscale",
     "tranquil",
     "v86",
+    "valkey",
     "vaultwarden",
     "wyoming",
 )
+
+COMMENT_MARKER_RE = re.compile(r"<!-- nix-config-dix-diff:comment-(\d+) -->")
+
+
+def format_comment_marker(idx: int) -> str:
+    return f"<!-- nix-config-dix-diff:comment-{idx} -->"
+
+
+def run_gh_api(
+    gh_bin: str,
+    endpoint: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    paginate: bool = False,
+) -> Any:
+    cmd = [gh_bin, "api"]
+    if method != "GET":
+        cmd.extend(["--method", method])
+    if paginate:
+        cmd.extend(["--paginate", "--slurp"])
+    stdin_text: str | None = None
+    if payload is not None:
+        cmd.extend(["--input", "-"])
+        stdin_text = json.dumps(payload)
+    cmd.append(endpoint)
+    proc = subprocess.run(cmd, input=stdin_text, check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"gh api {method} {endpoint} failed (rc={proc.returncode}): {detail}")
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if paginate and isinstance(parsed, list) and parsed and all(isinstance(p, list) for p in parsed):
+        return [item for page in parsed for item in page]
+    return parsed
+
+
+def sync_pr_comments(repo: str, pr_number: int, comments: list[str], gh_bin: str) -> dict[str, int]:
+    existing = run_gh_api(
+        gh_bin,
+        f"repos/{repo}/issues/{pr_number}/comments",
+        paginate=True,
+    )
+    if existing is None:
+        existing = []
+    if not isinstance(existing, list):
+        raise RuntimeError(f"Unexpected comment list response type: {type(existing).__name__}")
+
+    existing_by_idx: dict[int, list[int]] = {}
+    for item in existing:
+        if not isinstance(item, dict):
+            continue
+        body = item.get("body")
+        cid = item.get("id")
+        if not isinstance(body, str) or not isinstance(cid, int):
+            continue
+        match = COMMENT_MARKER_RE.search(body)
+        if not match:
+            continue
+        marker_idx = int(match.group(1))
+        existing_by_idx.setdefault(marker_idx, []).append(cid)
+
+    for ids in existing_by_idx.values():
+        ids.sort()
+
+    created = 0
+    updated = 0
+    deleted = 0
+
+    for idx, body in enumerate(comments, start=1):
+        ids = existing_by_idx.pop(idx, [])
+        if ids:
+            keep_id = ids.pop(0)
+            run_gh_api(
+                gh_bin,
+                f"repos/{repo}/issues/comments/{keep_id}",
+                method="PATCH",
+                payload={"body": body},
+            )
+            updated += 1
+            for dup_id in ids:
+                run_gh_api(
+                    gh_bin,
+                    f"repos/{repo}/issues/comments/{dup_id}",
+                    method="DELETE",
+                )
+                deleted += 1
+        else:
+            run_gh_api(
+                gh_bin,
+                f"repos/{repo}/issues/{pr_number}/comments",
+                method="POST",
+                payload={"body": body},
+            )
+            created += 1
+
+    for stale_ids in existing_by_idx.values():
+        for stale_id in stale_ids:
+            run_gh_api(
+                gh_bin,
+                f"repos/{repo}/issues/comments/{stale_id}",
+                method="DELETE",
+            )
+            deleted += 1
+
+    print(
+        f"synced dix overflow comments on PR #{pr_number}: updated={updated} created={created} deleted={deleted}",
+        file=sys.stderr,
+    )
+    return {"updated": updated, "created": created, "deleted": deleted}
 
 
 def fetch_json(url: str) -> Any:
@@ -363,6 +482,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--project", default="nix-config")
     parser.add_argument("--dix-bin", default="dix")
     parser.add_argument(
+        "--sync-comments",
+        action="store_true",
+        help="Create/update/prune marked overflow PR comments idempotently via gh api",
+    )
+    parser.add_argument(
+        "--repo",
+        default=os.environ.get("GH_REPO", "sebastianrasor/nix-config"),
+        help="GitHub repository in owner/name format (for --sync-comments)",
+    )
+    parser.add_argument("--gh-bin", default="gh", help="Path to gh CLI binary")
+    parser.add_argument(
         "--host-paths-json",
         help="Optional JSON file mapping host -> {old, new} store paths (skips Hydra)",
     )
@@ -371,6 +501,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.sync_comments:
+        if args.pr_number is None:
+            raise RuntimeError("--sync-comments requires pr_number")
+        if not args.split_dir:
+            raise RuntimeError("--sync-comments requires --split-dir")
     pairs = resolve_host_pairs(
         pr_number=args.pr_number,
         hydra_url=args.hydra_url,
@@ -382,6 +517,9 @@ def main(argv: list[str] | None = None) -> int:
     summary_rows: list[tuple[str, str, str, str, str, str]] = []
     details_blocks: list[str] = []
     host_jsons: dict[str, dict[str, Any]] = {}
+
+    marker_overhead = len(f"{format_comment_marker(999)}\n\n".encode("utf-8"))
+    effective_comment_bytes = max(256, args.max_comment_bytes - marker_overhead)
 
     for host, paths in sorted(pairs.items()):
         old_path = paths.get("old")
@@ -425,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
                     host,
                     label,
                     human_raw,
-                    max_block_bytes=args.max_comment_bytes if args.split_dir else None,
+                    max_block_bytes=effective_comment_bytes if args.split_dir else None,
                 )
             )
 
@@ -440,14 +578,19 @@ def main(argv: list[str] | None = None) -> int:
         for stale in out_dir.glob("comment-*.md"):
             stale.unlink()
         full_md = table + ("\n\n" + "\n\n".join(details_blocks) if details_blocks else "")
+        desired_comments: list[str] = []
         if len(full_md.encode("utf-8")) <= args.max_body_bytes:
             (out_dir / "body.md").write_text(full_md + "\n", encoding="utf-8")
         else:
             note = "Full per-host dix closure diffs exceed GitHub's PR body limit and are posted in the comment(s) below."
             (out_dir / "body.md").write_text(f"{table}\n\n{note}\n", encoding="utf-8")
-            comments = pack_comments(details_blocks, args.max_comment_bytes)
-            for idx, content in enumerate(comments, start=1):
-                (out_dir / f"comment-{idx}.md").write_text(content + "\n", encoding="utf-8")
+            packed = pack_comments(details_blocks, effective_comment_bytes)
+            for idx, content in enumerate(packed, start=1):
+                marked = f"{format_comment_marker(idx)}\n\n{content}\n"
+                desired_comments.append(marked)
+                (out_dir / f"comment-{idx}.md").write_text(marked, encoding="utf-8")
+        if args.sync_comments:
+            sync_pr_comments(args.repo, args.pr_number, desired_comments, args.gh_bin)
         return 0
 
     if args.mode == "summary":
