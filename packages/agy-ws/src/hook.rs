@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::pool::{
-    ConversationId, RepoName, WorkspacePool, atomic_write_json, compact_workspace_status,
+    ConversationId, Lease, RepoName, WorkspacePool, atomic_write_json, compact_workspace_status,
     dir_entries, home_dir, is_canonical_jj_repo, normalize_path, parse_slot_dir_name,
     resolve_path_from,
 };
@@ -126,7 +126,15 @@ fn deserialize_opt_hook_event<'de, D: Deserializer<'de>>(
 #[derive(Debug, Serialize, Deserialize)]
 struct SeenMarker {
     message: String,
+    #[serde(default)]
+    state_key: String,
     checkpoint_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrientationDetail {
+    Full,
+    Compact,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,6 +146,13 @@ struct TranscriptStep<'a> {
 enum TargetClass {
     Canonical { repo: RepoName },
     Slot { repo: RepoName, slot: NonZeroU32 },
+}
+
+/// Kind of access requested against a repository or slot path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccessKind {
+    Mutate,
+    ReadOnlyJj,
 }
 
 impl TargetClass {
@@ -203,13 +218,31 @@ fn classify_target_path(path: &Path, pool: &WorkspacePool) -> Option<TargetClass
 
 fn check_path_access(
     target: &Path,
+    access: AccessKind,
     conv_id: &ConversationId,
     pool: &WorkspacePool,
 ) -> Option<String> {
     let class = classify_target_path(target, pool)?;
     let repo = class.repo();
+    if access == AccessKind::ReadOnlyJj {
+        return match class {
+            TargetClass::Canonical { .. } => Some(format!(
+                "Read-only `jj` commands in the shared canonical repo {} must pass `--ignore-working-copy` so `@` is not snapshotted (e.g. `jj --no-pager --ignore-working-copy ...`).",
+                pool.config().repo_dir(repo).display()
+            )),
+            TargetClass::Slot { .. } => None,
+        };
+    }
+
     let leases = pool.leases(Some(repo));
-    let owned = leases.iter().find(|l| &l.conversation_id == conv_id);
+    let owned = leases
+        .iter()
+        .find(|l| &l.conversation_id == conv_id)
+        .or_else(|| {
+            leases
+                .iter()
+                .find(|l| pool.is_conversation_authorized(&l.conversation_id, conv_id))
+        });
     let guidance = owned.map_or_else(
         || {
             format!(
@@ -233,7 +266,7 @@ fn check_path_access(
                 .iter()
                 .find(|l| l.slot == slot)
                 .map(|l| &l.conversation_id);
-            if holder == Some(conv_id) {
+            if holder.is_some_and(|h| pool.is_conversation_authorized(h, conv_id)) {
                 return None;
             }
             Some(holder.map_or_else(
@@ -263,7 +296,12 @@ fn handle_pre_tool_use(payload: &HookPayload, pool: &WorkspacePool) -> HookOutpu
         | "write_to_file"
         | "replace_file_content"
         | "multi_replace_file_content" => non_empty(tc.args.path.as_deref()).and_then(|raw| {
-            check_path_access(&resolve_path_from(raw, &base_cwd, &home), &conv_id, pool)
+            check_path_access(
+                &resolve_path_from(raw, &base_cwd, &home),
+                AccessKind::Mutate,
+                &conv_id,
+                pool,
+            )
         }),
         "run_command" => tc
             .args
@@ -273,8 +311,8 @@ fn handle_pre_tool_use(payload: &HookPayload, pool: &WorkspacePool) -> HookOutpu
             .and_then(|cmd| {
                 let start_dir = non_empty(tc.args.cwd.as_deref())
                     .map_or(base_cwd, |s| normalize_path(Path::new(s)));
-                shell::check_shell_command(cmd, &start_dir, &home, &|t| {
-                    check_path_access(t, &conv_id, pool)
+                shell::check_shell_command(cmd, &start_dir, &home, &|t, access| {
+                    check_path_access(t, access, &conv_id, pool)
                 })
             }),
         _ => None,
@@ -282,9 +320,62 @@ fn handle_pre_tool_use(payload: &HookPayload, pool: &WorkspacePool) -> HookOutpu
     reason.map_or(HookOutput::Neutral, |reason| HookOutput::Deny { reason })
 }
 
-fn build_orientation_message(conv_id: &ConversationId, pool: &WorkspacePool) -> String {
-    let leases = pool.leases_for(conv_id);
-    if leases.is_empty() {
+fn orientation_state_key(entries: &[(Lease, Option<String>)]) -> String {
+    if entries.is_empty() {
+        return "unleased".to_owned();
+    }
+    entries
+        .iter()
+        .map(|(l, status)| {
+            format!(
+                "{}={}({})",
+                l.repo,
+                l.path.display(),
+                status.as_deref().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn build_orientation_message(
+    conv_id: &ConversationId,
+    entries: &[(Lease, Option<String>)],
+    pool: &WorkspacePool,
+    detail: OrientationDetail,
+) -> String {
+    if detail == OrientationDetail::Compact {
+        if entries.is_empty() {
+            return "Workspace pool: no active leases (claim with `agy-ws claim <repo>`)."
+                .to_owned();
+        }
+        if let [(l, status)] = entries {
+            let suffix = status
+                .as_deref()
+                .map_or_else(String::new, |s| format!(" [{s}]"));
+            return format!(
+                "Leased jj workspace(s): {} -> {} ({}){suffix}",
+                l.repo,
+                l.path.display(),
+                l.workspace_name
+            );
+        }
+        let mut lines = vec!["Leased jj workspace(s):".to_owned()];
+        for (l, status) in entries {
+            let suffix = status
+                .as_deref()
+                .map_or_else(String::new, |s| format!(" [{s}]"));
+            lines.push(format!(
+                "- {} -> {} ({}){suffix}",
+                l.repo,
+                l.path.display(),
+                l.workspace_name
+            ));
+        }
+        return lines.join("\n");
+    }
+
+    if entries.is_empty() {
         let repos = pool.discover_repos();
         let hint = if repos.is_empty() {
             "jj repos".to_owned()
@@ -308,9 +399,10 @@ fn build_orientation_message(conv_id: &ConversationId, pool: &WorkspacePool) -> 
     let mut lines = vec![format!(
         "Leased jj workspace(s) for conversation {conv_id}:"
     )];
-    for l in &leases {
-        let suffix =
-            compact_workspace_status(&l.path).map_or_else(String::new, |s| format!(" [{s}]"));
+    for (l, status) in entries {
+        let suffix = status
+            .as_deref()
+            .map_or_else(String::new, |s| format!(" [{s}]"));
         lines.push(format!(
             "- {}: {} ({}){suffix}",
             l.repo,
@@ -319,9 +411,10 @@ fn build_orientation_message(conv_id: &ConversationId, pool: &WorkspacePool) -> 
         ));
     }
     lines.push(format!(
-        "Do all edits and `jj` commands inside your leased workspace path. After parking `@` on \
-         `main@origin`, release it with `agy-ws release <repo>` (defaults to \
-         `$ANTIGRAVITY_CONVERSATION_ID`; `--conv {conv_id}` remains accepted)."
+        "Do all edits and `jj` commands inside your leased workspace path (or via \
+         `agy-ws run <repo> -- <cmd...>`). After parking `@` on `main@origin`, release it with \
+         `agy-ws release <repo>` (defaults to `$ANTIGRAVITY_CONVERSATION_ID`; `--conv {conv_id}` \
+         remains accepted)."
     ));
     lines.join("\n")
 }
@@ -369,25 +462,56 @@ fn handle_orientation(event: HookEvent, payload: &HookPayload, pool: &WorkspaceP
     if event == HookEvent::PreInvocation && payload.invocation_num.unwrap_or(0) != 0 {
         return HookOutput::Empty;
     }
-    let message = build_orientation_message(&conv_id, pool);
+    let entries: Vec<(Lease, Option<String>)> = pool
+        .leases_for(&conv_id)
+        .into_iter()
+        .map(|l| {
+            let status = compact_workspace_status(&l.path);
+            (l, status)
+        })
+        .collect();
+    let state_key = orientation_state_key(&entries);
     let checkpoint_count = count_transcript_checkpoints(payload.transcript_path.as_deref());
     let seen_dir = pool.config().seen_dir();
     let seen_file = seen_dir.join(format!("{conv_id}.json"));
 
-    if event == HookEvent::SessionStart {
+    let prev = if event == HookEvent::SessionStart {
         sweep_old_markers(&seen_dir);
-    } else if fs::read_to_string(&seen_file)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<SeenMarker>(&raw).ok())
-        .is_some_and(|prev| prev.message == message && checkpoint_count <= prev.checkpoint_count)
+        None
+    } else {
+        fs::read_to_string(&seen_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SeenMarker>(&raw).ok())
+    };
+    let same_checkpoint = prev
+        .as_ref()
+        .is_some_and(|p| checkpoint_count <= p.checkpoint_count);
+    if let Some(p) = &prev
+        && same_checkpoint
+        && (p.state_key == state_key
+            || (p.state_key.is_empty()
+                && p.message
+                    == build_orientation_message(
+                        &conv_id,
+                        &entries,
+                        pool,
+                        OrientationDetail::Full,
+                    )))
     {
         return HookOutput::Empty;
     }
+    let detail = if event != HookEvent::SessionStart && same_checkpoint {
+        OrientationDetail::Compact
+    } else {
+        OrientationDetail::Full
+    };
+    let message = build_orientation_message(&conv_id, &entries, pool, detail);
 
     let _ = atomic_write_json(
         &seen_file,
         &SeenMarker {
             message: message.clone(),
+            state_key,
             checkpoint_count,
         },
     );

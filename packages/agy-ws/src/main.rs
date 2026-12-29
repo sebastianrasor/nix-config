@@ -1,8 +1,9 @@
 //! CLI entrypoint for `agy-ws`.
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
@@ -62,6 +63,14 @@ struct Cli {
         value_parser = OsStringValueParser::new().map(PathBuf::from)
     )]
     brain_dir: Option<PathBuf>,
+    /// Optional JSON file mapping repository names to untracked relative paths to symlink into slots.
+    #[arg(
+        long,
+        global = true,
+        env = "AGY_WS_INCLUDES_FILE",
+        value_parser = OsStringValueParser::new().map(PathBuf::from)
+    )]
+    includes_file: Option<PathBuf>,
     /// Idle timeout in seconds before a clean lease may be reclaimed.
     #[arg(long, global = true, env = "AGY_WS_STALE_SECONDS")]
     stale_seconds: Option<OptSeconds>,
@@ -87,6 +96,21 @@ enum Command {
         conv: ConversationId,
         #[arg(long)]
         force: bool,
+    },
+    /// Print the path of the active leased workspace for a repository.
+    Path {
+        repo: RepoName,
+        #[arg(long, env = "ANTIGRAVITY_CONVERSATION_ID")]
+        conv: ConversationId,
+    },
+    /// Run a command inside the active leased workspace for a repository.
+    Run {
+        repo: RepoName,
+        #[arg(long, env = "ANTIGRAVITY_CONVERSATION_ID")]
+        conv: ConversationId,
+        /// Command and arguments to execute inside the leased workspace.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
     },
     /// Fetch from `origin` and fast-forward clean canonical checkouts.
     Sync {
@@ -193,7 +217,7 @@ fn print_status(report: &PoolStatusReport, as_json: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn run(command: Command, pool: &WorkspacePool) -> anyhow::Result<()> {
+fn run(command: Command, pool: &WorkspacePool) -> anyhow::Result<ExitCode> {
     match command {
         Command::Hook => {
             // Antigravity hooks must fail open so broken pipes or bad input never wedge sessions.
@@ -224,6 +248,28 @@ fn run(command: Command, pool: &WorkspacePool) -> anyhow::Result<()> {
             };
             println!("{verb} {repo} lease for {conv}");
         }
+        Command::Path { repo, conv } => {
+            let lease = pool.active_lease_for(&repo, &conv)?;
+            println!("{}", lease.path.display());
+        }
+        Command::Run {
+            repo,
+            conv,
+            command,
+        } => {
+            let lease = pool.active_lease_for(&repo, &conv)?;
+            let Some((program, args)) = command.split_first() else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let status = ProcessCommand::new(program)
+                .args(args)
+                .current_dir(&lease.path)
+                .status()?;
+            return Ok(status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .map_or(ExitCode::FAILURE, ExitCode::from));
+        }
         Command::Sync { repo, no_fetch } => {
             let reports = pool.sync(repo.as_ref(), fetch_policy(no_fetch))?;
             print_sync(&reports, pool.config().root());
@@ -239,7 +285,7 @@ fn run(command: Command, pool: &WorkspacePool) -> anyhow::Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
@@ -247,6 +293,7 @@ fn main() -> ExitCode {
         root,
         state_dir,
         brain_dir,
+        includes_file,
         stale_seconds,
         command,
     } = Cli::parse();
@@ -260,11 +307,14 @@ fn main() -> ExitCode {
     if let Some(p) = brain_dir.filter(|p| !p.as_os_str().is_empty()) {
         cfg = cfg.with_brain_dir(p);
     }
+    if let Some(p) = includes_file.filter(|p| !p.as_os_str().is_empty()) {
+        cfg = cfg.with_includes_file(p);
+    }
     if let Some(secs) = stale_seconds.and_then(|s| s.0) {
         cfg = cfg.with_stale_timeout(Duration::from_secs(secs));
     }
     match run(command, &WorkspacePool::new(cfg)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
             ExitCode::FAILURE
@@ -357,6 +407,34 @@ mod tests {
         assert!(matches!(
             sync_one.command,
             Command::Sync { repo: Some(ref r), no_fetch: true } if r.as_str() == "nix-config"
+        ));
+
+        let path_cmd =
+            Cli::try_parse_from(["agy-ws", "path", "nix-config", "--conv", "conv-1"]).unwrap();
+        assert!(matches!(
+            path_cmd.command,
+            Command::Path { ref repo, ref conv }
+                if repo.as_str() == "nix-config" && conv.as_str() == "conv-1"
+        ));
+
+        let run_cmd = Cli::try_parse_from([
+            "agy-ws",
+            "run",
+            "nix-config",
+            "--conv",
+            "conv-1",
+            "--",
+            "jj",
+            "--no-pager",
+            "st",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run_cmd.command,
+            Command::Run { ref repo, ref conv, ref command }
+                if repo.as_str() == "nix-config"
+                    && conv.as_str() == "conv-1"
+                    && command == &["jj", "--no-pager", "st"]
         ));
     }
 }

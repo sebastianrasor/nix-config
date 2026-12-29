@@ -1,5 +1,6 @@
 //! Integration tests for `agy-ws` workspace pooling and Antigravity hooks.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -504,15 +505,53 @@ fn hooks_session_start_and_compaction_re_injection() {
         fx.hook(&event("PreInvocation", "conv-a")),
         HookOutput::Empty
     );
+
+    // After claiming a lease, PreInvocation emits a compact status without full boilerplate.
+    let lease_a = fx
+        .pool
+        .claim_with(
+            &repo("nix-config"),
+            &conv("conv-a"),
+            FetchPolicy::Skip,
+            at(1_700_000_000),
+        )
+        .expect("claim conv-a");
+    let HookOutput::InjectSystemMessage(compact_msg) = fx.hook(&event("PreInvocation", "conv-a"))
+    else {
+        panic!("expected compact InjectSystemMessage after lease claim");
+    };
+    assert!(compact_msg.contains("Leased jj workspace(s): nix-config ->"));
+    assert!(compact_msg.contains(&lease_a.path.display().to_string()));
+    assert!(!compact_msg.contains("Do all edits and `jj` commands"));
+    assert_eq!(
+        fx.hook(&event("PreInvocation", "conv-a")),
+        HookOutput::Empty
+    );
+
+    // Modifying the slot changes the state key and emits a compact update.
+    fs::write(lease_a.path.join("README.md"), "updated\n").expect("dirty slot");
+    let HookOutput::InjectSystemMessage(dirty_msg) = fx.hook(&event("PreInvocation", "conv-a"))
+    else {
+        panic!("expected compact InjectSystemMessage after slot change");
+    };
+    assert!(dirty_msg.contains("(modified)"));
+    assert!(!dirty_msg.contains("Do all edits and `jj` commands"));
+    assert_eq!(
+        fx.hook(&event("PreInvocation", "conv-a")),
+        HookOutput::Empty
+    );
+
+    // A new CHECKPOINT triggers full orientation again.
     fs::write(
         &transcript,
         "{\"type\":\"USER_MESSAGE\"}\n{\"type\":\"CHECKPOINT\"}\n",
     )
     .unwrap();
-    assert!(matches!(
-        fx.hook(&event("PreInvocation", "conv-a")),
-        HookOutput::InjectSystemMessage(_)
-    ));
+    let HookOutput::InjectSystemMessage(full_after_cp) = fx.hook(&event("PreInvocation", "conv-a"))
+    else {
+        panic!("expected full InjectSystemMessage after checkpoint");
+    };
+    assert!(full_after_cp.contains("Do all edits and `jj` commands"));
     fs::write(
         &transcript,
         "{\"type\":\"USER_MESSAGE\"}\n{\"type\":\"CHECKPOINT\"}\n{\"type\":\"USER_MESSAGE\"}\n",
@@ -566,6 +605,8 @@ fn hooks_shell_bypass_guards() {
 
     for cmd in [
         format!("cd {r} && jj --no-pager new"),
+        format!("cd {r} && jj --no-pager st 2>&1"),
+        format!("cd {r} && jj --no-pager log -n 5 | head -n 5"),
         format!("(cd {r} && jj new)"),
         format!("echo ok | jj -R {r} new"),
         format!("timeout 10 jj -R {r} commit -m x"),
@@ -585,12 +626,18 @@ fn hooks_shell_bypass_guards() {
     }
 
     for (cwd, cmd) in [
-        (&fx.root, format!("cd {r} && jj --no-pager st 2>&1")),
         (
             &fx.root,
-            format!("cd {r} && jj --no-pager log -n 5 | head -n 5"),
+            format!("cd {r} && jj --no-pager --ignore-working-copy st 2>&1"),
         ),
-        (&lease_a.path, format!("(cd {r} && jj st) && jj new")),
+        (
+            &fx.root,
+            format!("cd {r} && jj --no-pager --ignore-working-copy log -n 5 | head -n 5"),
+        ),
+        (
+            &lease_a.path,
+            format!("(cd {r} && jj --ignore-working-copy st) && jj new"),
+        ),
         (&fx.root, "agy-ws claim nix-config --conv conv-a".to_owned()),
     ] {
         let out = fx.pre_tool(
@@ -758,6 +805,11 @@ fn local_only_repo_without_origin_succeeds_under_claim_and_sync() {
         .pool
         .claim_at(&r, &conv("conv-1"), at(now))
         .expect("claim 1");
+    assert!(
+        l1.path.join("README.md").is_file(),
+        "local-only slot should base off @- rather than empty root()"
+    );
+    assert_eq!(parent_commit_desc(&l1.path, &fx.home), "initial");
     fx.pool
         .release(&r, &conv("conv-1"), ReleaseMode::IfClean)
         .expect("release");
@@ -767,6 +819,7 @@ fn local_only_repo_without_origin_succeeds_under_claim_and_sync() {
         .expect("claim 2");
     assert_eq!(l2.slot, l1.slot);
     assert_eq!(parent_commit_desc(&fx.repo_dir, &fx.home), "initial");
+    assert_eq!(parent_commit_desc(&l2.path, &fx.home), "initial");
 }
 
 #[test]
@@ -1070,4 +1123,203 @@ fn is_non_root() -> bool {
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .is_some_and(|s| s.trim() != "0")
+}
+
+fn seed_conversations_db(db_path: &Path, pairs: &[(&str, &str)]) {
+    let mut sql = String::from(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (\
+           conversation_id TEXT PRIMARY KEY,\
+           parent_conversation_id TEXT NOT NULL DEFAULT ''\
+         );",
+    );
+    for (child, parent) in pairs {
+        writeln!(
+            sql,
+            "INSERT OR REPLACE INTO conversation_summaries(conversation_id, parent_conversation_id) \
+             VALUES ('{child}', '{parent}');"
+        )
+        .expect("append sql");
+    }
+    let out = Command::new("sqlite3")
+        .arg(db_path)
+        .arg(sql)
+        .output()
+        .expect("seed conversation_summaries.db");
+    assert!(
+        out.status.success(),
+        "sqlite3 seed failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn subagent_inherits_ancestor_lease_without_owning_stop_release() {
+    let fx = TestFixture::new();
+    let db = fx.base.join("conversation_summaries.db");
+    seed_conversations_db(
+        &db,
+        &[
+            ("parent-1", ""),
+            ("child-1", "parent-1"),
+            ("grandchild-1", "child-1"),
+            ("unrelated-1", ""),
+        ],
+    );
+
+    let lease = fx
+        .pool
+        .claim(&repo("nix-config"), &conv("parent-1"))
+        .expect("parent claim");
+    let slot_readme = lease.path.join("README.md");
+
+    // Direct child and grandchild may edit and run commands in the parent's slot.
+    for id in ["child-1", "grandchild-1"] {
+        assert_eq!(
+            fx.pre_tool(id, "edit_file", &json!({ "Path": slot_readme })),
+            HookOutput::Neutral,
+            "expected {id} to inherit parent lease"
+        );
+        assert_eq!(
+            fx.pre_tool(
+                id,
+                "run_command",
+                &json!({ "CommandLine": format!("cd {} && jj new", lease.path.display()) })
+            ),
+            HookOutput::Neutral,
+            "expected {id} to run jj in parent slot"
+        );
+    }
+
+    // Unrelated session is still denied.
+    assert!(matches!(
+        fx.pre_tool("unrelated-1", "edit_file", &json!({ "Path": slot_readme })),
+        HookOutput::Deny { .. }
+    ));
+
+    // Stopping the child must not release the parent's lease even when parked.
+    run_jj(&["new", "root()"], &lease.path, &fx.home);
+    assert_eq!(
+        fx.hook(&json!({
+            "hookEventName": "Stop",
+            "conversationId": "child-1",
+            "cwd": fx.root,
+            "workspacePaths": [fx.root],
+            "fullyIdle": true,
+        })),
+        HookOutput::Empty
+    );
+    assert_eq!(
+        fx.pool.status().repos.get("nix-config").unwrap().slots[0].conversation_id,
+        Some(conv("parent-1"))
+    );
+
+    // `path` and `run` work seamlessly for both parent and descendant subagents.
+    let child_path = fx.run_cli(&["path", "nix-config"], Some("grandchild-1"));
+    assert!(child_path.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&child_path.stdout).trim(),
+        lease.path.display().to_string()
+    );
+}
+
+#[test]
+fn cli_path_and_run_execute_in_leased_slot_and_propagate_exit_code() {
+    let fx = TestFixture::new();
+
+    let missing = fx.run_cli(&["path", "nix-config"], Some("conv-run"));
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("no active lease"),
+        "stderr={}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    let lease = fx
+        .pool
+        .claim(&repo("nix-config"), &conv("conv-run"))
+        .expect("claim");
+
+    let path_out = fx.run_cli(&["path", "nix-config"], Some("conv-run"));
+    assert!(path_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&path_out.stdout).trim(),
+        lease.path.display().to_string()
+    );
+
+    let run_pwd = fx.run_cli(&["run", "nix-config", "--", "pwd"], Some("conv-run"));
+    assert!(run_pwd.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run_pwd.stdout).trim(),
+        lease.path.display().to_string()
+    );
+
+    let run_fail = fx.run_cli(
+        &["run", "nix-config", "--", "sh", "-c", "exit 42"],
+        Some("conv-run"),
+    );
+    assert_eq!(run_fail.status.code(), Some(42));
+}
+
+#[test]
+fn claim_symlinks_worktree_includes_and_rejects_unsafe_paths() {
+    let fx = TestFixture::new();
+    fx.setup_origin_with_second_commit();
+    // Create untracked local files and a `.worktreeinclude` in canonical repo.
+    fs::write(fx.repo_dir.join(".gitignore"), "secrets.yaml\nlocal/\n").expect("gitignore");
+    run_jj(
+        &["commit", "-m", "ignore local files"],
+        &fx.repo_dir,
+        &fx.home,
+    );
+
+    fs::write(fx.repo_dir.join("secrets.yaml"), "wifi: hunter2\n").expect("secrets");
+    fs::create_dir_all(fx.repo_dir.join("local")).expect("local dir");
+    fs::write(fx.repo_dir.join("local/dev.env"), "TOKEN=1\n").expect("dev.env");
+    fs::write(
+        fx.repo_dir.join(".worktreeinclude"),
+        "# comment\nlocal/dev.env\n../escape.txt\n/etc/passwd\n.git/config\nREADME.md\n",
+    )
+    .expect("worktreeinclude");
+
+    let includes_json = fx.base.join("includes.json");
+    fs::write(
+        &includes_json,
+        serde_json::to_string(&json!({ "nix-config": ["secrets.yaml"] })).unwrap(),
+    )
+    .expect("includes.json");
+
+    let pool = WorkspacePool::new(fx.pool.config().clone().with_includes_file(&includes_json));
+    let (lease, warnings) = pool
+        .claim_with_warnings(
+            &repo("nix-config"),
+            &conv("conv-inc"),
+            FetchPolicy::Skip,
+            at(1_700_000_000),
+        )
+        .expect("claim with includes");
+
+    assert!(warnings.iter().any(|w| w.contains("../escape.txt")));
+    assert!(warnings.iter().any(|w| w.contains("/etc/passwd")));
+    assert!(warnings.iter().any(|w| w.contains(".git/config")));
+
+    assert!(
+        fs::symlink_metadata(lease.path.join("secrets.yaml"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(lease.path.join("secrets.yaml")).unwrap(),
+        "wifi: hunter2\n"
+    );
+    assert!(
+        fs::symlink_metadata(lease.path.join("local/dev.env"))
+            .unwrap()
+            .is_symlink()
+    );
+    // Tracked file already present in slot must not be overwritten with a symlink.
+    assert!(
+        !fs::symlink_metadata(lease.path.join("README.md"))
+            .unwrap()
+            .is_symlink()
+    );
 }

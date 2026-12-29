@@ -13,6 +13,7 @@ use brush_parser::word::{
 };
 use brush_parser::{Parser, ParserOptions};
 
+use super::AccessKind;
 use crate::pool::resolve_path_from;
 
 /// Maximum nesting depth when unwrapping `sh -c` / command substitutions.
@@ -162,16 +163,16 @@ struct ParsedWord {
 struct Checker<'a> {
     home: &'a Path,
     options: &'a ParserOptions,
-    check_access: &'a dyn Fn(&Path) -> Option<String>,
+    check_access: &'a dyn Fn(&Path, AccessKind) -> Option<String>,
     depth: usize,
 }
 
-/// Inspect a shell command string for mutating `jj` or `git` invocations targeting denied paths.
+/// Inspect a shell command string for mutating `jj`/`git` or snapshotting canonical `jj` calls.
 pub(super) fn check_shell_command(
     cmd: &str,
     start_dir: &Path,
     home: &Path,
-    check_access: &impl Fn(&Path) -> Option<String>,
+    check_access: &impl Fn(&Path, AccessKind) -> Option<String>,
 ) -> Option<String> {
     let options = ParserOptions::default();
     let checker = Checker {
@@ -316,7 +317,10 @@ impl Checker<'_> {
     }
 
     fn merge_branch_dirs(&self, cur_dir: &mut PathBuf, base_dir: &Path, branches: &[PathBuf]) {
-        if let Some(dir) = branches.iter().find(|d| (self.check_access)(d).is_some()) {
+        if let Some(dir) = branches
+            .iter()
+            .find(|d| (self.check_access)(d, AccessKind::Mutate).is_some())
+        {
             cur_dir.clone_from(dir);
             return;
         }
@@ -745,7 +749,7 @@ impl Checker<'_> {
                     .map(|p| resolve_path_from(p, &target, self.home)),
             );
             for candidate in candidates {
-                if let Some(reason) = (self.check_access)(&candidate) {
+                if let Some(reason) = (self.check_access)(&candidate, AccessKind::Mutate) {
                     return ControlFlow::Break(reason);
                 }
             }
@@ -837,8 +841,15 @@ impl Checker<'_> {
             "jj" => {
                 let (target, pos) =
                     scan_vcs_command(rest, &seg_dir, self.home, JJ_DIR_OPTS, JJ_SKIP_OPTS, 3);
-                if !is_jj_readonly(&pos)
-                    && let Some(reason) = (self.check_access)(&target)
+                if !is_jj_readonly(&pos) {
+                    if let Some(reason) = (self.check_access)(&target, AccessKind::Mutate) {
+                        return ControlFlow::Break(reason);
+                    }
+                } else if jj_snapshots_working_copy(&pos)
+                    && !has_jj_flag(rest, "--ignore-working-copy")
+                    && !has_jj_flag(rest, "--help")
+                    && !has_jj_flag(rest, "-h")
+                    && let Some(reason) = (self.check_access)(&target, AccessKind::ReadOnlyJj)
                 {
                     return ControlFlow::Break(reason);
                 }
@@ -911,6 +922,22 @@ fn is_jj_readonly(pos: &[&str]) -> bool {
         ),
         [_] => false,
     }
+}
+
+fn jj_snapshots_working_copy(pos: &[&str]) -> bool {
+    !matches!(pos, [] | ["help" | "version", ..] | ["config", "path", ..])
+}
+
+fn has_jj_flag(tokens: &[ParsedWord], flag: &str) -> bool {
+    for tok in tokens.iter().skip(1) {
+        if tok.text == "--" {
+            return false;
+        }
+        if tok.text == flag {
+            return true;
+        }
+    }
+    false
 }
 
 const fn find_matching_paren(bytes: &[u8], start: usize) -> usize {
@@ -1172,9 +1199,11 @@ mod tests {
     use super::*;
 
     fn deny_canonical(cmd: &str, start_dir: &str) -> Option<String> {
-        let check = |p: &Path| {
-            p.starts_with("/ws/repo")
-                .then(|| "denied canonical".to_owned())
+        let check = |p: &Path, access: AccessKind| {
+            p.starts_with("/ws/repo").then(|| match access {
+                AccessKind::Mutate => "denied canonical".to_owned(),
+                AccessKind::ReadOnlyJj => "pass --ignore-working-copy".to_owned(),
+            })
         };
         check_shell_command(cmd, Path::new(start_dir), Path::new("/home/u"), &check)
     }
@@ -1182,10 +1211,19 @@ mod tests {
     #[test]
     fn handles_redirections_comments_and_subshell_scoping() {
         assert!(deny_canonical("2>/dev/null jj new", "/ws/repo").is_some());
-        assert!(deny_canonical("cd /ws/repo && jj st 2>&1", "/ws").is_none());
+        assert!(deny_canonical("cd /ws/repo && jj --ignore-working-copy st 2>&1", "/ws").is_none());
+        assert!(deny_canonical("cd /ws/repo && jj st 2>&1", "/ws").is_some());
+        assert!(deny_canonical("cd /ws/repo && jj help", "/ws").is_none());
+        assert!(deny_canonical("cd /ws/repo && jj st --help", "/ws").is_none());
         assert!(deny_canonical("cd /ws/repo && jj new 2>&1", "/ws").is_some());
         assert!(deny_canonical("echo hi # && jj new", "/ws/repo").is_none());
-        assert!(deny_canonical("(cd /ws/repo && jj st) && jj new", "/ws/slot-1").is_none());
+        assert!(
+            deny_canonical(
+                "(cd /ws/repo && jj --ignore-working-copy st) && jj new",
+                "/ws/slot-1"
+            )
+            .is_none()
+        );
         assert!(deny_canonical("cd /ws/repo & jj new", "/ws/slot-1").is_none());
     }
 
@@ -1251,7 +1289,13 @@ mod tests {
         assert!(
             deny_canonical("case x in x)\ncd /ws/repo\n;;\nesac\njj new", "/ws/slot-1").is_some()
         );
-        assert!(deny_canonical("if true; then :; fi; jj st", "/ws/repo").is_none());
+        assert!(
+            deny_canonical(
+                "if true; then :; fi; jj --ignore-working-copy st",
+                "/ws/repo"
+            )
+            .is_none()
+        );
     }
 
     #[test]

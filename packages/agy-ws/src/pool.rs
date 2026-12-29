@@ -6,7 +6,8 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::symlink;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,13 @@ const U64_UPPER_BOUND_F64: f64 = 18_446_744_073_709_551_616.0_f64;
 pub enum PoolError {
     #[error("not a canonical jj repository: {}", .0.display())]
     NotCanonicalRepo(PathBuf),
+    #[error(
+        "no active lease for repository {repo} (conversation {conv}); run `agy-ws claim {repo}` first"
+    )]
+    NoActiveLease {
+        repo: RepoName,
+        conv: ConversationId,
+    },
     #[error("{}", format_release_refusal(.path, *.state))]
     DirtyWorkspace {
         path: PathBuf,
@@ -285,6 +293,7 @@ pub struct PoolConfig {
     root: PathBuf,
     state_dir: PathBuf,
     brain_dir: PathBuf,
+    includes_file: PathBuf,
     stale_timeout: Duration,
 }
 
@@ -295,13 +304,19 @@ fn resolve_config_path(raw: &Path) -> PathBuf {
 impl Default for PoolConfig {
     fn default() -> Self {
         let home = home_dir();
-        let state_base = BaseDirs::new()
+        let base_dirs = BaseDirs::new();
+        let state_base = base_dirs
+            .as_ref()
             .and_then(|d| d.state_dir().map(Path::to_path_buf))
             .unwrap_or_else(|| home.join(".local/state"));
+        let config_base = base_dirs
+            .as_ref()
+            .map_or_else(|| home.join(".config"), |d| d.config_dir().to_path_buf());
         Self {
             root: resolve_config_path(Path::new(DEFAULT_WORKSPACE_ROOT)),
             state_dir: resolve_config_path(&state_base.join("agy-ws")),
             brain_dir: resolve_config_path(&home.join(".gemini/antigravity-cli/brain")),
+            includes_file: resolve_config_path(&config_base.join("agy-ws/includes.json")),
             stale_timeout: DEFAULT_STALE_TIMEOUT,
         }
     }
@@ -327,6 +342,12 @@ impl PoolConfig {
     }
 
     #[must_use]
+    pub fn with_includes_file(mut self, includes_file: impl Into<PathBuf>) -> Self {
+        self.includes_file = resolve_config_path(&includes_file.into());
+        self
+    }
+
+    #[must_use]
     pub const fn with_stale_timeout(mut self, stale_timeout: Duration) -> Self {
         self.stale_timeout = stale_timeout;
         self
@@ -345,6 +366,18 @@ impl PoolConfig {
     #[must_use]
     pub fn repo_dir(&self, repo: &RepoName) -> PathBuf {
         self.root.join(repo)
+    }
+
+    #[must_use]
+    pub fn includes_file(&self) -> &Path {
+        &self.includes_file
+    }
+
+    #[must_use]
+    pub fn conversations_db(&self) -> Option<PathBuf> {
+        self.brain_dir
+            .parent()
+            .map(|p| p.join("conversation_summaries.db"))
     }
 
     #[must_use]
@@ -423,6 +456,49 @@ impl WorkspacePool {
             .into_iter()
             .filter(|l| &l.conversation_id == conv_id)
             .collect()
+    }
+
+    /// Return `true` if `caller` is `holder` itself or a descendant subagent of `holder`
+    /// recorded in Antigravity's `conversation_summaries.db`.
+    #[must_use]
+    pub fn is_conversation_authorized(
+        &self,
+        holder: &ConversationId,
+        caller: &ConversationId,
+    ) -> bool {
+        if holder == caller {
+            return true;
+        }
+        self.config
+            .conversations_db()
+            .filter(|db| db.is_file())
+            .is_some_and(|db| is_ancestor_conversation(&db, holder, caller))
+    }
+
+    /// Return the active lease for `repo` accessible by `conv_id` (direct owner first,
+    /// falling back to an ancestor conversation's active lease).
+    ///
+    /// # Errors
+    /// Returns [`PoolError::NoActiveLease`] if neither `conv_id` nor an ancestor holds a lease.
+    pub fn active_lease_for(
+        &self,
+        repo: &RepoName,
+        conv_id: &ConversationId,
+    ) -> Result<Lease, PoolError> {
+        let leases = self.leases(Some(repo));
+        if let Some(exact) = leases.iter().find(|l| &l.conversation_id == conv_id) {
+            return Ok(exact.clone());
+        }
+        if let Some(inherited) = leases
+            .into_iter()
+            .find(|l| self.is_conversation_authorized(&l.conversation_id, conv_id))
+        {
+            return Ok(inherited);
+        }
+        Err(PoolError::NoActiveLease {
+            repo: repo.clone(),
+            conv: conv_id.clone(),
+        })
     }
 
     /// Claim an isolated `jj` workspace for `(repo, conv_id)` using the current wall clock.
@@ -518,6 +594,12 @@ impl WorkspacePool {
                 advance_to_base(path, base)?;
             }
             warnings.extend(remove_result_symlinks(path));
+            warnings.extend(sync_worktree_includes(
+                &repo_dir,
+                path,
+                repo,
+                self.config.includes_file(),
+            ));
             let lease = self.write_lease(repo, *slot, path.clone(), conv_id, now_secs)?;
             return Ok((lease, warnings));
         }
@@ -533,6 +615,12 @@ impl WorkspacePool {
             .map_or_else(|| resolve_base_revset(&repo_dir), |b| b.rev);
         let lease =
             self.create_new_slot(repo, conv_id, now_secs, &repo_dir, &used, base_rev, &lock)?;
+        warnings.extend(sync_worktree_includes(
+            &repo_dir,
+            &lease.path,
+            repo,
+            self.config.includes_file(),
+        ));
         Ok((lease, warnings))
     }
 
@@ -1346,9 +1434,12 @@ fn commit_id_for(dir: &Path, rev: &str) -> Option<String> {
 }
 
 fn resolve_base_revset(repo_dir: &Path) -> &'static str {
-    ["main@origin", "trunk()"]
+    let root_id = commit_id_for(repo_dir, "root()");
+    ["main@origin", "trunk()", "@-"]
         .into_iter()
-        .find(|&rev| commit_id_for(repo_dir, rev).is_some())
+        .find(|&rev| {
+            commit_id_for(repo_dir, rev).is_some_and(|id| root_id.as_deref() != Some(id.as_str()))
+        })
         .unwrap_or("@")
 }
 
@@ -1388,6 +1479,143 @@ fn sync_canonical(
     }
 }
 
+/// Maximum ancestor hops when checking subagent lineage in `conversation_summaries.db`.
+const MAX_ANCESTOR_DEPTH: usize = 8;
+
+/// Return `true` if `holder` is an ancestor of `caller` in Antigravity's `conversation_summaries.db`.
+fn is_ancestor_conversation(
+    db_path: &Path,
+    holder: &ConversationId,
+    caller: &ConversationId,
+) -> bool {
+    // Both IDs are validated by `ConversationId` to strict ASCII `[A-Za-z0-9._-]`.
+    let sql = format!(
+        "WITH RECURSIVE chain(id, depth) AS (\
+           SELECT parent_conversation_id, 1 FROM conversation_summaries \
+           WHERE conversation_id = '{caller}' AND parent_conversation_id != '' \
+           UNION \
+           SELECT s.parent_conversation_id, c.depth + 1 \
+           FROM conversation_summaries s JOIN chain c ON s.conversation_id = c.id \
+           WHERE c.depth < {MAX_ANCESTOR_DEPTH} AND s.parent_conversation_id != ''\
+         ) \
+         SELECT 1 FROM chain WHERE id = '{holder}' LIMIT 1;"
+    );
+    Command::new("sqlite3")
+        .args(["-readonly", "-cmd", ".timeout 250"])
+        .arg(db_path)
+        .arg(sql)
+        .output()
+        .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "1")
+}
+
+fn safe_relative_include(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let mut out = PathBuf::new();
+    for (idx, comp) in path.components().enumerate() {
+        match comp {
+            Component::Normal(seg) => {
+                if idx == 0 && matches!(seg.to_str(), Some(".git" | ".jj")) {
+                    return None;
+                }
+                out.push(seg);
+            }
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn collect_worktree_includes(
+    repo_dir: &Path,
+    repo: &RepoName,
+    includes_file: &Path,
+    warnings: &mut Vec<String>,
+) -> BTreeSet<PathBuf> {
+    let mut entries = BTreeSet::new();
+    let repo_include = repo_dir.join(".worktreeinclude");
+    if let Ok(raw) = fs::read_to_string(&repo_include) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(rel) = safe_relative_include(trimmed) {
+                entries.insert(rel);
+            } else {
+                warnings.push(format!(
+                    "ignoring unsafe .worktreeinclude entry {trimmed:?} in {}",
+                    repo_include.display()
+                ));
+            }
+        }
+    }
+    match fs::read_to_string(includes_file) {
+        Ok(raw) => match serde_json::from_str::<BTreeMap<String, Vec<String>>>(&raw) {
+            Ok(map) => {
+                if let Some(list) = map.get(repo.as_str()) {
+                    for item in list {
+                        if let Some(rel) = safe_relative_include(item) {
+                            entries.insert(rel);
+                        } else {
+                            warnings.push(format!(
+                                "ignoring unsafe include entry {item:?} for {repo} in {}",
+                                includes_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => warnings.push(format!(
+                "ignoring unreadable includes file {}: {err}",
+                includes_file.display()
+            )),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => warnings.push(format!(
+            "ignoring unreadable includes file {}: {err}",
+            includes_file.display()
+        )),
+    }
+    entries
+}
+
+fn sync_worktree_includes(
+    repo_dir: &Path,
+    slot_path: &Path,
+    repo: &RepoName,
+    includes_file: &Path,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for rel in collect_worktree_includes(repo_dir, repo, includes_file, &mut warnings) {
+        let src = repo_dir.join(&rel);
+        let dst = slot_path.join(&rel);
+        if fs::symlink_metadata(&src).is_err() || fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        if let Some(parent) = dst.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            warnings.push(format!(
+                "failed to create parent dir for {}: {err}",
+                dst.display()
+            ));
+            continue;
+        }
+        if let Err(err) = symlink(&src, &dst) {
+            warnings.push(format!(
+                "failed to symlink {} -> {}: {err}",
+                dst.display(),
+                src.display()
+            ));
+        }
+    }
+    warnings
+}
+
 fn remove_result_symlinks(slot_path: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
     for entry in dir_entries(slot_path) {
@@ -1414,8 +1642,6 @@ fn remove_result_symlinks(slot_path: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
-
     use serde_json::json;
     use tempfile::TempDir;
 

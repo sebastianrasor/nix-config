@@ -4,6 +4,7 @@
   jujutsu,
   lib,
   makeWrapper,
+  sqlite,
 }:
 let
   src = craneLib.cleanCargoSource ./.;
@@ -19,6 +20,7 @@ let
     nativeCheckInputs = [
       git
       jujutsu
+      sqlite
     ];
     preCheck = ''
       export HOME="$(mktemp -d)"
@@ -36,6 +38,7 @@ craneLib.buildPackage (
           lib.makeBinPath [
             git
             jujutsu
+            sqlite
           ]
         }"
     '';
