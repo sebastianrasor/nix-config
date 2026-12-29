@@ -30,7 +30,7 @@
     {
       apps = forAllSystems (pkgs: import ./apps.nix pkgs);
 
-      checks = forAllSystems (pkgs: import ./checks.nix pkgs);
+      checks = forAllSystems (pkgs: import ./checks.nix { inherit pkgs self; });
 
       devShells = forAllSystems (pkgs: import ./devshells.nix pkgs);
 

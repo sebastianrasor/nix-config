@@ -1,4 +1,4 @@
-pkgs:
+{ pkgs, self }:
 let
   inherit (pkgs) lib;
   packages = import ./packages pkgs;
@@ -351,6 +351,41 @@ let
     pkgs.runCommand "check-deploy-iroh-eval" { } ''
       touch "$out"
     '';
+  antigravitySandboxEvalTest =
+    let
+      carbonCfg = self.nixosConfigurations.carbon.config;
+      guestCfg = carbonCfg.microvm.vms.antigravity-sandbox.config.config;
+      rules = guestCfg.systemd.tmpfiles.rules;
+      hasRulePrefix = prefix: lib.any (lib.hasPrefix prefix) rules;
+      vars = guestCfg.environment.sessionVariables;
+    in
+    assert carbonCfg.sebastianrasor.antigravity-sandbox.stateVolumeSize == 65536;
+    assert hasRulePrefix "L+ /var/lib/antigravity/home/workspace/AGENTS.md";
+    assert hasRulePrefix "L+ /var/lib/antigravity/home/ha-monitor/workspace/AGENTS.md";
+    assert hasRulePrefix "L+ /var/lib/antigravity/home/.cargo/config.toml";
+    assert hasRulePrefix "L+ /var/lib/antigravity/home/.config/agy-ws/includes.json";
+    assert hasRulePrefix "r /var/lib/antigravity/home/workspace/.agents/rules/sandbox-environment.md";
+    assert hasRulePrefix
+      "r /var/lib/antigravity/home/.config/systemd/user/antigravity-cli-daemon.service";
+    assert hasRulePrefix "R /var/lib/antigravity/home/.cache/cargo-target";
+    assert !(hasRulePrefix "L+ /var/lib/antigravity/home/.gemini/antigravity-cli/settings.json");
+    assert guestCfg.systemd.services ? antigravity-settings-sync;
+    assert guestCfg.systemd.services ? cargo-sweep;
+    assert guestCfg.systemd.services ? agy-conversations-clean;
+    assert guestCfg.systemd.timers ? cargo-sweep;
+    assert guestCfg.systemd.timers ? agy-conversations-clean;
+    assert guestCfg.systemd.user.services ? antigravity-cli-daemon;
+    assert vars.CARGO_INCREMENTAL == "0";
+    assert vars.SCCACHE_CACHE_SIZE == "6G";
+    assert vars.SCCACHE_DIR == "/var/lib/antigravity/home/.cache/sccache";
+    assert vars.NO_COLOR == "1";
+    assert vars ? ESPHOME_DATA_DIR;
+    assert vars ? PLATFORMIO_CORE_DIR;
+    assert !(vars ? BASH_ENV);
+    assert !(vars ? CARGO_TARGET_DIR);
+    pkgs.runCommand "check-antigravity-sandbox-eval" { } ''
+      touch "$out"
+    '';
 in
 packages
 // packageChecks
@@ -358,6 +393,7 @@ packages
   nix-deploy-agent = packages.nix-deploy.passthru.agent;
 }
 // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+  antigravity-sandbox-eval = antigravitySandboxEvalTest;
   deploy-iroh-eval = deployEvalTest;
 }
 // {
