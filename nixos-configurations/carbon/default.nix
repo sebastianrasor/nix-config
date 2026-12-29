@@ -55,7 +55,7 @@
       nix = {
         enable = true;
       };
-      stateVolumeSize = 32768;
+      stateVolumeSize = 65536;
       vcpu = 4;
     };
     authentik.enable = true;

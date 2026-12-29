@@ -133,6 +133,15 @@ let
     }
   );
 
+  cargoConfigFile = (pkgs.formats.toml { }).generate "cargo-config.toml" {
+    build.rustc-wrapper = lib.getExe pkgs.sccache;
+    target.x86_64-unknown-linux-gnu.rustflags = [
+      "-C"
+      "link-arg=-fuse-ld=mold"
+    ];
+    profile.dev.debug = "line-tables-only";
+  };
+
   haMonitorSettingsFile = pkgs.writeText "ha-monitor-settings.json" (
     builtins.toJSON {
       toolPermission = "request-review";
@@ -508,7 +517,7 @@ let
     ''
     + ''
       - **Workspace layout (`/var/lib/antigravity/home/workspace`):** Contains canonical `jj` checkouts (`nix-config`, `esphome-configs`) and pooled worktrees under `.worktrees/<repo>/slot-N`. Use `agy-ws run <repo> -- <cmd...>` or `agy-ws path <repo>` to act inside your leased slot without repeating worktree paths; subagents automatically inherit their ancestor conversation's active lease. Untracked repo-local files (such as `esphome-configs/secrets.yaml`) are symlinked into claimed slots via `.worktreeinclude` and `~/.config/agy-ws/includes.json`.
-      - **Rust, ESPHome & direnv:** `CARGO_TARGET_DIR` is shared at `/var/lib/antigravity/home/.cache/cargo-target`; ESPHome/PlatformIO caches are shared at `~/.cache/esphome` and `~/.cache/platformio`. Baseline Rust tools (`rustc`, `cargo`, `clippy`, `rustfmt`, `gcc`, `mold`, `cargo-nextest`, `cargo-sweep`, `sccache`) are pre-installed. `direnv`/`nix-direnv` is pre-whitelisted for explicit `direnv exec <dir> <cmd>` (for crate-specific devShells like `ha-monitor`, `www-sebastianrasor-com`, or `esphome-configs`) rather than auto-loading on `cd`.
+      - **Rust, ESPHome & direnv:** Cargo uses `sccache` (`~/.cache/sccache`, 6 GiB cap) with per-slot `target/` directories (avoiding cross-slot lock contention; swept daily by `cargo-sweep`), `mold` linking, and `debug = "line-tables-only"` via `~/.cargo/config.toml`; ESPHome/PlatformIO caches are shared at `~/.cache/esphome` and `~/.cache/platformio`. Baseline Rust tools (`rustc`, `cargo`, `clippy`, `rustfmt`, `gcc`, `mold`, `cargo-nextest`, `cargo-sweep`, `sccache`) are pre-installed. `direnv`/`nix-direnv` is pre-whitelisted for explicit `direnv exec <dir> <cmd>` (for crate-specific devShells like `ha-monitor`, `www-sebastianrasor-com`, or `esphome-configs`) rather than auto-loading on `cd`.
       - **Pre-installed tools:** `agy-ws`, `rust-docs`, `jj`, `git`, ${
         if cfg.githubApp.enable then
           "`gh` (pre-wrapped with `github-app-token` scoped to `${cfg.githubApp.branchPrefix}*` branches), `gh-stack`, "
@@ -518,7 +527,7 @@ let
       }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-sweep`, `sccache`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
       - **Customization ownership:** `~/.gemini/config/hooks.json`,${
         lib.optionalString (cfg.mcpServers != { }) " `~/.gemini/config/mcp_config.json`,"
-      } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/rust-guidelines`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
+      } `~/.gemini/config/rules/{home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/rust-guidelines`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, `~/.cargo/config.toml`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
         if cfg.mcpServers == { } then
           "`~/.gemini/config/mcp_config.json` and `~/.gemini/config/config.json` are local runtime state."
         else
@@ -1336,6 +1345,29 @@ in
                 };
               };
 
+              cargo-sweep = {
+                description = "Sweep stale Cargo target artifacts across workspace slots";
+                unitConfig.RequiresMountsFor = [ "/var/lib/antigravity" ];
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = "antigravity";
+                  Group = "antigravity";
+                  ExecStart = "${lib.getExe pkgs.cargo-sweep} sweep --recursive --hidden --maxsize 2GB /var/lib/antigravity/home/workspace";
+                };
+              };
+
+              agy-conversations-clean = {
+                description = "Prune aged Antigravity CLI conversations and brain state";
+                unitConfig.RequiresMountsFor = [ "/var/lib/antigravity" ];
+                environment.HOME = "/var/lib/antigravity/home";
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = "antigravity";
+                  Group = "antigravity";
+                  ExecStart = "${lib.getExe' pkgs.antigravity-cli "agy"} conversations clean --older-than 14d --keep-recent 50 --yes";
+                };
+              };
+
               ha-monitor = lib.mkIf cfg.haMonitor.enable {
                 description = "Two-tier event-driven Home Assistant anomaly monitor";
                 after = [ "network-online.target" ];
@@ -1419,6 +1451,24 @@ in
                   Persistent = true;
                 };
               };
+
+              cargo-sweep = {
+                description = "Schedule daily cleanup of stale Cargo target artifacts";
+                wantedBy = [ "timers.target" ];
+                timerConfig = {
+                  OnCalendar = "daily";
+                  Persistent = true;
+                };
+              };
+
+              agy-conversations-clean = {
+                description = "Schedule daily cleanup of aged Antigravity conversations";
+                wantedBy = [ "timers.target" ];
+                timerConfig = {
+                  OnCalendar = "daily";
+                  Persistent = true;
+                };
+              };
             };
 
             user.services.antigravity-cli-daemon = {
@@ -1445,9 +1495,11 @@ in
               "d /var/lib/antigravity/home 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/workspace 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/.cache 0755 antigravity antigravity -"
-              "d /var/lib/antigravity/home/.cache/cargo-target 0750 antigravity antigravity 5d"
+              "R /var/lib/antigravity/home/.cache/cargo-target - - - -"
+              "d /var/lib/antigravity/home/.cache/sccache 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/.cache/esphome 0750 antigravity antigravity -"
               "d /var/lib/antigravity/home/.cache/platformio 0750 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.cargo 0750 antigravity antigravity -"
               "e /var/lib/antigravity/home/.gemini/antigravity-cli/brain/*/scratch - - - 7d"
               "d /var/lib/antigravity/home/.config 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.config/agy-ws 0755 antigravity antigravity -"
@@ -1463,6 +1515,7 @@ in
               "r /var/lib/antigravity/home/workspace/.agents/rules/sandbox-environment.md - - - -"
               "r /var/lib/antigravity/home/.config/systemd/user/antigravity-cli-daemon.service - - - -"
               "r /var/lib/antigravity/home/.config/systemd/user/default.target.wants/antigravity-cli-daemon.service - - - -"
+              "L+ /var/lib/antigravity/home/.cargo/config.toml - - - - ${cargoConfigFile}"
               "L+ /var/lib/antigravity/home/.config/agy-ws/includes.json - - - - ${agyWsIncludesFile}"
               "L+ /var/lib/antigravity/home/.config/jj/config.toml - - - - ${jjConfigFile}"
               "L+ /var/lib/antigravity/home/.gemini/config/hooks.json - - - - ${hooksConfigFile}"
@@ -1589,10 +1642,12 @@ in
 
           environment = {
             sessionVariables = {
-              CARGO_TARGET_DIR = "/var/lib/antigravity/home/.cache/cargo-target";
+              CARGO_INCREMENTAL = "0";
               ESPHOME_DATA_DIR = "/var/lib/antigravity/home/.cache/esphome";
               NO_COLOR = "1";
               PLATFORMIO_CORE_DIR = "/var/lib/antigravity/home/.cache/platformio";
+              SCCACHE_CACHE_SIZE = "6G";
+              SCCACHE_DIR = "/var/lib/antigravity/home/.cache/sccache";
             }
             // lib.optionalAttrs (cfg.observability.deployLogsUrl != null) {
               DEPLOY_LOGS_URL = cfg.observability.deployLogsUrl;
