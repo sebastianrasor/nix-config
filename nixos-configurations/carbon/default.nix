@@ -68,6 +68,7 @@
       };
       rollback.confirmTimeoutSeconds = 90;
     };
+    esphome.enable = true;
     harmonia.enable = true;
     headscale.enable = true;
     homebox.enable = true;
