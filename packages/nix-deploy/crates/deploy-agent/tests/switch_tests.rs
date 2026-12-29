@@ -441,6 +441,8 @@ fn pending_reports_and_active_deployment_round_trip() {
         started_at: 20,
         finished_at: Some(25),
         diff: None,
+        recovery: None,
+        quarantined: false,
     };
     let r1 = PhaseReport {
         deployment_id: 10,
@@ -450,6 +452,8 @@ fn pending_reports_and_active_deployment_round_trip() {
         started_at: 10,
         finished_at: Some(15),
         diff: None,
+        recovery: None,
+        quarantined: false,
     };
     write_pending_report(tmp.path(), &r2).expect("write r2");
     write_pending_report(tmp.path(), &r1).expect("write r1");

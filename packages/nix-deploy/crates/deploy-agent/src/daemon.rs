@@ -487,6 +487,8 @@ async fn report_launch_failure(
         started_at: now,
         finished_at: Some(now),
         diff: None,
+        recovery: None,
+        quarantined: false,
     };
     if let Err(err) = write_pending_report(&cfg.state_dir, &report) {
         tracing::error!(
@@ -795,6 +797,8 @@ async fn handle_deploy_cmd<L: SwitchLauncher>(
             started_at: now,
             finished_at: Some(now),
             diff: None,
+            recovery: None,
+            quarantined: false,
         };
         if let Err(err) = write_pending_report(&cfg.state_dir, &report) {
             tracing::error!(
@@ -1126,6 +1130,8 @@ mod tests {
             started_at: 100,
             finished_at: phase.is_terminal().then_some(110),
             diff: None,
+            recovery: None,
+            quarantined: false,
         }
     }
 

@@ -18,7 +18,7 @@ pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_REPO: &str = "sebastianrasor/nix-config";
 pub const DEFAULT_GITHUB_APP_DIR: &str = "/var/lib/hydra/github-app";
 pub const DEFAULT_QUEUED_TIMEOUT_SECONDS: u64 = 900;
-pub const DEFAULT_PEER_WAIT_TIMEOUT_SECONDS: u64 = 300;
+pub const DEFAULT_PEER_WAIT_TIMEOUT_SECONDS: u64 = 900;
 pub const TIMEOUT_CHECK_INTERVAL_SECONDS: u64 = 30;
 pub const MAX_CHECK_OUTPUT_TEXT_CHARS: usize = 60_000;
 pub const MAX_CHECK_SUMMARY_CHARS: usize = 60_000;
@@ -412,7 +412,14 @@ pub fn format_status_description(dep: &DeploymentRecord) -> String {
 
     let text = match dep.phase {
         DeployPhase::Queued => format!("Queued for {host} ({short_hash})"),
-        DeployPhase::WaitingForPeers => "Waiting for peers to finish deploying".to_owned(),
+        DeployPhase::WaitingForPeers => dep
+            .peer_hold_reason
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || "Waiting for peers to finish deploying".to_owned(),
+                |reason| format!("Held for peer: {reason}"),
+            ),
         DeployPhase::Realising => format!("Realising closure on {host}"),
         DeployPhase::Switching => format!("Switching configuration on {host}"),
         DeployPhase::Verifying => format!("Verifying new generation on {host}"),
@@ -422,10 +429,24 @@ pub fn format_status_description(dep: &DeploymentRecord) -> String {
         }
         DeployPhase::Succeeded => format!("Activated {short_hash} on {host}"),
         DeployPhase::RollingBack => format!("Rolling back failed switch on {host}"),
+        DeployPhase::RestoringState if dep.stale_notified => {
+            format!("STALE: Restoring state on {host}")
+        }
+        DeployPhase::RestoringState => format!("Restoring state on {host}"),
         DeployPhase::RolledBack => format!("Rolled back failed deployment on {host}"),
+        DeployPhase::RolledBackStateRestored => {
+            format!("[STATE RESTORED] Rolled back {host}")
+        }
+        DeployPhase::RejectedByAgent => format!("Rejected previously failed closure on {host}"),
         DeployPhase::FailedRealise => format!("Failed to realise closure on {host}"),
         DeployPhase::FailedSwitch => format!("Switch failed on {host}"),
-        DeployPhase::FailedRollback => format!("Rollback failed on {host}"),
+        DeployPhase::FailedRollback => dep
+            .parsed_recovery_summary()
+            .and_then(|s| s.failed_stage)
+            .map_or_else(
+                || format!("Rollback failed on {host}"),
+                |stage| format!("Rollback failed on {host} ({})", stage.label()),
+            ),
     };
     truncate_description(&text, 140)
 }
@@ -460,6 +481,77 @@ pub fn format_queued_check_output(dep: &DeploymentRecord) -> CheckOutput {
     }
 }
 
+/// Format a recovery summary's UTC window, or an empty string if neither timestamp is set.
+#[must_use]
+pub fn format_recovery_window(summary: &deploy_protocol::RecoverySummary) -> String {
+    if summary.snapshot_created_at.is_none() && summary.restored_at.is_none() {
+        return String::new();
+    }
+    let start = summary
+        .snapshot_created_at
+        .map_or_else(|| "unknown".to_owned(), utc_iso);
+    let end = summary
+        .restored_at
+        .map_or_else(|| "pending".to_owned(), utc_iso);
+    format!("{start} → {end}")
+}
+
+/// Format recovery trigger units cleanly for Markdown, plain text, and HTML output.
+#[must_use]
+pub fn format_trigger_units(summary: &deploy_protocol::RecoverySummary, backtick: bool) -> String {
+    summary
+        .trigger_units
+        .iter()
+        .map(|u| {
+            let name = if backtick {
+                format!("`{}`", u.unit)
+            } else {
+                u.unit.clone()
+            };
+            if u.restart_delta > 0 {
+                format!("{name} (restarts +{})", u.restart_delta)
+            } else {
+                name
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn push_recovery_summary_lines(
+    lines: &mut Vec<String>,
+    summary: &deploy_protocol::RecoverySummary,
+) {
+    if let Some(stage) = summary.failed_stage {
+        lines.push(format!("- **Failed stage:** `{stage}` ({})", stage.label()));
+    }
+    let window = format_recovery_window(summary);
+    if !window.is_empty() {
+        lines.push(format!("- **Recovery window (UTC):** `{window}`"));
+    }
+    if !summary.trigger_units.is_empty() {
+        lines.push(format!(
+            "- **Trigger units:** {}",
+            format_trigger_units(summary, true)
+        ));
+    }
+    for (label, value) in [
+        ("Rewound scope", summary.rewound_scope.as_deref()),
+        (
+            "External drift note",
+            summary.external_drift_note.as_deref(),
+        ),
+        ("Detail", summary.detail.as_deref()),
+    ] {
+        if let Some(text) = non_empty(value) {
+            lines.push(format!("- **{label}:** {text}"));
+        }
+    }
+    if let Some(snap) = non_empty(summary.forensic_snapshot.as_deref()) {
+        lines.push(format!("- **Forensic snapshot:** `{snap}`"));
+    }
+}
+
 /// Format Markdown Check Run output with closure diff (never raw switch logs).
 #[must_use]
 pub fn format_check_output(
@@ -475,11 +567,25 @@ pub fn format_check_output(
         other => other,
     };
 
-    let mut summary_lines = vec![
-        format!("- **Host:** `{}`", dep.host),
-        format!("- **Status:** {status_label}"),
-        format!("- **Phase:** `{}`", dep.phase),
-    ];
+    let mut summary_lines = Vec::new();
+    let recovery = dep.parsed_recovery_summary();
+    if dep.phase == DeployPhase::RolledBackStateRestored
+        || recovery.as_ref().is_some_and(|r| r.state_restored)
+    {
+        summary_lines.push(
+            "> **[STATE RESTORED]** Pre-switch mutable state snapshot was restored during recovery."
+                .to_owned(),
+        );
+    }
+    if dep.phase == DeployPhase::RestoringState && dep.stale_notified {
+        summary_lines.push(
+            "> **STALE:** Host has remained in `restoring_state` past the staleness threshold."
+                .to_owned(),
+        );
+    }
+    summary_lines.push(format!("- **Host:** `{}`", dep.host));
+    summary_lines.push(format!("- **Status:** {status_label}"));
+    summary_lines.push(format!("- **Phase:** `{}`", dep.phase));
     if let Some(secs) = dep.duration_seconds() {
         summary_lines.push(format!("- **Duration:** {}", format_duration(Some(secs))));
     }
@@ -488,6 +594,15 @@ pub fn format_check_output(
     }
     if let Some(prev) = non_empty(dep.previous_path.as_deref()) {
         summary_lines.push(format!("- **Previous path:** `{prev}`"));
+    }
+    if let Some(reason) = non_empty(dep.peer_hold_reason.as_deref()) {
+        summary_lines.push(format!("- **Peer hold reason:** {reason}"));
+    }
+    if dep.quarantined {
+        summary_lines.push("- **Quarantined:** yes".to_owned());
+    }
+    if let Some(summary) = recovery.as_ref() {
+        push_recovery_summary_lines(&mut summary_lines, summary);
     }
     let links = format_links_markdown(dep, switch_log_url);
     if !links.is_empty() {
@@ -567,10 +682,19 @@ pub fn diff_hash(diff: Option<&str>) -> String {
     hex::encode(&digest[..8])
 }
 
+/// Compute a short SHA-256 hex digest of an optional serialized recovery summary.
+///
+/// Prefixes a tag byte so `None` and `Some("")` never collide.
+#[must_use]
+pub fn recovery_summary_hash(summary: Option<&str>) -> String {
+    diff_hash(summary)
+}
+
 #[derive(Serialize)]
 struct DiffFingerprint<'a> {
     phase: &'a str,
     diff_hash: String,
+    recovery_summary_hash: String,
     previous_path: Option<&'a str>,
     store_path: &'a str,
     rev: Option<&'a str>,
@@ -578,17 +702,25 @@ struct DiffFingerprint<'a> {
     environment_url: Option<&'a str>,
     finished_at: Option<i64>,
     started_at: Option<i64>,
-    timed_out: bool,
-    resumed_from_timeout: bool,
+    timeout_state: &'static str,
     superseded: bool,
+    quarantined: bool,
+    stale_notified: bool,
+    peer_hold_reason: Option<&'a str>,
 }
 
 /// Compute a short SHA-256 fingerprint of deployment metadata for GitHub dedup.
 #[must_use]
 pub fn deployment_fingerprint(dep: &DeploymentRecord) -> String {
+    let timeout_state = match dep.timeout {
+        crate::store::TimeoutState::None => "none",
+        crate::store::TimeoutState::TimedOut => "timed_out",
+        crate::store::TimeoutState::Resumed => "resumed",
+    };
     let payload = DiffFingerprint {
         phase: dep.phase.as_str(),
         diff_hash: diff_hash(dep.diff.as_deref()),
+        recovery_summary_hash: recovery_summary_hash(dep.recovery_summary.as_deref()),
         previous_path: dep.previous_path.as_deref(),
         store_path: &dep.store_path,
         rev: dep.rev.as_deref(),
@@ -596,9 +728,11 @@ pub fn deployment_fingerprint(dep: &DeploymentRecord) -> String {
         environment_url: dep.environment_url.as_deref(),
         finished_at: dep.finished_at,
         started_at: dep.started_at,
-        timed_out: dep.is_timed_out(),
-        resumed_from_timeout: dep.is_resumed_from_timeout(),
+        timeout_state,
         superseded: dep.superseded,
+        quarantined: dep.quarantined,
+        stale_notified: dep.stale_notified,
+        peer_hold_reason: dep.peer_hold_reason.as_deref(),
     };
     let serialized = serde_json::to_string(&payload).unwrap_or_default();
     let digest = Sha256::digest(serialized.as_bytes());

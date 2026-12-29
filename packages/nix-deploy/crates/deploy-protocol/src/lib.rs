@@ -3,6 +3,11 @@
 pub mod frames;
 pub mod keys;
 
+#[doc(inline)]
+pub use deploy_recovery::{
+    FailedRollbackStage, MAX_RECOVERY_LOG_TAIL_BYTES, RECOVERY_LOG_SEQ_BASE, RecoverySummary,
+    TriggerUnit,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -45,7 +50,10 @@ pub enum DeployPhase {
     Committing,
     Succeeded,
     RollingBack,
+    RestoringState,
     RolledBack,
+    RolledBackStateRestored,
+    RejectedByAgent,
     FailedRealise,
     FailedSwitch,
     FailedRollback,
@@ -64,7 +72,10 @@ impl DeployPhase {
             Self::Committing => "committing",
             Self::Succeeded => "succeeded",
             Self::RollingBack => "rolling_back",
+            Self::RestoringState => "restoring_state",
             Self::RolledBack => "rolled_back",
+            Self::RolledBackStateRestored => "rolled_back_state_restored",
+            Self::RejectedByAgent => "rejected_by_agent",
             Self::FailedRealise => "failed_realise",
             Self::FailedSwitch => "failed_switch",
             Self::FailedRollback => "failed_rollback",
@@ -78,6 +89,8 @@ impl DeployPhase {
             self,
             Self::Succeeded
                 | Self::RolledBack
+                | Self::RolledBackStateRestored
+                | Self::RejectedByAgent
                 | Self::FailedRealise
                 | Self::FailedSwitch
                 | Self::FailedRollback
@@ -95,6 +108,40 @@ impl DeployPhase {
                 | Self::Verifying
                 | Self::Committing
                 | Self::RollingBack
+                | Self::RestoringState
+        )
+    }
+
+    /// Return whether this phase represents a failed or rolled-back outcome.
+    #[must_use]
+    pub const fn is_failure(self) -> bool {
+        matches!(
+            self,
+            Self::RolledBack
+                | Self::RolledBackStateRestored
+                | Self::RejectedByAgent
+                | Self::FailedRealise
+                | Self::FailedSwitch
+                | Self::FailedRollback
+        )
+    }
+
+    /// Return whether automatic batch dispatch should skip re-queueing the same closure.
+    #[must_use]
+    pub const fn skips_batch_redispatch(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::WaitingForPeers
+                | Self::Realising
+                | Self::Switching
+                | Self::Verifying
+                | Self::Committing
+                | Self::RollingBack
+                | Self::RestoringState
+                | Self::Succeeded
+                | Self::RolledBackStateRestored
+                | Self::RejectedByAgent
         )
     }
 
@@ -109,8 +156,11 @@ impl DeployPhase {
             Self::Verifying => Some(4),
             Self::Committing => Some(5),
             Self::RollingBack => Some(6),
+            Self::RestoringState => Some(7),
             Self::Succeeded
             | Self::RolledBack
+            | Self::RolledBackStateRestored
+            | Self::RejectedByAgent
             | Self::FailedRealise
             | Self::FailedSwitch
             | Self::FailedRollback => None,
@@ -127,11 +177,15 @@ impl DeployPhase {
             | Self::Switching
             | Self::Verifying
             | Self::Committing
-            | Self::RollingBack => "in_progress",
+            | Self::RollingBack
+            | Self::RestoringState => "in_progress",
             Self::Succeeded => "success",
-            Self::RolledBack | Self::FailedRealise | Self::FailedSwitch | Self::FailedRollback => {
-                "failure"
-            }
+            Self::RolledBack
+            | Self::RolledBackStateRestored
+            | Self::RejectedByAgent
+            | Self::FailedRealise
+            | Self::FailedSwitch
+            | Self::FailedRollback => "failure",
         }
     }
 }
@@ -155,7 +209,10 @@ impl std::str::FromStr for DeployPhase {
             "committing" => Ok(Self::Committing),
             "succeeded" => Ok(Self::Succeeded),
             "rolling_back" => Ok(Self::RollingBack),
+            "restoring_state" => Ok(Self::RestoringState),
             "rolled_back" => Ok(Self::RolledBack),
+            "rolled_back_state_restored" => Ok(Self::RolledBackStateRestored),
+            "rejected_by_agent" => Ok(Self::RejectedByAgent),
             "failed_realise" => Ok(Self::FailedRealise),
             "failed_switch" => Ok(Self::FailedSwitch),
             "failed_rollback" => Ok(Self::FailedRollback),
@@ -310,6 +367,10 @@ pub struct PhaseReport {
     pub started_at: i64,
     pub finished_at: Option<i64>,
     pub diff: Option<String>,
+    #[serde(default)]
+    pub recovery: Option<RecoverySummary>,
+    #[serde(default)]
+    pub quarantined: bool,
 }
 
 /// Sequenced switch log chunk emitted by `deploy-agent`.
@@ -407,6 +468,10 @@ pub struct HostStatusRow {
     pub latest_deployment_id: Option<u64>,
     pub phase: Option<DeployPhase>,
     pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub peer_hold_reason: Option<String>,
+    #[serde(default)]
+    pub forensic_snapshot: Option<String>,
 }
 
 /// Event streamed back from `deploy-server` to `deploy` CLI over the control Unix socket.
@@ -572,12 +637,37 @@ mod tests {
     fn phase_properties() {
         assert!(DeployPhase::Succeeded.is_terminal());
         assert!(DeployPhase::RolledBack.is_terminal());
+        assert!(DeployPhase::RolledBackStateRestored.is_terminal());
+        assert!(DeployPhase::RejectedByAgent.is_terminal());
         assert!(!DeployPhase::Verifying.is_terminal());
+        assert!(!DeployPhase::RestoringState.is_terminal());
         assert!(DeployPhase::Verifying.is_in_progress());
         assert!(DeployPhase::RollingBack.is_in_progress());
+        assert!(DeployPhase::RestoringState.is_in_progress());
         assert!(!DeployPhase::Queued.is_in_progress());
+        assert!(!DeployPhase::RolledBackStateRestored.is_in_progress());
+        assert!(!DeployPhase::RejectedByAgent.is_in_progress());
         assert_eq!(DeployPhase::RolledBack.github_state(), "failure");
+        assert_eq!(
+            DeployPhase::RolledBackStateRestored.github_state(),
+            "failure"
+        );
+        assert_eq!(DeployPhase::RejectedByAgent.github_state(), "failure");
         assert_eq!(DeployPhase::Committing.github_state(), "in_progress");
+        assert_eq!(DeployPhase::RestoringState.github_state(), "in_progress");
+        assert!(DeployPhase::RolledBack.is_failure());
+        assert!(DeployPhase::RolledBackStateRestored.is_failure());
+        assert!(DeployPhase::RejectedByAgent.is_failure());
+        assert!(!DeployPhase::Succeeded.is_failure());
+        assert!(!DeployPhase::RestoringState.is_failure());
+        assert!(DeployPhase::Succeeded.skips_batch_redispatch());
+        assert!(DeployPhase::RestoringState.skips_batch_redispatch());
+        assert!(DeployPhase::RolledBackStateRestored.skips_batch_redispatch());
+        assert!(DeployPhase::RejectedByAgent.skips_batch_redispatch());
+        assert!(!DeployPhase::RolledBack.skips_batch_redispatch());
+        assert!(!DeployPhase::FailedRealise.skips_batch_redispatch());
+        assert!(!DeployPhase::FailedSwitch.skips_batch_redispatch());
+        assert!(!DeployPhase::FailedRollback.skips_batch_redispatch());
     }
 
     #[test]
@@ -591,7 +681,10 @@ mod tests {
             DeployPhase::Committing,
             DeployPhase::Succeeded,
             DeployPhase::RollingBack,
+            DeployPhase::RestoringState,
             DeployPhase::RolledBack,
+            DeployPhase::RolledBackStateRestored,
+            DeployPhase::RejectedByAgent,
             DeployPhase::FailedRealise,
             DeployPhase::FailedSwitch,
             DeployPhase::FailedRollback,
@@ -622,7 +715,17 @@ mod tests {
             started_at: 100,
             finished_at: None,
             diff: Some("a -> b".to_owned()),
+            recovery: Some(RecoverySummary {
+                state_restored: true,
+                forensic_snapshot: Some("@snapshots/forensic-7".to_owned()),
+                ..RecoverySummary::default()
+            }),
+            quarantined: true,
         };
+        let legacy_json = r#"{"deployment_id":7,"store_path":"/nix/store/next","previous_path":null,"phase":"succeeded","started_at":1,"finished_at":2,"diff":null}"#;
+        let legacy: PhaseReport = serde_json::from_str(legacy_json).expect("legacy phase report");
+        assert!(legacy.recovery.is_none());
+        assert!(!legacy.quarantined);
         let agent_phase = AgentMessage::PhaseUpdate(report.clone());
         let json = serde_json::to_string(&agent_phase).expect("serialize agent phase");
         assert_eq!(
@@ -754,7 +857,17 @@ mod tests {
             DeployPhase::Committing.non_terminal_rank()
                 < DeployPhase::RollingBack.non_terminal_rank()
         );
+        assert!(
+            DeployPhase::RollingBack.non_terminal_rank()
+                < DeployPhase::RestoringState.non_terminal_rank()
+        );
+        assert_eq!(DeployPhase::RestoringState.non_terminal_rank(), Some(7));
         assert_eq!(DeployPhase::Succeeded.non_terminal_rank(), None);
+        assert_eq!(
+            DeployPhase::RolledBackStateRestored.non_terminal_rank(),
+            None
+        );
+        assert_eq!(DeployPhase::RejectedByAgent.non_terminal_rank(), None);
         assert_eq!(PathKind::Direct.to_string(), "direct");
         assert_eq!(PathKind::Relayed.to_string(), "relayed");
         assert_eq!(PathKind::Unknown.to_string(), "unknown");

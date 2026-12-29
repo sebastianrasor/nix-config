@@ -9,6 +9,7 @@ description = "Shared wire protocol, framing, validation, and key utilities for 
 workspace = true
 
 [dependencies]
+deploy-recovery = { path = "../deploy-recovery" }
 hex.workspace = true
 iroh-base = { workspace = true, features = ["key"] }
 serde = { workspace = true, features = ["derive"] }

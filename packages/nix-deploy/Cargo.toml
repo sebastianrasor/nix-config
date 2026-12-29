@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/deploy-recovery",
+    "crates/deploy-initrd-recover",
     "crates/deploy-protocol",
     "crates/deploy-agent",
     "crates/deploy-server",

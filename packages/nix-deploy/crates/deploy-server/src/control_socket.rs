@@ -200,7 +200,7 @@ async fn dispatch_request<G: GitHubApi>(
                 &ControlEvent::LogLine {
                     stderr: false,
                     line: format!(
-                        "Queued retry #{}: {} -> {}",
+                        "Queued forced retry #{}: {} -> {}",
                         dep.id, dep.host, dep.store_path
                     ),
                 },
@@ -210,11 +210,24 @@ async fn dispatch_request<G: GitHubApi>(
         }
         ControlRequest::Rollback { host } => {
             let dep = orch.rollback_host(&host).await?;
+            let host_owned = dep.host.clone();
+            let forensic = orch
+                .store
+                .run(move |s| s.latest_forensic_snapshot_for_host(&host_owned))
+                .await
+                .ok()
+                .flatten();
+            let forensic_note = forensic.map_or_else(String::new, |snap| {
+                format!("; latest forensic snapshot: {snap}")
+            });
             let _ = write_control_frame(
                 stream,
                 &ControlEvent::LogLine {
                     stderr: false,
-                    line: format!("Queued rollback #{} for {}", dep.id, dep.host),
+                    line: format!(
+                        "Queued rollback #{} for {} (configuration only; mutable state untouched{forensic_note})",
+                        dep.id, dep.host
+                    ),
                 },
             )
             .await;

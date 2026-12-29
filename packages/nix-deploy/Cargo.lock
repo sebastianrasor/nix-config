@@ -624,6 +624,7 @@ dependencies = [
  "axum",
  "clap",
  "deploy-protocol",
+ "deploy-recovery",
  "futures-util",
  "iroh",
  "iroh-base",
@@ -642,15 +643,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "deploy-initrd-recover"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "deploy-recovery",
+]
+
+[[package]]
 name = "deploy-protocol"
 version = "0.1.0"
 dependencies = [
+ "deploy-recovery",
  "hex",
  "iroh-base",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
+]
+
+[[package]]
+name = "deploy-recovery"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -663,6 +683,7 @@ dependencies = [
  "clap",
  "deploy-agent",
  "deploy-protocol",
+ "deploy-recovery",
  "futures-util",
  "hex",
  "iroh",

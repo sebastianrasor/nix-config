@@ -188,6 +188,8 @@ async fn run_rollback<O: SwitchOps>(
         started_at,
         finished_at: None,
         diff: diff.map(str::to_owned),
+        recovery: None,
+        quarantined: false,
     })
     .await;
     if ops
@@ -297,6 +299,8 @@ async fn execute_deploy<O: SwitchOps>(
         started_at,
         finished_at: None,
         diff: None,
+        recovery: None,
+        quarantined: false,
     })
     .await;
     if !realise_with_retries(cfg, ops).await {
@@ -314,6 +318,8 @@ async fn execute_deploy<O: SwitchOps>(
         started_at,
         finished_at: None,
         diff: diff.clone(),
+        recovery: None,
+        quarantined: false,
     })
     .await;
 
@@ -366,6 +372,8 @@ pub async fn execute_switch<O: SwitchOps>(cfg: &SwitchConfig, ops: &O) -> Deploy
         started_at,
         finished_at: Some(ops.now_secs()),
         diff,
+        recovery: None,
+        quarantined: false,
     };
     ops.submit_final_report(&report).await;
     final_phase
@@ -397,6 +405,8 @@ async fn run_rollback_capable_switch<O: SwitchOps>(
         started_at,
         finished_at: None,
         diff: diff.map(str::to_owned),
+        recovery: None,
+        quarantined: false,
     })
     .await;
     if !verify_generation(cfg, ops).await {
@@ -411,6 +421,8 @@ async fn run_rollback_capable_switch<O: SwitchOps>(
         started_at,
         finished_at: None,
         diff: diff.map(str::to_owned),
+        recovery: None,
+        quarantined: false,
     })
     .await;
     let profile_updated = ops.set_profile(&cfg.store_path).await;

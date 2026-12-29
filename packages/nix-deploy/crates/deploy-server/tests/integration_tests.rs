@@ -576,6 +576,8 @@ async fn phased_rollout_holds_self_behind_online_peer() {
             started_at: 10,
             finished_at: Some(20),
             diff: None,
+            recovery: None,
+            quarantined: false,
         },
     )
     .await
@@ -638,6 +640,8 @@ async fn phased_rollout_waits_for_in_progress_peer_across_disconnect() {
             started_at: 10,
             finished_at: None,
             diff: None,
+            recovery: None,
+            quarantined: false,
         },
     )
     .await
@@ -665,6 +669,8 @@ async fn phased_rollout_waits_for_in_progress_peer_across_disconnect() {
             started_at: 10,
             finished_at: Some(20),
             diff: None,
+            recovery: None,
+            quarantined: false,
         },
     )
     .await
@@ -793,6 +799,8 @@ async fn phased_rollout_times_out_disconnected_in_progress_peer() {
             started_at: 10,
             finished_at: None,
             diff: None,
+            recovery: None,
+            quarantined: false,
         },
     )
     .await
@@ -865,6 +873,8 @@ async fn github_sync_422_replacement_timeout_and_no_raw_logs() {
                 started_at: Some(2100),
                 finished_at: Some(2115),
                 diff: Some("foo: 1 -> 2\n"),
+                recovery_summary: None,
+                quarantined: false,
                 now: 2115,
             },
         )
@@ -918,6 +928,8 @@ async fn log_server_html_escaping_refresh_and_control_socket() {
                 started_at: Some(100),
                 finished_at: None,
                 diff: Some("<script>alert(1)</script>"),
+                recovery_summary: None,
+                quarantined: false,
                 now: 101,
             },
         )
@@ -1024,6 +1036,8 @@ fn seed_sakura_status_deployments(store: &Store) -> u64 {
                     started_at: Some(100),
                     finished_at,
                     diff: Some("pkg: 1 -> 2\n"),
+                    recovery_summary: None,
+                    quarantined: false,
                     now,
                 },
             )
@@ -1416,6 +1430,8 @@ async fn cross_host_phase_and_log_rejection() {
                 started_at: 11,
                 finished_at: Some(12),
                 diff: Some("spoofed".to_owned()),
+                recovery: None,
+                quarantined: false,
             },
         )
         .await
@@ -1534,6 +1550,8 @@ async fn self_host_starts_waiting_and_resets_to_queued_when_offline() {
             started_at: 10,
             finished_at: Some(15),
             diff: None,
+            recovery: None,
+            quarantined: false,
         },
     )
     .await
@@ -1691,6 +1709,8 @@ async fn supersede_queued_guards_stale_phase_and_utf8_rev() {
                 started_at: Some(101),
                 finished_at: None,
                 diff: None,
+                recovery_summary: None,
+                quarantined: false,
                 now: 101,
             },
         )
@@ -1793,6 +1813,8 @@ async fn timeout_retry_on_check_failure_and_resumed_banner() {
                 started_at: Some(300),
                 finished_at: None,
                 diff: None,
+                recovery_summary: None,
+                quarantined: false,
                 now: 300,
             },
         )
@@ -2086,6 +2108,11 @@ fn format_edge_cases_urls_fences_rev_and_builds() {
         force: false,
         kind: DeploymentKind::Deploy,
         superseded: false,
+        recovery_summary: None,
+        quarantined: false,
+        restoring_started_at: None,
+        stale_notified: false,
+        peer_hold_reason: None,
     };
     let out = format_check_output(&dep, false, Some("https://logs.example.test/azalea/1"));
     let text = out.text.expect("text");
@@ -2227,6 +2254,8 @@ async fn terminal_phase_update_redispatches_newer_queued_deploy() {
             started_at: 10,
             finished_at: Some(15),
             diff: None,
+            recovery: None,
+            quarantined: false,
         },
     )
     .await
@@ -2260,6 +2289,8 @@ async fn pending_report_before_hello_prevents_double_rollback() {
             started_at: 10,
             finished_at: Some(20),
             diff: None,
+            recovery: None,
+            quarantined: false,
         },
     )
     .await
@@ -2389,6 +2420,8 @@ fn store_guards_stale_succeeded_and_phase_regression() {
                 started_at: Some(9),
                 finished_at: None,
                 diff: None,
+                recovery_summary: None,
+                quarantined: false,
                 now: 12,
             },
         )
@@ -2409,6 +2442,8 @@ fn store_guards_stale_succeeded_and_phase_regression() {
                 started_at: Some(11),
                 finished_at: Some(12),
                 diff: None,
+                recovery_summary: None,
+                quarantined: false,
                 now: 12,
             },
         )
@@ -2423,6 +2458,8 @@ fn store_guards_stale_succeeded_and_phase_regression() {
                 started_at: Some(10),
                 finished_at: Some(13),
                 diff: None,
+                recovery_summary: None,
+                quarantined: false,
                 now: 13,
             },
         )
@@ -2670,6 +2707,7 @@ fn store_migrates_legacy_schema_and_backfills_log_bytes() {
                 text TEXT NOT NULL,
                 PRIMARY KEY (deployment_id, seq)
             );
+            INSERT INTO hosts (host, path_kind) VALUES ('azalea', 'direct');
             INSERT INTO deployments (host, store_path, phase, queued_at, updated_at)
             VALUES ('azalea', '/nix/store/11111111111111111111111111111111-sys', 'queued', 1, 1);",
         )
@@ -2696,4 +2734,617 @@ fn store_migrates_legacy_schema_and_backfills_log_bytes() {
             .expect("append dropped"),
         LogAppendOutcome::Ignored
     );
+
+    let migrated = store.get_deployment(1).expect("get").expect("some");
+    assert!(migrated.recovery_summary.is_none());
+    assert!(!migrated.quarantined);
+    assert!(migrated.restoring_started_at.is_none());
+    assert!(!migrated.stale_notified);
+    assert!(migrated.peer_hold_reason.is_none());
+
+    let host_row = store
+        .get_host("azalea")
+        .expect("get host")
+        .unwrap_or_else(|| panic!("expected host row after migration"));
+    assert!(!host_row.quarantined);
+    assert!(host_row.quarantine_reason.is_none());
+}
+
+#[test]
+fn recovery_log_seq_base_has_separate_128kib_budget() {
+    use deploy_protocol::{MAX_RECOVERY_LOG_TAIL_BYTES, RECOVERY_LOG_SEQ_BASE};
+
+    let store = Store::open_in_memory().expect("store");
+    let dep = store
+        .create_deployment(&NewDeployment {
+            host: "carbon".to_owned(),
+            rev: None,
+            store_path: "/nix/store/11111111111111111111111111111111-carbon".to_owned(),
+            build_id: Some(1),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now: 10,
+            force: false,
+            initial_phase: DeployPhase::RestoringState,
+            is_rollback: false,
+        })
+        .expect("dep");
+
+    let regular_full = "x".repeat(MAX_LOG_BYTES_PER_DEPLOYMENT);
+    assert!(matches!(
+        store
+            .append_log_chunk(dep.id, "carbon", 0, &regular_full)
+            .expect("regular fill"),
+        LogAppendOutcome::Inserted { .. }
+    ));
+    assert!(matches!(
+        store
+            .append_log_chunk(dep.id, "carbon", 1, "overflow")
+            .expect("regular overflow"),
+        LogAppendOutcome::Inserted { text, .. } if text.contains("truncated at 4 MiB limit")
+    ));
+    assert_eq!(
+        store
+            .append_log_chunk(dep.id, "carbon", 2, "dropped")
+            .expect("regular dropped"),
+        LogAppendOutcome::Ignored
+    );
+
+    let first_recovery = "r".repeat(64 * 1024);
+    assert!(matches!(
+        store
+            .append_log_chunk(dep.id, "carbon", RECOVERY_LOG_SEQ_BASE, &first_recovery)
+            .expect("recovery chunk 0"),
+        LogAppendOutcome::Inserted { seq, text }
+            if seq == RECOVERY_LOG_SEQ_BASE && text.len() == 64 * 1024
+    ));
+    // Replaying the same recovery seq is idempotent.
+    assert_eq!(
+        store
+            .append_log_chunk(dep.id, "carbon", RECOVERY_LOG_SEQ_BASE, &first_recovery)
+            .expect("recovery replay"),
+        LogAppendOutcome::Ignored
+    );
+    let oversized_recovery = "z".repeat(80 * 1024);
+    assert!(matches!(
+        store
+            .append_log_chunk(
+                dep.id,
+                "carbon",
+                RECOVERY_LOG_SEQ_BASE + 1,
+                &oversized_recovery
+            )
+            .expect("recovery chunk 1"),
+        LogAppendOutcome::Inserted { seq, text }
+            if seq == RECOVERY_LOG_SEQ_BASE + 1
+                && text.len() == MAX_RECOVERY_LOG_TAIL_BYTES - 64 * 1024
+    ));
+    assert_eq!(
+        store
+            .append_log_chunk(dep.id, "carbon", RECOVERY_LOG_SEQ_BASE + 2, "beyond")
+            .expect("recovery cap"),
+        LogAppendOutcome::Ignored
+    );
+}
+
+fn seed_dep(
+    store: &Store,
+    host: &str,
+    store_path: &str,
+    phase: DeployPhase,
+    now: i64,
+) -> DeploymentRecord {
+    store
+        .create_deployment(&NewDeployment {
+            host: host.to_owned(),
+            rev: Some("a".repeat(40)),
+            store_path: store_path.to_owned(),
+            build_id: Some(1),
+            req_build_id: None,
+            runlog_uuid: None,
+            log_url: None,
+            environment_url: None,
+            now,
+            force: false,
+            initial_phase: phase,
+            is_rollback: false,
+        })
+        .expect("seed dep")
+}
+
+fn phase_report(
+    deployment_id: u64,
+    store_path: &str,
+    previous_path: Option<&str>,
+    phase: DeployPhase,
+    recovery: Option<deploy_protocol::RecoverySummary>,
+    quarantined: bool,
+) -> PhaseReport {
+    PhaseReport {
+        deployment_id,
+        store_path: store_path.to_owned(),
+        previous_path: previous_path.map(str::to_owned),
+        phase,
+        started_at: 10,
+        finished_at: phase.is_terminal().then_some(25),
+        diff: None,
+        recovery,
+        quarantined,
+    }
+}
+
+fn sample_ctx(rev_char: &str, req_build_id: u64) -> BatchContext {
+    BatchContext {
+        rev: rev_char.repeat(40),
+        req_build_id,
+        runlog_uuid: None,
+        log_url: format!("https://hydra.example.test/build/{req_build_id}"),
+        hydra_web_base: "https://hydra.example.test".to_owned(),
+    }
+}
+
+fn host_quarantined(store: &Store, host: &str) -> bool {
+    store
+        .get_host(host)
+        .expect("host")
+        .expect("some")
+        .quarantined
+}
+
+#[tokio::test]
+async fn batch_loop_prevention_rollback_only_and_retry_clears_quarantine() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["nephele"]);
+    let builds = [HostBuild {
+        host: "nephele".to_owned(),
+        build_id: 1,
+        store_path: "/nix/store/11111111111111111111111111111111-nephele".to_owned(),
+    }];
+    let ctx = sample_ctx("a", 1);
+    orch.dispatch_batch(&builds, &ctx, &|_| {})
+        .await
+        .expect("first batch");
+    let first = store
+        .latest_deployment_for_host("nephele")
+        .expect("l")
+        .expect("s");
+    let prev = "/nix/store/00000000000000000000000000000000-prev";
+    let summary = deploy_protocol::RecoverySummary {
+        state_restored: true,
+        forensic_snapshot: Some("@snapshots/forensic-1".to_owned()),
+        ..deploy_protocol::RecoverySummary::default()
+    };
+    let report = phase_report(
+        first.id,
+        &first.store_path,
+        Some(prev),
+        DeployPhase::RolledBackStateRestored,
+        Some(summary),
+        true,
+    );
+    orch.handle_phase_update("nephele", &report)
+        .await
+        .expect("state restored");
+    assert!(host_quarantined(&store, "nephele"));
+
+    // Operator runs a manual rollback — must not allow batch re-dispatch of the restored path.
+    let rb = orch.rollback_host("nephele").await.expect("rollback");
+    let rb_report = phase_report(
+        rb.id,
+        prev,
+        Some(&first.store_path),
+        DeployPhase::RolledBack,
+        None,
+        false,
+    );
+    orch.handle_phase_update("nephele", &rb_report)
+        .await
+        .expect("rb done");
+
+    let skipped = std::sync::atomic::AtomicBool::new(false);
+    orch.dispatch_batch(&builds, &ctx, &|line| {
+        if line.contains("Skipping nephele") {
+            skipped.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    })
+    .await
+    .expect("second batch");
+    assert!(skipped.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        store
+            .latest_deployment_for_host("nephele")
+            .expect("l")
+            .expect("s")
+            .id,
+        rb.id
+    );
+
+    // Forced retry succeeds and clears host-level quarantine.
+    let retry = orch.retry_host("nephele").await.expect("retry");
+    assert!(retry.force && host_quarantined(&store, "nephele"));
+    let ok_report = phase_report(
+        retry.id,
+        &retry.store_path,
+        None,
+        DeployPhase::Succeeded,
+        None,
+        false,
+    );
+    orch.handle_phase_update("nephele", &ok_report)
+        .await
+        .expect("retry succeeded");
+    let host_after = store.get_host("nephele").expect("host").expect("some");
+    assert!(!host_after.quarantined && host_after.quarantine_reason.is_none());
+}
+
+async fn wait_for_peer_hold(store: &Store, host: &str) -> DeploymentRecord {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur = store
+            .latest_deployment_for_host(host)
+            .expect("latest")
+            .expect("some");
+        if cur.peer_hold_reason.is_some() {
+            return cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected peer_hold_reason"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn fleet_shared_peer_hold_shadowing_resume_and_auto_release() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, Some("carbon"), &["carbon", "nephele"])
+        .with_fleet_shared_peers(vec!["nephele".to_owned()]);
+    let (self_tx, mut self_rx) = tokio::sync::mpsc::channel(8);
+    let _ = orch
+        .sessions
+        .register("carbon", self_tx, PathKind::Direct)
+        .await;
+
+    // Quarantine nephele, then shadow latest deployment with an offline Queued row.
+    let q_dep = seed_dep(
+        &store,
+        "nephele",
+        "/nix/store/11111111111111111111111111111111-nephele",
+        DeployPhase::FailedRollback,
+        10,
+    );
+    let q_summary = serde_json::to_string(&deploy_protocol::RecoverySummary {
+        failed_stage: Some(deploy_protocol::FailedRollbackStage::BootRevertFailed),
+        ..deploy_protocol::RecoverySummary::default()
+    })
+    .expect("json");
+    store
+        .update_phase(
+            q_dep.id,
+            "nephele",
+            &PhaseUpdate {
+                phase: DeployPhase::FailedRollback,
+                previous_path: None,
+                started_at: Some(10),
+                finished_at: Some(12),
+                diff: None,
+                recovery_summary: Some(&q_summary),
+                quarantined: true,
+                now: 12,
+            },
+        )
+        .expect("quarantine nephele");
+    let shadow = seed_dep(
+        &store,
+        "nephele",
+        "/nix/store/22222222222222222222222222222222-nephele",
+        DeployPhase::Queued,
+        20,
+    );
+
+    let builds = [HostBuild {
+        host: "carbon".to_owned(),
+        build_id: 3,
+        store_path: "/nix/store/33333333333333333333333333333333-carbon".to_owned(),
+    }];
+    orch.dispatch_batch(&builds, &sample_ctx("c", 3), &|_| {})
+        .await
+        .expect("carbon batch");
+    let self_dep = wait_for_peer_hold(&store, "carbon").await;
+    assert_eq!(self_dep.phase, DeployPhase::WaitingForPeers);
+    assert!(
+        self_dep
+            .peer_hold_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("nephele is quarantined"))
+    );
+    let timeout_candidates = store
+        .list_timeout_candidates(self_dep.queued_at + 10_000, 60)
+        .expect("timeout candidates");
+    assert!(
+        !timeout_candidates.iter().any(|c| c.id == self_dep.id),
+        "held self_host deployment must not be timed out: {timeout_candidates:?}"
+    );
+    assert!(
+        timeout_candidates.iter().any(|c| c.id == shadow.id),
+        "unheld offline queued peer remains timeout-eligible"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), self_rx.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(orch.resume_waiting_self_host().await.expect("resume"), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), self_rx.recv())
+            .await
+            .is_err()
+    );
+
+    let ok_report = phase_report(
+        shadow.id,
+        &shadow.store_path,
+        None,
+        DeployPhase::Succeeded,
+        None,
+        false,
+    );
+    orch.handle_phase_update("nephele", &ok_report)
+        .await
+        .expect("nephele recovered");
+    let cmd = tokio::time::timeout(Duration::from_secs(2), self_rx.recv())
+        .await
+        .expect("carbon")
+        .expect("some");
+    assert!(
+        matches!(cmd, deploy_protocol::ServerMessage::Deploy(c) if c.deployment_id == self_dep.id)
+    );
+}
+
+#[tokio::test]
+async fn handle_hello_requires_booted_and_current_and_reaps_orphans() {
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["azalea", "dahlia", "nephele"]);
+
+    // current_system == target without booted_system == target must NOT auto-promote;
+    // orphan Switching deployment is reaped as AbandonedInFlight with quarantine.
+    let switching = seed_dep(
+        &store,
+        "azalea",
+        "/nix/store/11111111111111111111111111111111-azalea",
+        DeployPhase::Switching,
+        10,
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let (conn_id, _) = orch.sessions.register("azalea", tx, PathKind::Direct).await;
+    let reply = orch
+        .handle_hello(
+            "azalea",
+            conn_id,
+            Some(&switching.store_path),
+            Some("/nix/store/00000000000000000000000000000000-old"),
+            None,
+            PathKind::Direct,
+        )
+        .await
+        .expect("hello");
+    assert_eq!(reply, None);
+    let after = store.get_deployment(switching.id).expect("g").expect("s");
+    assert_eq!(after.phase, DeployPhase::FailedRollback);
+    assert!(after.quarantined);
+    assert_eq!(
+        after.parsed_recovery_summary().and_then(|s| s.failed_stage),
+        Some(deploy_protocol::FailedRollbackStage::AbandonedInFlight)
+    );
+
+    // Orphan Realising transitions to FailedRealise without quarantine.
+    let realising = seed_dep(
+        &store,
+        "dahlia",
+        "/nix/store/22222222222222222222222222222222-dahlia",
+        DeployPhase::Realising,
+        10,
+    );
+    let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+    let (conn2, _) = orch
+        .sessions
+        .register("dahlia", tx2, PathKind::Direct)
+        .await;
+    orch.handle_hello("dahlia", conn2, None, None, None, PathKind::Direct)
+        .await
+        .expect("hello dahlia");
+    let after_r = store.get_deployment(realising.id).expect("g").expect("s");
+    assert_eq!(after_r.phase, DeployPhase::FailedRealise);
+    assert!(!after_r.quarantined);
+
+    // WaitingForPeers is server-owned and must not be reaped by Hello.
+    let waiting = seed_dep(
+        &store,
+        "nephele",
+        "/nix/store/33333333333333333333333333333333-nephele",
+        DeployPhase::WaitingForPeers,
+        10,
+    );
+    let (tx3, _rx3) = tokio::sync::mpsc::channel(4);
+    let (conn3, _) = orch
+        .sessions
+        .register("nephele", tx3, PathKind::Direct)
+        .await;
+    orch.handle_hello("nephele", conn3, None, None, None, PathKind::Direct)
+        .await
+        .expect("hello nephele");
+    assert_eq!(
+        store
+            .get_deployment(waiting.id)
+            .expect("g")
+            .expect("s")
+            .phase,
+        DeployPhase::WaitingForPeers
+    );
+}
+
+#[tokio::test]
+async fn notify_stale_restoring_marks_notified_only_after_github_success() {
+    use deploy_server::github_sync::notify_stale_restoring_on_github;
+
+    let store = Store::open_in_memory().expect("store");
+    let gh = FakeGitHub::default();
+    let cfg = GitHubSyncConfig {
+        repo: "owner/repo".to_owned(),
+        deploy_logs_url: None,
+        queued_timeout_secs: 900,
+    };
+    let dep = seed_dep(
+        &store,
+        "nephele",
+        "/nix/store/11111111111111111111111111111111-nephele",
+        DeployPhase::RestoringState,
+        100,
+    );
+    create_queued_on_github(&gh, &store, &cfg.repo, dep.id).await;
+    let check_id = store
+        .get_deployment(dep.id)
+        .expect("get")
+        .expect("some")
+        .check_run_id
+        .expect("check id");
+    gh.state
+        .lock()
+        .expect("lock")
+        .fail_check_update_once
+        .push(check_id);
+
+    notify_stale_restoring_on_github(&gh, &store, &cfg, dep.id, 800).await;
+    assert!(
+        !store
+            .get_deployment(dep.id)
+            .expect("g")
+            .expect("s")
+            .stale_notified
+    );
+
+    notify_stale_restoring_on_github(&gh, &store, &cfg, dep.id, 830).await;
+    let updated = store.get_deployment(dep.id).expect("get").expect("some");
+    assert!(updated.stale_notified);
+    let check_out = format_check_output(&updated, false, None);
+    assert!(check_out.title.starts_with("STALE: Restoring state"));
+    assert!(check_out.summary.contains("STALE:"));
+}
+
+fn sample_restored_summary() -> deploy_protocol::RecoverySummary {
+    deploy_protocol::RecoverySummary {
+        state_restored: true,
+        failed_stage: Some(deploy_protocol::FailedRollbackStage::StateRestoredButUnhealthy),
+        snapshot_created_at: Some(1_700_000_000),
+        restored_at: Some(1_700_000_120),
+        trigger_units: vec![deploy_protocol::TriggerUnit {
+            unit: "postgresql.service".to_owned(),
+            active_state: "failed".to_owned(),
+            sub_state: "failed".to_owned(),
+            result: "exit-code".to_owned(),
+            restart_delta: 3,
+            baseline_unhealthy: false,
+        }],
+        rewound_scope: Some("@state (/persist/state)".to_owned()),
+        external_drift_note: Some("UNAS untouched".to_owned()),
+        forensic_snapshot: Some("@snapshots/forensic-9".to_owned()),
+        detail: Some("post-restore soak failed".to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn recovery_summary_surfaces_in_check_html_status_and_rollback_cli() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Store::open_in_memory().expect("store");
+    let orch = make_orch(&store, None, &["nephele"]);
+    let dep = seed_dep(
+        &store,
+        "nephele",
+        "/nix/store/dddddddd-nephele",
+        DeployPhase::Queued,
+        100,
+    );
+    orch.handle_phase_update(
+        "nephele",
+        &phase_report(
+            dep.id,
+            &dep.store_path,
+            Some("/nix/store/prev"),
+            DeployPhase::RolledBackStateRestored,
+            Some(sample_restored_summary()),
+            true,
+        ),
+    )
+    .await
+    .expect("phase update");
+
+    let cur = store.get_deployment(dep.id).expect("get").expect("some");
+    let check = format_check_output(&cur, false, None);
+    assert!(check.title.contains("[STATE RESTORED]"));
+    assert!(check.summary.contains("postgresql.service"));
+    assert!(check.summary.contains("@snapshots/forensic-9"));
+    assert!(check.summary.contains("UNAS untouched"));
+    assert!(check.summary.contains("2023-11-14T22:13:20Z"));
+
+    let html = render_deploy_log_html(&cur, "journal tail\n").expect("html");
+    assert!(html.contains("[STATE RESTORED]") && html.contains("@snapshots/forensic-9"));
+    assert!(html.contains("post-restore soak failed"));
+
+    let index = try_render_index_html(&orch).await.expect("index");
+    assert!(index.contains("[STATE RESTORED]") && index.contains("@snapshots/forensic-9"));
+
+    let http_stop = CancellationToken::new();
+    let http_handle = start_log_server("127.0.0.1:0", orch.clone(), http_stop.clone())
+        .await
+        .expect("log server");
+    let status_json = reqwest::get(format!("http://{}/status.json", http_handle.addr))
+        .await
+        .expect("get status.json")
+        .text()
+        .await
+        .expect("status.json text");
+    assert!(status_json.contains("\"forensic_snapshot\": \"@snapshots/forensic-9\""));
+    assert!(status_json.contains("\"state_restored\": true"));
+    assert!(status_json.contains("\"quarantined\": true"));
+    http_stop.cancel();
+    let _ = http_handle.task.await;
+
+    let sock = tmp.path().join("control.sock");
+    let stop = CancellationToken::new();
+    let notify_cfg = Arc::new(deploy_server::notify::NotifyConfig {
+        hydra_api: "https://hydra.example.test".to_owned(),
+        hydra_url: "https://hydra.example.test".to_owned(),
+        repo: "owner/repo".to_owned(),
+        verify_signature: false,
+        allowed_signers: None,
+        clone_url: None,
+    });
+    let ctrl_task = start_control_socket(&sock, orch.clone(), notify_cfg, stop.clone())
+        .expect("start control socket");
+    let mut client = tokio::net::UnixStream::connect(&sock)
+        .await
+        .expect("connect");
+    deploy_protocol::frames::write_frame(
+        &mut client,
+        &deploy_protocol::ControlRequest::Rollback {
+            host: "nephele".to_owned(),
+        },
+    )
+    .await
+    .expect("write rollback");
+    let event: deploy_protocol::ControlEvent = deploy_protocol::frames::read_frame(&mut client)
+        .await
+        .expect("read event")
+        .expect("some");
+    assert!(matches!(
+        event,
+        deploy_protocol::ControlEvent::LogLine { line, .. }
+            if line.contains("configuration only; mutable state untouched")
+                && line.contains("@snapshots/forensic-9")
+    ));
+    stop.cancel();
+    let _ = ctrl_task.await;
 }

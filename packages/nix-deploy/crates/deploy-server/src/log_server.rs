@@ -10,14 +10,17 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use deploy_protocol::{DeployPhase, HostStatusRow, is_safe_host};
+use deploy_protocol::{DeployPhase, HostStatusRow, RecoverySummary, is_safe_host};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::format::{format_duration, parse_digits, safe_http_url, short_store_hash, strip_ansi};
+use crate::format::{
+    format_duration, format_recovery_window, format_trigger_units, parse_digits, safe_http_url,
+    short_store_hash, strip_ansi,
+};
 use crate::github::GitHubApi;
 use crate::orchestrator::Orchestrator;
 use crate::store::DeploymentRecord;
@@ -49,6 +52,17 @@ struct DeployLogTemplate<'a> {
     deployment_id: u64,
     phase: &'a str,
     in_progress: bool,
+    state_restored: bool,
+    quarantined: bool,
+    stale_alert: &'static str,
+    peer_hold_reason: &'a str,
+    failed_stage: String,
+    recovery_window: String,
+    trigger_units: String,
+    rewound_scope: String,
+    external_drift_note: String,
+    forensic_snapshot: String,
+    recovery_detail: String,
     duration: String,
     rev: &'a str,
     store_path: &'a str,
@@ -60,11 +74,57 @@ struct DeployLogTemplate<'a> {
 }
 
 fn build_log_template<'a>(dep: &'a DeploymentRecord, raw_log: &str) -> DeployLogTemplate<'a> {
+    let summary = dep.parsed_recovery_summary();
+    let state_restored = dep.phase == DeployPhase::RolledBackStateRestored
+        || summary.as_ref().is_some_and(|r| r.state_restored);
+    let failed_stage = summary
+        .as_ref()
+        .and_then(|r| r.failed_stage)
+        .map_or_else(String::new, |s| format!("{s} ({})", s.label()));
+    let recovery_window = summary.as_ref().map_or_else(String::new, |r| {
+        let window = format_recovery_window(r);
+        if window.is_empty() {
+            window
+        } else {
+            format!("{window} UTC")
+        }
+    });
+    let trigger_units = summary
+        .as_ref()
+        .map_or_else(String::new, |r| format_trigger_units(r, false));
+    let rewound_scope = summary
+        .as_ref()
+        .and_then(|r| r.rewound_scope.clone())
+        .unwrap_or_default();
+    let external_drift_note = summary
+        .as_ref()
+        .and_then(|r| r.external_drift_note.clone())
+        .unwrap_or_default();
+    let forensic_snapshot = summary
+        .as_ref()
+        .and_then(|r| r.forensic_snapshot.clone())
+        .unwrap_or_default();
+    let recovery_detail = summary
+        .as_ref()
+        .and_then(|r| r.detail.clone())
+        .unwrap_or_default();
+
     DeployLogTemplate {
         host: &dep.host,
         deployment_id: dep.id,
         phase: dep.phase.as_str(),
         in_progress: dep.phase.is_in_progress(),
+        state_restored,
+        quarantined: dep.quarantined,
+        stale_alert: if dep.stale_notified { "STALE" } else { "" },
+        peer_hold_reason: dep.peer_hold_reason.as_deref().unwrap_or(""),
+        failed_stage,
+        recovery_window,
+        trigger_units,
+        rewound_scope,
+        external_drift_note,
+        forensic_snapshot,
+        recovery_detail,
         duration: format_duration(dep.duration_seconds()),
         rev: dep.rev.as_deref().unwrap_or(""),
         store_path: &dep.store_path,
@@ -85,7 +145,24 @@ pub fn render_deploy_log_text(dep: &DeploymentRecord, raw_log: &str) -> String {
         format!("Deployment: {}", tmpl.deployment_id),
         format!("Phase: {}", tmpl.phase),
     ];
+    if tmpl.state_restored {
+        header.push("Banner: [STATE RESTORED]".to_owned());
+    }
+    if !tmpl.stale_alert.is_empty() {
+        header.push("Alert: STALE restoring_state".to_owned());
+    }
+    if tmpl.quarantined {
+        header.push("Quarantined: yes".to_owned());
+    }
     for (label, value) in [
+        ("Peer hold reason", tmpl.peer_hold_reason),
+        ("Failed stage", tmpl.failed_stage.as_str()),
+        ("Recovery window", tmpl.recovery_window.as_str()),
+        ("Trigger units", tmpl.trigger_units.as_str()),
+        ("Rewound scope", tmpl.rewound_scope.as_str()),
+        ("External drift note", tmpl.external_drift_note.as_str()),
+        ("Forensic snapshot", tmpl.forensic_snapshot.as_str()),
+        ("Recovery detail", tmpl.recovery_detail.as_str()),
         ("Duration", tmpl.duration.as_str()),
         ("Revision", tmpl.rev),
         ("Store path", tmpl.store_path),
@@ -120,6 +197,8 @@ struct HostRow {
     current_hash: String,
     latest_deployment_id: Option<u64>,
     state: String,
+    peer_hold_reason: String,
+    forensic_snapshot: String,
 }
 
 struct RecentRow {
@@ -127,6 +206,8 @@ struct RecentRow {
     host: String,
     short_hash: String,
     phase: String,
+    state_restored: bool,
+    quarantined: bool,
     duration: String,
 }
 
@@ -157,6 +238,8 @@ pub async fn try_render_index_html<G: GitHubApi>(orch: &Orchestrator<G>) -> anyh
             state: h
                 .phase
                 .map_or_else(|| "—".to_owned(), |p| p.as_str().to_owned()),
+            peer_hold_reason: h.peer_hold_reason.unwrap_or_default(),
+            forensic_snapshot: h.forensic_snapshot.unwrap_or_default(),
         })
         .collect();
     let recent = orch
@@ -164,12 +247,19 @@ pub async fn try_render_index_html<G: GitHubApi>(orch: &Orchestrator<G>) -> anyh
         .run(|s| s.recent_deployments(30))
         .await?
         .into_iter()
-        .map(|d| RecentRow {
-            duration: format_duration(d.duration_seconds()),
-            short_hash: short_store_hash(&d.store_path),
-            id: d.id,
-            host: d.host,
-            phase: d.phase.as_str().to_owned(),
+        .map(|d| {
+            let state_restored = d.phase == DeployPhase::RolledBackStateRestored
+                || d.parsed_recovery_summary()
+                    .is_some_and(|r| r.state_restored);
+            RecentRow {
+                duration: format_duration(d.duration_seconds()),
+                short_hash: short_store_hash(&d.store_path),
+                id: d.id,
+                host: d.host,
+                phase: d.phase.as_str().to_owned(),
+                state_restored,
+                quarantined: d.quarantined,
+            }
         })
         .collect();
     let mut html = IndexTemplate { hosts, recent }.render()?;
@@ -190,6 +280,10 @@ struct RecentDeploymentSummary {
     finished_at: Option<i64>,
     updated_at: i64,
     duration_seconds: Option<i64>,
+    recovery: Option<RecoverySummary>,
+    quarantined: bool,
+    stale_notified: bool,
+    peer_hold_reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -207,6 +301,7 @@ async fn try_render_status_json<G: GitHubApi>(orch: &Orchestrator<G>) -> anyhow:
         .into_iter()
         .map(|d| RecentDeploymentSummary {
             duration_seconds: d.duration_seconds(),
+            recovery: d.parsed_recovery_summary(),
             id: d.id,
             host: d.host,
             rev: d.rev,
@@ -217,6 +312,9 @@ async fn try_render_status_json<G: GitHubApi>(orch: &Orchestrator<G>) -> anyhow:
             started_at: d.started_at,
             finished_at: d.finished_at,
             updated_at: d.updated_at,
+            quarantined: d.quarantined,
+            stale_notified: d.stale_notified,
+            peer_hold_reason: d.peer_hold_reason,
         })
         .collect();
     let mut json = serde_json::to_string_pretty(&StatusPayload { hosts, recent })?;

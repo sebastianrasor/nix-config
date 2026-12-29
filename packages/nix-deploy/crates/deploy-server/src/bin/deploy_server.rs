@@ -32,6 +32,8 @@ struct Args {
     secret_key_file: PathBuf,
     #[arg(long = "peer", value_name = "HOST=ENDPOINT_ID")]
     peers: Vec<String>,
+    #[arg(long = "fleet-shared-peer", value_name = "HOST")]
+    fleet_shared_peers: Vec<String>,
     #[arg(long)]
     self_host: Option<String>,
     #[arg(long, default_value = "/var/lib/hydra-deploy/state.db")]
@@ -125,6 +127,7 @@ fn build_orchestrator(
     args: &Args,
     store: Store,
     allowlisted_hosts: Vec<String>,
+    fleet_shared_peers: Vec<String>,
 ) -> anyhow::Result<Orchestrator<GitHubClient<TokenProvider>>> {
     let token_provider = TokenProvider {
         github_app_dir: args.github_app_dir.clone(),
@@ -149,7 +152,8 @@ fn build_orchestrator(
         Duration::from_secs(args.peer_wait_timeout),
         args.queued_timeout,
         allowlisted_hosts,
-    ))
+    )
+    .with_fleet_shared_peers(fleet_shared_peers))
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -168,6 +172,14 @@ async fn run() -> anyhow::Result<()> {
     let peers_map = parse_peers(&args.peers)?;
     let mut allowlisted_hosts: Vec<String> = peers_map.values().cloned().collect();
     allowlisted_hosts.sort();
+    for peer in &args.fleet_shared_peers {
+        if !deploy_protocol::is_safe_host(peer) {
+            anyhow::bail!("invalid --fleet-shared-peer {peer:?}");
+        }
+    }
+    let mut fleet_shared_peers = args.fleet_shared_peers.clone();
+    fleet_shared_peers.sort();
+    fleet_shared_peers.dedup();
 
     let secret_key =
         load_secret_key(&args.secret_key_file).context("load server Iroh secret key")?;
@@ -176,16 +188,17 @@ async fn run() -> anyhow::Result<()> {
         .context("bind server Iroh endpoint")?;
 
     let store = Store::open(&args.db_path).context("open SQLite state database")?;
-    let reset_count = store
-        .reset_interrupted_waiting(now_epoch_secs())
-        .context("reset interrupted waiting_for_peers deployments")?;
-    if reset_count > 0 {
+    let orch = build_orchestrator(&args, store, allowlisted_hosts, fleet_shared_peers)?;
+    let resumed_count = orch
+        .resume_waiting_self_host()
+        .await
+        .context("resume waiting self-host deployments")?;
+    if resumed_count > 0 {
         tracing::info!(
-            count = reset_count,
-            "reset interrupted waiting_for_peers deployments to queued"
+            count = resumed_count,
+            "resumed waiting_for_peers self-host deployments"
         );
     }
-    let orch = build_orchestrator(&args, store, allowlisted_hosts)?;
 
     let shutdown = CancellationToken::new();
     let sig_task = tokio::spawn(wait_for_shutdown(shutdown.clone()));

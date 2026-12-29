@@ -22,6 +22,7 @@ askama = { workspace = true, features = ["derive"] }
 axum = { workspace = true, features = ["http1", "query", "tokio"] }
 clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
 deploy-protocol = { path = "../deploy-protocol" }
+deploy-recovery = { path = "../deploy-recovery" }
 futures-util.workspace = true
 hex.workspace = true
 iroh = { workspace = true, features = ["tls-ring-ml-kem", "portmapper"] }

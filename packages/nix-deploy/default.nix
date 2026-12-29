@@ -60,6 +60,20 @@ let
     }
   );
 
+  initrdRecover = craneLib.buildPackage (
+    packageArgs
+    // {
+      pname = "deploy-initrd-recover";
+      cargoExtraArgs = "-p deploy-initrd-recover";
+      doCheck = false;
+      meta = {
+        description = "Stage-1 initrd Btrfs state recovery binary";
+        mainProgram = "deploy-initrd-recover";
+        platforms = [ "x86_64-linux" ];
+      };
+    }
+  );
+
   updateScript = writeShellApplication {
     name = "update-nix-deploy";
     runtimeInputs = [
@@ -94,7 +108,7 @@ craneLib.buildPackage (
     '';
 
     passthru = {
-      inherit agent updateScript;
+      inherit agent initrdRecover updateScript;
       checks = {
         clippy = craneLib.cargoClippy (
           packageArgs

@@ -12,7 +12,8 @@ use tokio_util::task::TaskTracker;
 
 use crate::format::{
     deployment_fingerprint, diff_hash, format_check_output, format_queued_check_output,
-    format_status_description, is_sha40, non_empty, now_epoch_secs, safe_http_url, utc_iso,
+    format_status_description, is_sha40, non_empty, now_epoch_secs, recovery_summary_hash,
+    safe_http_url, utc_iso,
 };
 use crate::github::{
     CreateCheckRun, CreateDeployment, CreateDeploymentStatus, GitHubApi, UpdateCheckRun,
@@ -41,6 +42,9 @@ enum SyncJob {
         deployment_id: u64,
     },
     Timeout {
+        deployment_id: u64,
+    },
+    NotifyStaleRestoring {
         deployment_id: u64,
     },
 }
@@ -165,6 +169,16 @@ impl<G: GitHubApi> GitHubSync<G> {
                         )
                         .await;
                     }
+                    SyncJob::NotifyStaleRestoring { deployment_id } => {
+                        notify_stale_restoring_on_github(
+                            gh.as_ref(),
+                            &store,
+                            &cfg,
+                            deployment_id,
+                            now_epoch_secs(),
+                        )
+                        .await;
+                    }
                 }
             }
             let mut q = queues_ref.lock().await;
@@ -201,6 +215,11 @@ impl<G: GitHubApi> GitHubSync<G> {
 
     pub async fn notify_timeout(&self, host: &str, deployment_id: u64) {
         self.enqueue(host, SyncJob::Timeout { deployment_id }).await;
+    }
+
+    pub async fn notify_stale_restoring(&self, host: &str, deployment_id: u64) {
+        self.enqueue(host, SyncJob::NotifyStaleRestoring { deployment_id })
+            .await;
     }
 
     /// Close all host sync queues and wait up to `timeout` for in-flight workers to drain.
@@ -592,6 +611,20 @@ async fn sync_gh_status<G: GitHubApi>(
         .is_ok()
 }
 
+fn check_run_key(dep: &DeploymentRecord) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}:{}",
+        dep.phase.github_state(),
+        dep.phase,
+        dep.finished_at.unwrap_or(0),
+        diff_hash(dep.diff.as_deref()),
+        u8::from(dep.stale_notified),
+        u8::from(dep.quarantined),
+        diff_hash(dep.peer_hold_reason.as_deref()),
+        recovery_summary_hash(dep.recovery_summary.as_deref()),
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal GitHub check-run helper mirrors deployment reconciliation state"
@@ -607,13 +640,7 @@ async fn sync_gh_check<G: GitHubApi>(
     dirty: &mut bool,
     clear_resumed: &mut bool,
 ) -> bool {
-    let check_key = format!(
-        "{}:{}:{}:{}",
-        dep.phase.github_state(),
-        dep.phase,
-        dep.finished_at.unwrap_or(0),
-        diff_hash(dep.diff.as_deref()),
-    );
+    let check_key = check_run_key(dep);
     if dep.last_check_key.as_deref() == Some(check_key.as_str()) {
         return true;
     }
@@ -793,6 +820,102 @@ pub async fn timeout_deployment<G: GitHubApi>(
         }
         Err(err) => {
             tracing::warn!(host = %dep.host, deployment_id, error = %format!("{err:#}"), "failed to persist timeout state");
+        }
+    }
+}
+
+/// Alert on GitHub when a host remains in `restoring_state` beyond the staleness threshold.
+///
+/// Marks `stale_notified` strictly after GitHub API updates succeed.
+pub async fn notify_stale_restoring_on_github<G: GitHubApi>(
+    gh: &G,
+    store: &Store,
+    cfg: &GitHubSyncConfig,
+    deployment_id: u64,
+    now_secs: i64,
+) {
+    let Ok(Some(mut dep)) = store.run(move |s| s.get_deployment(deployment_id)).await else {
+        return;
+    };
+    if dep.phase != DeployPhase::RestoringState || dep.stale_notified || dep.superseded {
+        return;
+    }
+    let mut stale_dep = dep.clone();
+    stale_dep.stale_notified = true;
+    let desc = format_status_description(&stale_dep);
+    let priv_log = switch_log_url(cfg, &stale_dep);
+    let effective_log = priv_log
+        .clone()
+        .or_else(|| stale_dep.non_empty_log_url().map(str::to_owned));
+    let mut any_ok = false;
+    let mut any_err = false;
+
+    if let Some(gh_id) = stale_dep.effective_gh_deployment_id() {
+        match gh
+            .create_deployment_status(
+                &cfg.repo,
+                gh_id,
+                CreateDeploymentStatus {
+                    state: "in_progress",
+                    description: &desc,
+                    log_url: effective_log.as_deref(),
+                    environment_url: stale_dep.non_empty_environment_url(),
+                },
+            )
+            .await
+        {
+            Ok(_) => any_ok = true,
+            Err(err) => {
+                any_err = true;
+                tracing::warn!(host = %dep.host, gh_id, error = %err, "failed to post stale restoring_state status");
+            }
+        }
+    }
+
+    if let Some(check_id) = dep.check_run_id.filter(|_| !dep.check_run_completed) {
+        let output = format_check_output(
+            &stale_dep,
+            stale_dep.is_resumed_from_timeout(),
+            priv_log.as_deref(),
+        );
+        match gh
+            .update_check_run(
+                &cfg.repo,
+                check_id,
+                UpdateCheckRun {
+                    status: Some("in_progress"),
+                    conclusion: None,
+                    details_url: effective_log.as_deref(),
+                    completed_at: None,
+                    output: Some(output),
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                dep.last_check_key = Some(check_run_key(&stale_dep));
+                let _ = save_meta(store, &dep).await;
+                any_ok = true;
+            }
+            Err(err) => {
+                any_err = true;
+                tracing::warn!(host = %dep.host, check_id, error = %err, "failed to update stale restoring_state check run");
+            }
+        }
+    }
+
+    if any_ok && !any_err {
+        match store
+            .run(move |s| s.mark_stale_notified(deployment_id, now_secs))
+            .await
+        {
+            Ok(true) => {
+                tracing::warn!(host = %dep.host, deployment_id, "notified GitHub of stale restoring_state deployment");
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(host = %dep.host, deployment_id, error = %format!("{err:#}"), "failed to persist stale_notified flag");
+            }
         }
     }
 }

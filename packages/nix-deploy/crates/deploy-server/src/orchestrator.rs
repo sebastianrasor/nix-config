@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use deploy_protocol::{
-    DeployCommand, DeployPhase, HostStatusRow, PathKind, PhaseReport, ServerMessage, is_safe_host,
+    DeployCommand, DeployPhase, FailedRollbackStage, HostStatusRow, PathKind, PhaseReport,
+    RecoverySummary, ServerMessage, is_safe_host,
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, RwLock, broadcast, mpsc};
@@ -17,8 +18,11 @@ use crate::format::{HostBuild, now_epoch_secs};
 use crate::github::GitHubApi;
 use crate::github_sync::GitHubSync;
 use crate::store::{
-    DeploymentRecord, LogAppendOutcome, NewDeployment, PhaseUpdate, PhaseUpdateOutcome, Store,
+    DEFAULT_RESTORING_STALE_TIMEOUT_SECONDS, DeploymentRecord, LogAppendOutcome, NewDeployment,
+    PhaseUpdate, PhaseUpdateOutcome, Store,
 };
+
+const ROLLBACK_WAIT_EXTENSION_SECONDS: u64 = 600;
 
 #[derive(Debug, Clone)]
 struct ActiveSession {
@@ -148,7 +152,9 @@ pub struct Orchestrator<G: GitHubApi> {
     pub self_host: Option<String>,
     pub peer_wait_timeout: Duration,
     pub queued_timeout_secs: u64,
+    pub restoring_stale_timeout_secs: u64,
     pub allowlisted_hosts: Arc<Vec<String>>,
+    pub fleet_shared_peers: Arc<Vec<String>>,
     tasks: TaskTracker,
 }
 
@@ -162,7 +168,9 @@ impl<G: GitHubApi> Clone for Orchestrator<G> {
             self_host: self.self_host.clone(),
             peer_wait_timeout: self.peer_wait_timeout,
             queued_timeout_secs: self.queued_timeout_secs,
+            restoring_stale_timeout_secs: self.restoring_stale_timeout_secs,
             allowlisted_hosts: Arc::clone(&self.allowlisted_hosts),
+            fleet_shared_peers: Arc::clone(&self.fleet_shared_peers),
             tasks: self.tasks.clone(),
         }
     }
@@ -173,6 +181,7 @@ impl<G: GitHubApi> std::fmt::Debug for Orchestrator<G> {
         f.debug_struct("Orchestrator")
             .field("self_host", &self.self_host)
             .field("allowlisted_hosts", &self.allowlisted_hosts)
+            .field("fleet_shared_peers", &self.fleet_shared_peers)
             .finish_non_exhaustive()
     }
 }
@@ -196,9 +205,27 @@ impl<G: GitHubApi> Orchestrator<G> {
             self_host,
             peer_wait_timeout,
             queued_timeout_secs,
+            restoring_stale_timeout_secs: DEFAULT_RESTORING_STALE_TIMEOUT_SECONDS,
             allowlisted_hosts: Arc::new(allowlisted_hosts),
+            fleet_shared_peers: Arc::new(Vec::new()),
             tasks: TaskTracker::new(),
         }
+    }
+
+    /// Configure peers whose quarantine or active deployment holds `self_host` dispatch.
+    #[must_use]
+    pub fn with_fleet_shared_peers(mut self, mut peers: Vec<String>) -> Self {
+        peers.sort();
+        peers.dedup();
+        self.fleet_shared_peers = Arc::new(peers);
+        self
+    }
+
+    /// Override the threshold after which `restoring_state` emits a stale GitHub alert.
+    #[must_use]
+    pub const fn with_restoring_stale_timeout_secs(mut self, secs: u64) -> Self {
+        self.restoring_stale_timeout_secs = secs;
+        self
     }
 
     fn validate_operator_host(&self, host: &str) -> anyhow::Result<()> {
@@ -286,16 +313,28 @@ impl<G: GitHubApi> Orchestrator<G> {
         }
 
         if let Some(entry) = self_entry {
-            let initial_phase = if peer_deployments.is_empty() {
-                DeployPhase::Queued
-            } else {
+            let gate_self = !self.fleet_shared_peers.is_empty() || !peer_deployments.is_empty();
+            let initial_phase = if gate_self {
                 DeployPhase::WaitingForPeers
+            } else {
+                DeployPhase::Queued
             };
             if let Some(self_dep) = self
                 .create_batch_deployment(entry, ctx, initial_phase, log)
                 .await?
             {
-                if peer_deployments.is_empty() {
+                if gate_self {
+                    self.github.notify_phase(&self_dep.host, self_dep.id).await;
+                    let orch = self.clone();
+                    log(&format!(
+                        "Queued {} -> {} (deployment #{}, waiting for peers)",
+                        self_dep.host, self_dep.store_path, self_dep.id
+                    ));
+                    self.tasks.spawn(async move {
+                        orch.dispatch_self_after_peers(self_dep, peer_deployments)
+                            .await;
+                    });
+                } else {
                     let online = self
                         .sessions
                         .send(
@@ -319,17 +358,6 @@ impl<G: GitHubApi> Orchestrator<G> {
                             "offline; will deploy on reconnect"
                         }
                     ));
-                } else {
-                    self.github.notify_phase(&self_dep.host, self_dep.id).await;
-                    let orch = self.clone();
-                    log(&format!(
-                        "Queued {} -> {} (deployment #{}, waiting for online peers)",
-                        self_dep.host, self_dep.store_path, self_dep.id
-                    ));
-                    self.tasks.spawn(async move {
-                        orch.dispatch_self_after_peers(self_dep, peer_deployments)
-                            .await;
-                    });
                 }
             }
         }
@@ -344,23 +372,22 @@ impl<G: GitHubApi> Orchestrator<G> {
         log: &(dyn Fn(&str) + Send + Sync),
     ) -> anyhow::Result<Option<DeploymentRecord>> {
         let host_for_lookup = entry.host.clone();
-        let latest = self
+        let (latest, latest_non_rollback) = self
             .store
-            .run(move |store| store.latest_deployment_for_host(&host_for_lookup))
+            .run(move |store| {
+                Ok((
+                    store.latest_deployment_for_host(&host_for_lookup)?,
+                    store.latest_non_rollback_deployment_for_host(&host_for_lookup)?,
+                ))
+            })
             .await?;
-        if let Some(prev) = latest.as_ref()
+        if let Some(prev) = latest_non_rollback.as_ref()
             && prev.store_path == entry.store_path
-            && !matches!(
-                prev.phase,
-                DeployPhase::RolledBack
-                    | DeployPhase::FailedRealise
-                    | DeployPhase::FailedSwitch
-                    | DeployPhase::FailedRollback
-            )
+            && (prev.phase.skips_batch_redispatch() || prev.quarantined)
         {
             log(&format!(
-                "Skipping {}: {} already queued/active (#{})",
-                entry.host, entry.store_path, prev.id
+                "Skipping {}: {} already handled or quarantined (#{}, {})",
+                entry.host, entry.store_path, prev.id, prev.phase
             ));
             return Ok(None);
         }
@@ -390,36 +417,80 @@ impl<G: GitHubApi> Orchestrator<G> {
         Ok(Some(dep))
     }
 
-    async fn dispatch_self_after_peers(
-        &self,
-        self_dep: DeploymentRecord,
-        peers: Vec<(String, u64)>,
-    ) {
-        let deadline = tokio::time::Instant::now() + self.peer_wait_timeout;
+    /// Resume any non-superseded `waiting_for_peers` deployment owned by `self_host`.
+    ///
+    /// Preserves `fleet-shared` peer gating across server restarts and releases held
+    /// deployments once a `fleet-shared` peer recovers with `Succeeded`.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries fail.
+    pub async fn resume_waiting_self_host(&self) -> anyhow::Result<usize> {
+        let Some(self_host) = self.self_host.clone() else {
+            return Ok(0);
+        };
+        let waiting = self
+            .store
+            .run(move |store| store.list_waiting_self_host_deployments(&self_host))
+            .await?;
+        let count = waiting.len();
+        for self_dep in waiting {
+            let orch = self.clone();
+            self.tasks.spawn(async move {
+                orch.dispatch_self_after_peers(self_dep, Vec::new()).await;
+            });
+        }
+        Ok(count)
+    }
+
+    async fn fleet_shared_hold_reason(&self) -> Option<String> {
+        let shared = Arc::clone(&self.fleet_shared_peers);
+        for peer_host in shared.iter() {
+            let peer_owned = peer_host.clone();
+            let Ok((host_rec, latest_dep)) = self
+                .store
+                .run(move |store| {
+                    Ok((
+                        store.get_host(&peer_owned)?,
+                        store.latest_deployment_for_host(&peer_owned)?,
+                    ))
+                })
+                .await
+            else {
+                continue;
+            };
+            if let Some(host) = host_rec
+                && host.quarantined
+            {
+                let suffix = host
+                    .quarantine_reason
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(String::new, |r| format!(": {r}"));
+                return Some(format!("{peer_host} is quarantined{suffix}"));
+            }
+            if let Some(dep) = latest_dep
+                && dep.phase.is_in_progress()
+            {
+                return Some(format!("{peer_host} still in progress ({})", dep.phase));
+            }
+        }
+        None
+    }
+
+    async fn wait_for_peers_or_deadline(&self, peers: &[(String, u64)]) {
+        let mut deadline = tokio::time::Instant::now() + self.peer_wait_timeout;
+        let mut extended = false;
 
         loop {
             let notified = self.sessions.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let mut busy = false;
-            for (peer_host, peer_id) in &peers {
-                let peer_host_owned = peer_host.clone();
-                let Ok(Some(dep)) = self
-                    .store
-                    .run(move |store| store.latest_deployment_for_host(&peer_host_owned))
-                    .await
-                else {
-                    continue;
-                };
-                if dep.phase.is_in_progress()
-                    || (dep.id == *peer_id
-                        && dep.phase == DeployPhase::Queued
-                        && self.sessions.is_online(peer_host).await)
-                {
-                    busy = true;
-                    break;
-                }
+            let (busy, recovering) = self.inspect_peer_progress(peers).await;
+            if recovering && !extended {
+                let now = tokio::time::Instant::now();
+                deadline = deadline.max(now + Duration::from_secs(ROLLBACK_WAIT_EXTENSION_SECONDS));
+                extended = true;
             }
             if !busy || tokio::time::Instant::now() >= deadline {
                 break;
@@ -427,14 +498,71 @@ impl<G: GitHubApi> Orchestrator<G> {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let _ = tokio::time::timeout(remaining.min(Duration::from_secs(2)), notified).await;
         }
+    }
+
+    async fn inspect_peer_progress(&self, peers: &[(String, u64)]) -> (bool, bool) {
+        let mut busy = false;
+        let mut recovering = false;
+        for (peer_host, peer_id) in peers {
+            let peer_host_owned = peer_host.clone();
+            let Ok(Some(dep)) = self
+                .store
+                .run(move |store| store.latest_deployment_for_host(&peer_host_owned))
+                .await
+            else {
+                continue;
+            };
+            if dep.phase.is_in_progress() {
+                busy = true;
+                recovering |= matches!(
+                    dep.phase,
+                    DeployPhase::RollingBack | DeployPhase::RestoringState
+                );
+            } else if dep.id == *peer_id
+                && dep.phase == DeployPhase::Queued
+                && self.sessions.is_online(peer_host).await
+            {
+                busy = true;
+            }
+        }
+        for peer_host in self.fleet_shared_peers.iter() {
+            if peers.iter().any(|(h, _)| h == peer_host) {
+                continue;
+            }
+            let peer_owned = peer_host.clone();
+            let Ok(Some(dep)) = self
+                .store
+                .run(move |store| store.latest_deployment_for_host(&peer_owned))
+                .await
+            else {
+                continue;
+            };
+            if dep.phase.is_in_progress() {
+                busy = true;
+                recovering |= matches!(
+                    dep.phase,
+                    DeployPhase::RollingBack | DeployPhase::RestoringState
+                );
+            }
+        }
+        (busy, recovering)
+    }
+
+    async fn dispatch_self_after_peers(
+        &self,
+        self_dep: DeploymentRecord,
+        peers: Vec<(String, u64)>,
+    ) {
+        self.wait_for_peers_or_deadline(&peers).await;
 
         let self_host_owned = self_dep.host.clone();
-        match self
+        let cur_dep = match self
             .store
             .run(move |store| store.latest_deployment_for_host(&self_host_owned))
             .await
         {
             Ok(Some(cur)) if cur.id == self_dep.id && cur.phase == DeployPhase::WaitingForPeers => {
+                cur
             }
             Ok(_) => {
                 tracing::debug!(
@@ -453,6 +581,62 @@ impl<G: GitHubApi> Orchestrator<G> {
                 );
                 return;
             }
+        };
+
+        if let Some(reason) = self.fleet_shared_hold_reason().await {
+            if cur_dep.peer_hold_reason.as_deref() != Some(reason.as_str()) {
+                let dep_id = self_dep.id;
+                let reason_owned = reason.clone();
+                if let Err(err) = self
+                    .store
+                    .run(move |store| {
+                        store.set_peer_hold_reason(dep_id, &reason_owned, now_epoch_secs())
+                    })
+                    .await
+                {
+                    tracing::warn!(
+                        host = %self_dep.host,
+                        deployment_id = self_dep.id,
+                        error = %format!("{err:#}"),
+                        "failed to persist peer_hold_reason"
+                    );
+                } else {
+                    self.github.notify_phase(&self_dep.host, self_dep.id).await;
+                }
+            }
+            tracing::warn!(
+                host = %self_dep.host,
+                deployment_id = self_dep.id,
+                reason = %reason,
+                "holding self_host deployment for fleet-shared peer"
+            );
+            return;
+        }
+
+        let dep_id = self_dep.id;
+        match self
+            .store
+            .run(move |store| store.claim_waiting_for_dispatch(dep_id, now_epoch_secs()))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    host = %self_dep.host,
+                    deployment_id = self_dep.id,
+                    "waiting_for_peers deployment already claimed or superseded"
+                );
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    host = %self_dep.host,
+                    deployment_id = self_dep.id,
+                    error = %format!("{err:#}"),
+                    "failed to claim self_host deployment for dispatch"
+                );
+                return;
+            }
         }
 
         let sent = self
@@ -468,26 +652,92 @@ impl<G: GitHubApi> Orchestrator<G> {
             )
             .await;
         if !sent {
-            let dep_id = self_dep.id;
-            match self
-                .store
-                .run(move |store| store.reset_waiting_to_queued(dep_id, now_epoch_secs()))
-                .await
+            self.github.notify_phase(&self_dep.host, self_dep.id).await;
+        }
+    }
+
+    async fn reconcile_unreported_hello(
+        &self,
+        host: &str,
+        latest: &DeploymentRecord,
+        current_system: Option<&str>,
+        booted_system: Option<&str>,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        let (phase, previous_path, started_at, recovery_summary, quarantined) = if !latest
+            .phase
+            .is_terminal()
+            && !latest.force
+            && !latest.is_rollback()
+            && booted_system == Some(latest.store_path.as_str())
+            && current_system == Some(latest.store_path.as_str())
+        {
+            (
+                DeployPhase::Succeeded,
+                current_system.map(str::to_owned),
+                Some(now),
+                None,
+                false,
+            )
+        } else if latest.phase.is_in_progress() && latest.phase != DeployPhase::WaitingForPeers {
+            if latest.phase == DeployPhase::Realising {
+                (DeployPhase::FailedRealise, None, None, None, false)
+            } else {
+                let summary = RecoverySummary {
+                    failed_stage: Some(FailedRollbackStage::AbandonedInFlight),
+                    detail: Some(
+                        "agent reconnected without active deployment or pending report".to_owned(),
+                    ),
+                    ..RecoverySummary::default()
+                };
+                (
+                    DeployPhase::FailedRollback,
+                    None,
+                    None,
+                    serde_json::to_string(&summary).ok(),
+                    !latest.is_rollback(),
+                )
+            }
+        } else {
+            return Ok(false);
+        };
+
+        let host_owned = host.to_owned();
+        let latest_id = latest.id;
+        let outcome = self
+            .store
+            .run(move |store| {
+                store.update_phase(
+                    latest_id,
+                    &host_owned,
+                    &PhaseUpdate {
+                        phase,
+                        previous_path: previous_path.as_deref(),
+                        started_at,
+                        finished_at: Some(now),
+                        diff: None,
+                        recovery_summary: recovery_summary.as_deref(),
+                        quarantined,
+                        now,
+                    },
+                )
+            })
+            .await?;
+        if matches!(outcome, PhaseUpdateOutcome::Updated(_)) {
+            self.github.notify_phase(host, latest.id).await;
+            self.sessions.changed.notify_waiters();
+            if phase == DeployPhase::Succeeded
+                && self.fleet_shared_peers.iter().any(|p| p == host)
+                && let Err(err) = self.resume_waiting_self_host().await
             {
-                Ok(true) => {
-                    self.github.notify_phase(&self_dep.host, self_dep.id).await;
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        host = %self_dep.host,
-                        deployment_id = self_dep.id,
-                        error = %format!("{err:#}"),
-                        "failed to reset offline self_host deployment to queued"
-                    );
-                }
+                tracing::warn!(
+                    host,
+                    error = %format!("{err:#}"),
+                    "failed to re-evaluate waiting self_host deployment after Hello promotion"
+                );
             }
         }
+        Ok(true)
     }
 
     /// Reconcile an agent `Hello` with SQLite desired state.
@@ -526,41 +776,14 @@ impl<G: GitHubApi> Orchestrator<G> {
         let Some(latest) = latest else {
             return Ok(None);
         };
-        if active_deployment_id == Some(latest.id) {
-            return Ok(None);
-        }
-        if !self.sessions.is_current(host, conn_id).await {
-            return Ok(None);
-        }
-        if !latest.phase.is_terminal()
-            && !latest.force
-            && !latest.is_rollback()
-            && current_system == Some(latest.store_path.as_str())
+        if active_deployment_id == Some(latest.id) || !self.sessions.is_current(host, conn_id).await
         {
-            let host_owned = host.to_owned();
-            let cur_owned = current_system.map(str::to_owned);
-            let latest_id = latest.id;
-            let outcome = self
-                .store
-                .run(move |store| {
-                    store.update_phase(
-                        latest_id,
-                        &host_owned,
-                        &PhaseUpdate {
-                            phase: DeployPhase::Succeeded,
-                            previous_path: cur_owned.as_deref(),
-                            started_at: Some(now),
-                            finished_at: Some(now),
-                            diff: None,
-                            now,
-                        },
-                    )
-                })
-                .await?;
-            if matches!(outcome, PhaseUpdateOutcome::Updated(_)) {
-                self.github.notify_phase(host, latest.id).await;
-                self.sessions.changed.notify_waiters();
-            }
+            return Ok(None);
+        }
+        if self
+            .reconcile_unreported_hello(host, &latest, current_system, booted_system, now)
+            .await?
+        {
             return Ok(None);
         }
         if latest.phase == DeployPhase::Queued {
@@ -596,6 +819,11 @@ impl<G: GitHubApi> Orchestrator<G> {
         let started_at = report.started_at;
         let finished_at = report.finished_at;
         let diff = report.diff.clone();
+        let recovery_summary = report
+            .recovery
+            .as_ref()
+            .and_then(|summary| serde_json::to_string(summary).ok());
+        let quarantined = report.quarantined;
         let outcome = self
             .store
             .run(move |store| {
@@ -608,6 +836,8 @@ impl<G: GitHubApi> Orchestrator<G> {
                         started_at: Some(started_at),
                         finished_at,
                         diff: diff.as_deref(),
+                        recovery_summary: recovery_summary.as_deref(),
+                        quarantined,
                         now,
                     },
                 )
@@ -617,6 +847,16 @@ impl<G: GitHubApi> Orchestrator<G> {
             self.github.notify_phase(host, report.deployment_id).await;
             if updated.phase.is_terminal() {
                 self.sessions.changed.notify_waiters();
+                if updated.phase == DeployPhase::Succeeded
+                    && self.fleet_shared_peers.iter().any(|p| p == host)
+                    && let Err(err) = self.resume_waiting_self_host().await
+                {
+                    tracing::warn!(
+                        host,
+                        error = %format!("{err:#}"),
+                        "failed to re-evaluate waiting self_host deployment after peer recovery"
+                    );
+                }
                 let host_owned = host.to_owned();
                 if let Ok(Some(latest)) = self
                     .store
@@ -688,6 +928,8 @@ impl<G: GitHubApi> Orchestrator<G> {
                 let prev_latest_id = store
                     .latest_deployment_for_host(&host_owned)?
                     .map_or(prev.id, |d| d.id);
+                let now = now_epoch_secs();
+                store.clear_peer_hold_reason(prev_latest_id, now)?;
                 let dep = store.create_deployment(&NewDeployment {
                     host: host_owned,
                     rev: prev.rev,
@@ -697,7 +939,7 @@ impl<G: GitHubApi> Orchestrator<G> {
                     runlog_uuid: prev.runlog_uuid,
                     log_url: prev.log_url,
                     environment_url: prev.environment_url,
-                    now: now_epoch_secs(),
+                    now,
                     force: true,
                     initial_phase: DeployPhase::Queued,
                     is_rollback: false,
@@ -782,14 +1024,16 @@ impl<G: GitHubApi> Orchestrator<G> {
                 let mut pairs = Vec::with_capacity(hosts.len());
                 for h in hosts {
                     let latest = store.latest_deployment_for_host(&h.host)?;
-                    pairs.push((h, latest));
+                    let forensic = store.latest_forensic_snapshot_for_host(&h.host)?;
+                    pairs.push((h, latest, forensic));
                 }
                 Ok(pairs)
             })
             .await?;
         let mut rows = Vec::with_capacity(pairs.len());
-        for (h, latest) in pairs {
+        for (h, latest, forensic_snapshot) in pairs {
             let (online, live_path) = self.sessions.status_of(&h.host).await;
+            let peer_hold_reason = latest.as_ref().and_then(|d| d.peer_hold_reason.clone());
             rows.push(HostStatusRow {
                 host: h.host,
                 online,
@@ -799,26 +1043,38 @@ impl<G: GitHubApi> Orchestrator<G> {
                 latest_deployment_id: latest.as_ref().map(|d| d.id),
                 phase: latest.as_ref().map(|d| d.phase),
                 updated_at: latest.map(|d| d.updated_at).or(h.last_seen_at),
+                peer_hold_reason,
+                forensic_snapshot,
             });
         }
         Ok(rows)
     }
 
-    /// Mark stale queued offline deployments inactive on GitHub.
+    /// Mark stale queued offline deployments inactive on GitHub and flag stale `restoring_state` rows.
     pub async fn sweep_timeouts(&self, now: i64) {
         let timeout_secs = self.queued_timeout_secs;
-        let Ok(candidates) = self
+        if let Ok(candidates) = self
             .store
             .run(move |store| store.list_timeout_candidates(now, timeout_secs))
             .await
-        else {
-            return;
-        };
-        for dep in candidates {
-            if dep.phase == DeployPhase::WaitingForPeers
-                || !self.sessions.is_online(&dep.host).await
-            {
-                self.github.notify_timeout(&dep.host, dep.id).await;
+        {
+            for dep in candidates {
+                if dep.phase == DeployPhase::WaitingForPeers
+                    || !self.sessions.is_online(&dep.host).await
+                {
+                    self.github.notify_timeout(&dep.host, dep.id).await;
+                }
+            }
+        }
+
+        let restoring_secs = self.restoring_stale_timeout_secs;
+        if let Ok(stale_restoring) = self
+            .store
+            .run(move |store| store.list_stale_restoring_candidates(now, restoring_secs))
+            .await
+        {
+            for dep in stale_restoring {
+                self.github.notify_stale_restoring(&dep.host, dep.id).await;
             }
         }
     }

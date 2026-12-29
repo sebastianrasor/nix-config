@@ -198,8 +198,20 @@ async fn send_request(
                         .latest_deployment_id
                         .map_or_else(|| "—".to_owned(), |id| format!("#{id}"));
                     let phase = h.phase.map_or("—", deploy_protocol::DeployPhase::as_str);
+                    let mut extra = Vec::new();
+                    if let Some(reason) = h.peer_hold_reason.as_deref().filter(|s| !s.is_empty()) {
+                        extra.push(format!("hold={reason}"));
+                    }
+                    if let Some(snap) = h.forensic_snapshot.as_deref().filter(|s| !s.is_empty()) {
+                        extra.push(format!("forensic={snap}"));
+                    }
+                    let suffix = if extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", extra.join("; "))
+                    };
                     println!(
-                        "{:<12} {:<8} {:<8} {:<10} {:<10} {phase}",
+                        "{:<12} {:<8} {:<8} {:<10} {:<10} {phase}{suffix}",
                         h.host,
                         if h.online { "online" } else { "offline" },
                         h.path_kind.as_str(),

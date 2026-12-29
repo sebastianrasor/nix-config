@@ -4,11 +4,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
-use deploy_protocol::{DeployPhase, PathKind};
+use deploy_protocol::{
+    DeployPhase, MAX_RECOVERY_LOG_TAIL_BYTES, PathKind, RECOVERY_LOG_SEQ_BASE, RecoverySummary,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const RETAIN_PER_HOST: i64 = 50;
 pub const MAX_LOG_BYTES_PER_DEPLOYMENT: usize = 4 * 1024 * 1024;
+pub const DEFAULT_RESTORING_STALE_TIMEOUT_SECONDS: u64 = 600;
 const LOG_TRUNCATION_MARKER: &str = "\n... (log truncated at 4 MiB limit)\n";
 
 const SCHEMA_SQL: &str = r"
@@ -19,7 +22,9 @@ CREATE TABLE IF NOT EXISTS hosts (
     desired_store_path TEXT,
     latest_deployment_id INTEGER,
     path_kind TEXT NOT NULL DEFAULT 'unknown',
-    last_seen_at INTEGER
+    last_seen_at INTEGER,
+    quarantined INTEGER NOT NULL DEFAULT 0,
+    quarantine_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS deployments (
@@ -49,7 +54,12 @@ CREATE TABLE IF NOT EXISTS deployments (
     is_rollback INTEGER NOT NULL DEFAULT 0,
     resumed_from_timeout INTEGER NOT NULL DEFAULT 0,
     superseded INTEGER NOT NULL DEFAULT 0,
-    log_bytes INTEGER NOT NULL DEFAULT 0
+    log_bytes INTEGER NOT NULL DEFAULT 0,
+    recovery_summary TEXT,
+    quarantined INTEGER NOT NULL DEFAULT 0,
+    restoring_started_at INTEGER,
+    stale_notified INTEGER NOT NULL DEFAULT 0,
+    peer_hold_reason TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_deployments_host_id ON deployments (host, id DESC);
@@ -73,6 +83,8 @@ pub struct HostRecord {
     pub latest_deployment_id: Option<u64>,
     pub path_kind: PathKind,
     pub last_seen_at: Option<i64>,
+    pub quarantined: bool,
+    pub quarantine_reason: Option<String>,
 }
 
 /// Whether a deployment activates a NixOS store path or rolls back to the previous generation.
@@ -92,6 +104,10 @@ pub enum TimeoutState {
 
 /// Stored deployment record.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent SQLite deployment columns"
+)]
 pub struct DeploymentRecord {
     pub id: u64,
     pub host: String,
@@ -118,9 +134,21 @@ pub struct DeploymentRecord {
     pub force: bool,
     pub kind: DeploymentKind,
     pub superseded: bool,
+    pub recovery_summary: Option<String>,
+    pub quarantined: bool,
+    pub restoring_started_at: Option<i64>,
+    pub stale_notified: bool,
+    pub peer_hold_reason: Option<String>,
 }
 
 impl DeploymentRecord {
+    /// Parse the stored JSON `recovery_summary` when present and valid.
+    #[must_use]
+    pub fn parsed_recovery_summary(&self) -> Option<RecoverySummary> {
+        self.recovery_summary
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+    }
     #[must_use]
     pub const fn is_rollback(&self) -> bool {
         matches!(self.kind, DeploymentKind::Rollback)
@@ -211,6 +239,8 @@ pub struct PhaseUpdate<'a> {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub diff: Option<&'a str>,
+    pub recovery_summary: Option<&'a str>,
+    pub quarantined: bool,
     pub now: i64,
 }
 
@@ -279,13 +309,55 @@ fn row_to_deployment(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeploymentReco
             DeploymentKind::Deploy
         },
         superseded: row.get::<_, i64>(25)? != 0,
+        recovery_summary: row.get(26)?,
+        quarantined: row.get::<_, i64>(27)? != 0,
+        restoring_started_at: row.get(28)?,
+        stale_notified: row.get::<_, i64>(29)? != 0,
+        peer_hold_reason: row.get(30)?,
     })
 }
 
 const SELECT_DEPLOY_COLS: &str = "id, host, rev, store_path, previous_path, build_id, req_build_id, \
     runlog_uuid, log_url, environment_url, gh_deployment_id, gh_active_deployment_id, \
     check_run_id, check_run_completed, last_check_key, phase, queued_at, started_at, \
-    finished_at, updated_at, timed_out, diff, force, is_rollback, resumed_from_timeout, superseded";
+    finished_at, updated_at, timed_out, diff, force, is_rollback, resumed_from_timeout, \
+    superseded, recovery_summary, quarantined, restoring_started_at, stale_notified, \
+    peer_hold_reason";
+
+const SELECT_HOST_COLS: &str = "host, current_system, booted_system, desired_store_path, \
+    latest_deployment_id, path_kind, last_seen_at, quarantined, quarantine_reason";
+
+fn row_to_host(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostRecord> {
+    let path_raw: String = row.get(5)?;
+    Ok(HostRecord {
+        host: row.get(0)?,
+        current_system: row.get(1)?,
+        booted_system: row.get(2)?,
+        desired_store_path: row.get(3)?,
+        latest_deployment_id: opt_i64_to_u64(4, row.get(4)?)?,
+        path_kind: path_raw.parse::<PathKind>().unwrap_or_else(|err| {
+            tracing::warn!(raw = %path_raw, error = %err, "invalid path kind in SQLite; defaulting to unknown");
+            PathKind::Unknown
+        }),
+        last_seen_at: row.get(6)?,
+        quarantined: row.get::<_, i64>(7)? != 0,
+        quarantine_reason: row.get(8)?,
+    })
+}
+
+fn quarantine_reason_text(phase: DeployPhase, recovery_summary: Option<&str>) -> String {
+    let parsed: Option<RecoverySummary> =
+        recovery_summary.and_then(|raw| serde_json::from_str(raw).ok());
+    if let Some(summary) = parsed {
+        if let Some(stage) = summary.failed_stage {
+            return stage.label().to_owned();
+        }
+        if let Some(detail) = summary.detail.filter(|s| !s.is_empty()) {
+            return detail;
+        }
+    }
+    phase.as_str().to_owned()
+}
 
 fn u64_to_i64(val: u64) -> anyhow::Result<i64> {
     i64::try_from(val).with_context(|| format!("integer {val} exceeds SQLite i64::MAX"))
@@ -295,30 +367,26 @@ fn opt_u64_to_i64(val: Option<u64>) -> anyhow::Result<Option<i64>> {
     val.map(u64_to_i64).transpose()
 }
 
-fn migrate_deployments_columns(conn: &Connection) -> anyhow::Result<()> {
+fn migrate_table_columns(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> anyhow::Result<()> {
     let mut stmt = conn
-        .prepare("PRAGMA table_info(deployments)")
-        .context("inspect deployments columns")?;
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .with_context(|| format!("inspect {table} columns"))?;
     let existing: std::collections::HashSet<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))
-        .context("query deployments columns")?
+        .with_context(|| format!("query {table} columns"))?
         .collect::<rusqlite::Result<_>>()
-        .context("collect deployments columns")?;
+        .with_context(|| format!("collect {table} columns"))?;
     drop(stmt);
 
-    for (col, def) in [
-        ("is_rollback", "INTEGER NOT NULL DEFAULT 0"),
-        ("resumed_from_timeout", "INTEGER NOT NULL DEFAULT 0"),
-        ("superseded", "INTEGER NOT NULL DEFAULT 0"),
-        ("log_bytes", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
+    for &(col, def) in columns {
         if !existing.contains(col) {
-            conn.execute(
-                &format!("ALTER TABLE deployments ADD COLUMN {col} {def}"),
-                [],
-            )
-            .with_context(|| format!("add deployments.{col} column"))?;
-            if col == "log_bytes" {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])
+                .with_context(|| format!("add {table}.{col} column"))?;
+            if table == "deployments" && col == "log_bytes" {
                 conn.execute(
                     "UPDATE deployments SET log_bytes = COALESCE(
                         (SELECT SUM(LENGTH(CAST(text AS BLOB)))
@@ -333,6 +401,99 @@ fn migrate_deployments_columns(conn: &Connection) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn migrate_deployments_columns(conn: &Connection) -> anyhow::Result<()> {
+    migrate_table_columns(
+        conn,
+        "deployments",
+        &[
+            ("is_rollback", "INTEGER NOT NULL DEFAULT 0"),
+            ("resumed_from_timeout", "INTEGER NOT NULL DEFAULT 0"),
+            ("superseded", "INTEGER NOT NULL DEFAULT 0"),
+            ("log_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("recovery_summary", "TEXT"),
+            ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
+            ("restoring_started_at", "INTEGER"),
+            ("stale_notified", "INTEGER NOT NULL DEFAULT 0"),
+            ("peer_hold_reason", "TEXT"),
+        ],
+    )?;
+    migrate_table_columns(
+        conn,
+        "hosts",
+        &[
+            ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
+            ("quarantine_reason", "TEXT"),
+        ],
+    )
+}
+
+fn apply_host_quarantine(
+    tx: &Connection,
+    host: &str,
+    id: i64,
+    phase: DeployPhase,
+    recovery_summary: Option<&str>,
+) -> anyhow::Result<()> {
+    let reason = quarantine_reason_text(phase, recovery_summary);
+    tx.execute(
+        "UPDATE hosts SET quarantined = 1, quarantine_reason = ?2
+         WHERE host = ?1
+           AND (latest_deployment_id IS NULL OR latest_deployment_id <= ?3)",
+        params![host, reason, id],
+    )
+    .context("set host quarantine")?;
+    Ok(())
+}
+
+fn backfill_terminal_phase(
+    tx: &Connection,
+    existing: &DeploymentRecord,
+    id: i64,
+    host: &str,
+    update: &PhaseUpdate<'_>,
+) -> anyhow::Result<bool> {
+    let can_fill = (existing.previous_path.is_none() && update.previous_path.is_some())
+        || (existing.started_at.is_none() && update.started_at.is_some())
+        || (existing.finished_at.is_none() && update.finished_at.is_some())
+        || (existing.diff.is_none() && update.diff.is_some())
+        || (existing.recovery_summary.is_none() && update.recovery_summary.is_some())
+        || (!existing.quarantined && update.quarantined);
+    if !can_fill {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE deployments SET
+           previous_path = COALESCE(previous_path, ?2),
+           started_at = COALESCE(started_at, ?3),
+           finished_at = COALESCE(finished_at, ?4),
+           diff = COALESCE(diff, ?5),
+           recovery_summary = COALESCE(recovery_summary, ?6),
+           quarantined = MAX(quarantined, ?7)
+         WHERE id = ?1 AND host = ?8",
+        params![
+            id,
+            update.previous_path,
+            update.started_at,
+            update.finished_at,
+            update.diff,
+            update.recovery_summary,
+            i64::from(update.quarantined),
+            host,
+        ],
+    )
+    .context("backfill terminal deployment metadata")?;
+    if update.quarantined {
+        apply_host_quarantine(
+            tx,
+            &existing.host,
+            id,
+            update.phase,
+            update.recovery_summary,
+        )?;
+    }
+    Ok(true)
 }
 
 impl Store {
@@ -597,34 +758,59 @@ impl Store {
         Ok(rows)
     }
 
+    /// Fetch a single host record by name.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn get_host(&self, host: &str) -> anyhow::Result<Option<HostRecord>> {
+        let conn = self.lock();
+        let sql = format!("SELECT {SELECT_HOST_COLS} FROM hosts WHERE host = ?1");
+        let rec = conn
+            .query_row(&sql, params![host], row_to_host)
+            .optional()
+            .context("query host by name")?;
+        drop(conn);
+        Ok(rec)
+    }
+
+    /// Return the most recent non-empty forensic snapshot recorded for `host`.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn latest_forensic_snapshot_for_host(&self, host: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT recovery_summary FROM deployments
+                 WHERE host = ?1 AND recovery_summary IS NOT NULL
+                 ORDER BY id DESC LIMIT 20",
+            )
+            .context("prepare latest forensic snapshot query")?;
+        let summaries = stmt
+            .query_map(params![host], |row| row.get::<_, String>(0))
+            .context("query forensic snapshots")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collect forensic snapshots")?;
+        drop(stmt);
+        drop(conn);
+        Ok(summaries.into_iter().find_map(|raw| {
+            serde_json::from_str::<RecoverySummary>(&raw)
+                .ok()
+                .and_then(|s| s.forensic_snapshot)
+                .filter(|s| !s.is_empty())
+        }))
+    }
+
     /// Fetch all known hosts (merged with `allowlisted_hosts`).
     ///
     /// # Errors
     /// Returns an error if the query fails.
     pub fn list_hosts(&self, allowlisted_hosts: &[String]) -> anyhow::Result<Vec<HostRecord>> {
         let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT host, current_system, booted_system, desired_store_path, \
-                 latest_deployment_id, path_kind, last_seen_at FROM hosts ORDER BY host ASC",
-            )
-            .context("prepare list_hosts")?;
+        let sql = format!("SELECT {SELECT_HOST_COLS} FROM hosts ORDER BY host ASC");
+        let mut stmt = conn.prepare(&sql).context("prepare list_hosts")?;
         let mut rows = stmt
-            .query_map([], |row| {
-                let path_raw: String = row.get(5)?;
-                Ok(HostRecord {
-                    host: row.get(0)?,
-                    current_system: row.get(1)?,
-                    booted_system: row.get(2)?,
-                    desired_store_path: row.get(3)?,
-                    latest_deployment_id: opt_i64_to_u64(4, row.get(4)?)?,
-                    path_kind: path_raw.parse::<PathKind>().unwrap_or_else(|err| {
-                        tracing::warn!(raw = %path_raw, error = %err, "invalid path kind in SQLite; defaulting to unknown");
-                        PathKind::Unknown
-                    }),
-                    last_seen_at: row.get(6)?,
-                })
-            })
+            .query_map([], row_to_host)
             .context("query list_hosts")?
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("collect list_hosts")?;
@@ -640,6 +826,8 @@ impl Store {
                     latest_deployment_id: None,
                     path_kind: PathKind::Unknown,
                     last_seen_at: None,
+                    quarantined: false,
+                    quarantine_reason: None,
                 });
             }
         }
@@ -664,6 +852,7 @@ impl Store {
                AND phase IN ('queued', 'waiting_for_peers')
                AND timed_out = 0
                AND superseded = 0
+               AND peer_hold_reason IS NULL
                AND queued_at <= ?1"
         );
         let mut stmt = conn.prepare(&sql).context("prepare timeout candidates")?;
@@ -672,6 +861,66 @@ impl Store {
             .context("query timeout candidates")?
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("collect timeout candidates")?;
+        drop(stmt);
+        drop(conn);
+        Ok(rows)
+    }
+
+    /// List latest deployments stuck in `restoring_state` beyond `restoring_timeout_secs`.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_stale_restoring_candidates(
+        &self,
+        now: i64,
+        restoring_timeout_secs: u64,
+    ) -> anyhow::Result<Vec<DeploymentRecord>> {
+        let cutoff = now.saturating_sub(i64::try_from(restoring_timeout_secs).unwrap_or(i64::MAX));
+        let conn = self.lock();
+        let sql = format!(
+            "SELECT {SELECT_DEPLOY_COLS} FROM deployments
+             WHERE id IN (SELECT latest_deployment_id FROM hosts WHERE latest_deployment_id IS NOT NULL)
+               AND phase = 'restoring_state'
+               AND stale_notified = 0
+               AND superseded = 0
+               AND COALESCE(restoring_started_at, updated_at) <= ?1"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("prepare stale restoring candidates")?;
+        let rows = stmt
+            .query_map(params![cutoff], row_to_deployment)
+            .context("query stale restoring candidates")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collect stale restoring candidates")?;
+        drop(stmt);
+        drop(conn);
+        Ok(rows)
+    }
+
+    /// List the latest `waiting_for_peers` deployment for `host` when non-superseded.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_waiting_self_host_deployments(
+        &self,
+        host: &str,
+    ) -> anyhow::Result<Vec<DeploymentRecord>> {
+        let conn = self.lock();
+        let sql = format!(
+            "SELECT {SELECT_DEPLOY_COLS} FROM deployments
+             WHERE id IN (SELECT latest_deployment_id FROM hosts WHERE host = ?1)
+               AND phase = 'waiting_for_peers'
+               AND superseded = 0"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("prepare waiting self-host query")?;
+        let rows = stmt
+            .query_map(params![host], row_to_deployment)
+            .context("query waiting self-host deployments")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collect waiting self-host deployments")?;
         drop(stmt);
         drop(conn);
         Ok(rows)
@@ -740,33 +989,11 @@ impl Store {
             return Ok(PhaseUpdateOutcome::WrongHost);
         }
         if existing.phase.is_terminal() {
-            if update.phase != existing.phase {
+            if update.phase != existing.phase
+                || !backfill_terminal_phase(&tx, &existing, id, host, update)?
+            {
                 return Ok(PhaseUpdateOutcome::Updated(Box::new(existing)));
             }
-            let can_fill = (existing.previous_path.is_none() && update.previous_path.is_some())
-                || (existing.started_at.is_none() && update.started_at.is_some())
-                || (existing.finished_at.is_none() && update.finished_at.is_some())
-                || (existing.diff.is_none() && update.diff.is_some());
-            if !can_fill {
-                return Ok(PhaseUpdateOutcome::Updated(Box::new(existing)));
-            }
-            tx.execute(
-                "UPDATE deployments SET
-                   previous_path = COALESCE(previous_path, ?2),
-                   started_at = COALESCE(started_at, ?3),
-                   finished_at = COALESCE(finished_at, ?4),
-                   diff = COALESCE(diff, ?5)
-                 WHERE id = ?1 AND host = ?6",
-                params![
-                    id,
-                    update.previous_path,
-                    update.started_at,
-                    update.finished_at,
-                    update.diff,
-                    host,
-                ],
-            )
-            .context("backfill terminal deployment metadata")?;
         } else {
             // Reject non-terminal phase regressions (e.g. delayed `Realising` after `Committing`).
             if let (Some(cur_rank), Some(new_rank)) = (
@@ -784,12 +1011,20 @@ impl Store {
                    finished_at = COALESCE(?5, finished_at),
                    diff = COALESCE(?6, diff),
                    updated_at = ?7,
+                   recovery_summary = COALESCE(?8, recovery_summary),
+                   quarantined = MAX(quarantined, ?9),
+                   restoring_started_at = CASE
+                       WHEN ?2 = 'restoring_state' THEN COALESCE(restoring_started_at, ?7)
+                       ELSE restoring_started_at
+                   END,
+                   stale_notified = CASE WHEN ?2 != 'restoring_state' THEN 0 ELSE stale_notified END,
+                   peer_hold_reason = CASE WHEN ?2 != 'waiting_for_peers' THEN NULL ELSE peer_hold_reason END,
                    resumed_from_timeout = CASE
                        WHEN ?2 != 'queued' AND timed_out = 1 THEN 1
                        ELSE resumed_from_timeout
                    END,
                    timed_out = CASE WHEN ?2 != 'queued' THEN 0 ELSE timed_out END
-                 WHERE id = ?1 AND host = ?8",
+                 WHERE id = ?1 AND host = ?10",
                 params![
                     id,
                     update.phase.as_str(),
@@ -798,18 +1033,28 @@ impl Store {
                     update.finished_at,
                     update.diff,
                     update.now,
+                    update.recovery_summary,
+                    i64::from(update.quarantined),
                     host,
                 ],
             )
             .context("update deployment phase")?;
             if update.phase == DeployPhase::Succeeded {
                 tx.execute(
-                    "UPDATE hosts SET current_system = ?2
+                    "UPDATE hosts SET current_system = ?2, quarantined = 0, quarantine_reason = NULL
                      WHERE host = ?1
                        AND (latest_deployment_id IS NULL OR latest_deployment_id <= ?3)",
                     params![existing.host, existing.store_path, id],
                 )
-                .context("update host current_system on success")?;
+                .context("update host current_system and clear quarantine on success")?;
+            } else if update.quarantined {
+                apply_host_quarantine(
+                    &tx,
+                    &existing.host,
+                    id,
+                    update.phase,
+                    update.recovery_summary,
+                )?;
             }
         }
         let updated = tx
@@ -928,7 +1173,82 @@ impl Store {
         Ok(rows > 0)
     }
 
-    /// Persist a streamed switch log chunk idempotently after verifying host ownership and 4 MiB cap.
+    /// Atomically claim a non-superseded `waiting_for_peers` deployment for dispatch
+    /// by transitioning it to `queued` and clearing any `peer_hold_reason`.
+    ///
+    /// # Errors
+    /// Returns an error if `id` overflows `i64` or the update fails.
+    pub fn claim_waiting_for_dispatch(&self, id: u64, now: i64) -> anyhow::Result<bool> {
+        let id = u64_to_i64(id)?;
+        let conn = self.lock();
+        let rows = conn
+            .execute(
+                "UPDATE deployments
+                 SET phase = 'queued', peer_hold_reason = NULL, updated_at = ?2
+                 WHERE id = ?1 AND phase = 'waiting_for_peers' AND superseded = 0",
+                params![id, now],
+            )
+            .context("claim waiting_for_peers deployment for dispatch")?;
+        drop(conn);
+        Ok(rows > 0)
+    }
+
+    /// Mark a stale `restoring_state` deployment as having notified GitHub.
+    ///
+    /// # Errors
+    /// Returns an error if `id` overflows `i64` or the update fails.
+    pub fn mark_stale_notified(&self, id: u64, now: i64) -> anyhow::Result<bool> {
+        let id = u64_to_i64(id)?;
+        let conn = self.lock();
+        let rows = conn
+            .execute(
+                "UPDATE deployments SET stale_notified = 1, updated_at = ?2
+                 WHERE id = ?1 AND phase = 'restoring_state'",
+                params![id, now],
+            )
+            .context("mark deployment stale_notified")?;
+        drop(conn);
+        Ok(rows > 0)
+    }
+
+    /// Record a persistent peer hold reason on a `waiting_for_peers` deployment.
+    ///
+    /// # Errors
+    /// Returns an error if `id` overflows `i64` or the update fails.
+    pub fn set_peer_hold_reason(&self, id: u64, reason: &str, now: i64) -> anyhow::Result<bool> {
+        let id = u64_to_i64(id)?;
+        let conn = self.lock();
+        let rows = conn
+            .execute(
+                "UPDATE deployments SET peer_hold_reason = ?2, updated_at = ?3
+                 WHERE id = ?1 AND phase = 'waiting_for_peers'",
+                params![id, reason, now],
+            )
+            .context("set peer_hold_reason")?;
+        drop(conn);
+        Ok(rows > 0)
+    }
+
+    /// Clear any persistent peer hold reason on a deployment.
+    ///
+    /// # Errors
+    /// Returns an error if `id` overflows `i64` or the update fails.
+    pub fn clear_peer_hold_reason(&self, id: u64, now: i64) -> anyhow::Result<bool> {
+        let id = u64_to_i64(id)?;
+        let conn = self.lock();
+        let rows = conn
+            .execute(
+                "UPDATE deployments SET peer_hold_reason = NULL, updated_at = ?2
+                 WHERE id = ?1 AND peer_hold_reason IS NOT NULL",
+                params![id, now],
+            )
+            .context("clear peer_hold_reason")?;
+        drop(conn);
+        Ok(rows > 0)
+    }
+
+    /// Persist a streamed switch log chunk idempotently with separate caps for regular logs
+    /// (`4 MiB`) and recovery log replay chunks (`seq >= RECOVERY_LOG_SEQ_BASE`, `128 KiB`).
     ///
     /// # Errors
     /// Returns an error if integers overflow `i64` or SQLite operations fail.
@@ -941,6 +1261,7 @@ impl Store {
     ) -> anyhow::Result<LogAppendOutcome> {
         let dep_id_i64 = u64_to_i64(deployment_id)?;
         let seq_i64 = u64_to_i64(seq)?;
+        let is_recovery_chunk = seq >= RECOVERY_LOG_SEQ_BASE;
         let mut conn = self.lock();
         let tx = conn
             .transaction()
@@ -970,11 +1291,29 @@ impl Store {
         if exists.is_some() {
             return Ok(LogAppendOutcome::Ignored);
         }
-        let existing_bytes = usize::try_from(existing_bytes_i64).unwrap_or(usize::MAX);
-        if existing_bytes > MAX_LOG_BYTES_PER_DEPLOYMENT {
-            return Ok(LogAppendOutcome::Ignored);
-        }
-        let stored_text =
+        let stored_text = if is_recovery_chunk {
+            let base_i64 = u64_to_i64(RECOVERY_LOG_SEQ_BASE)?;
+            let existing_recovery_i64: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0)
+                     FROM deploy_log_chunks
+                     WHERE deployment_id = ?1 AND seq >= ?2",
+                    params![dep_id_i64, base_i64],
+                    |row| row.get(0),
+                )
+                .context("measure existing recovery log bytes")?;
+            let existing_recovery = usize::try_from(existing_recovery_i64).unwrap_or(usize::MAX);
+            if existing_recovery >= MAX_RECOVERY_LOG_TAIL_BYTES {
+                return Ok(LogAppendOutcome::Ignored);
+            }
+            let keep = MAX_RECOVERY_LOG_TAIL_BYTES.saturating_sub(existing_recovery);
+            let end = text.floor_char_boundary(keep.min(text.len()));
+            text[..end].to_owned()
+        } else {
+            let existing_bytes = usize::try_from(existing_bytes_i64).unwrap_or(usize::MAX);
+            if existing_bytes > MAX_LOG_BYTES_PER_DEPLOYMENT {
+                return Ok(LogAppendOutcome::Ignored);
+            }
             if existing_bytes.saturating_add(text.len()) > MAX_LOG_BYTES_PER_DEPLOYMENT {
                 let keep = MAX_LOG_BYTES_PER_DEPLOYMENT.saturating_sub(existing_bytes);
                 let end = text.floor_char_boundary(keep.min(text.len()));
@@ -983,7 +1322,8 @@ impl Store {
                 truncated
             } else {
                 text.to_owned()
-            };
+            }
+        };
         let inserted = tx
             .execute(
                 "INSERT OR IGNORE INTO deploy_log_chunks (deployment_id, seq, text)
@@ -991,7 +1331,7 @@ impl Store {
                 params![dep_id_i64, seq_i64, stored_text, host],
             )
             .context("insert deploy log chunk")?;
-        if inserted > 0 {
+        if inserted > 0 && !is_recovery_chunk {
             let added_bytes = i64::try_from(stored_text.len()).unwrap_or(i64::MAX);
             tx.execute(
                 "UPDATE deployments SET log_bytes = log_bytes + ?2 WHERE id = ?1",
@@ -1009,22 +1349,6 @@ impl Store {
         } else {
             Ok(LogAppendOutcome::Ignored)
         }
-    }
-
-    /// Reset any deployments left in `waiting_for_peers` across a server restart back to `queued`.
-    ///
-    /// # Errors
-    /// Returns an error if the update fails.
-    pub fn reset_interrupted_waiting(&self, now: i64) -> anyhow::Result<usize> {
-        let conn = self.lock();
-        let count = conn
-            .execute(
-                "UPDATE deployments SET phase = 'queued', updated_at = ?1 WHERE phase = 'waiting_for_peers'",
-                params![now],
-            )
-            .context("reset interrupted waiting_for_peers deployments")?;
-        drop(conn);
-        Ok(count)
     }
 
     /// Read switch log chunks strictly after `after_seq` (or all chunks when `None`).

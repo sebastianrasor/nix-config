@@ -1,0 +1,15 @@
+[package]
+name = "deploy-recovery"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Shared state-recovery ABI types, snapshot validation, and atomic JSON helpers for nix-deploy"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
