@@ -131,13 +131,21 @@ fn has_matching_note(existing: &str, cleaned_note: &str) -> bool {
     })
 }
 
-/// Build validated HA `mobile_app` notification actions (max 2 safe actions + 1 learn button).
+/// Whether a dispatched alert notification includes the `Normal (Learn)` feedback button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LearnButton {
+    Include,
+    Omit,
+}
+
+/// Build validated HA `mobile_app` notification actions (max 2 safe actions plus optional learn button).
 #[must_use]
 pub fn build_notification_actions(
     verdict: &Tier2Verdict,
     valid_entities: Option<&BTreeSet<String>>,
     now: DateTime<Utc>,
     ttl: Duration,
+    learn_button: LearnButton,
 ) -> Vec<NotificationAction> {
     let mut actions = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -173,12 +181,14 @@ pub fn build_notification_actions(
         });
     }
 
-    let safe_fp = sanitize_token_segment(&verdict.fingerprint, 80);
-    if !safe_fp.is_empty() {
-        actions.push(NotificationAction {
-            action: format!("HAMON_LEARN|{safe_fp}"),
-            title: "Normal (Learn)".to_owned(),
-        });
+    if learn_button == LearnButton::Include {
+        let safe_fp = sanitize_token_segment(&verdict.fingerprint, 80);
+        if !safe_fp.is_empty() {
+            actions.push(NotificationAction {
+                action: format!("HAMON_LEARN|{safe_fp}"),
+                title: "Normal (Learn)".to_owned(),
+            });
+        }
     }
     actions
 }
@@ -646,6 +656,7 @@ impl AlertManager {
         verdict: &Tier2Verdict,
         now: DateTime<Utc>,
         valid_entities: Option<&BTreeSet<String>>,
+        learn_button: LearnButton,
     ) -> Result<bool, AlertError> {
         if !verdict.suggested_baseline_note.is_empty() {
             let mgr = self.clone();
@@ -678,8 +689,13 @@ impl AlertManager {
             );
             return Ok(false);
         };
-        let actions =
-            build_notification_actions(verdict, valid_entities, now, self.inner.options.action_ttl);
+        let actions = build_notification_actions(
+            verdict,
+            valid_entities,
+            now,
+            self.inner.options.action_ttl,
+            learn_button,
+        );
         let push_summary = build_push_summary(&verdict.summary, &verdict.message);
         let payload = WebhookPayload {
             fingerprint: &verdict.fingerprint,
@@ -716,12 +732,14 @@ impl AlertManager {
         let store = self.inner.store.clone();
         let fp = verdict.fingerprint.clone();
         tokio::task::spawn_blocking(move || {
-            store.upsert_active_alert(
-                &fp,
-                &record,
-                (!safe_fp.is_empty()).then_some(safe_fp.as_str()),
-                (!learned_note.is_empty()).then_some(learned_note.as_str()),
-            )
+            let (pending_fp, pending_note) = match learn_button {
+                LearnButton::Include => (
+                    (!safe_fp.is_empty()).then_some(safe_fp.as_str()),
+                    (!learned_note.is_empty()).then_some(learned_note.as_str()),
+                ),
+                LearnButton::Omit => (None, None),
+            };
+            store.upsert_active_alert(&fp, &record, pending_fp, pending_note)
         })
         .await
         .map_err(|err| AlertError::Io(std::io::Error::other(err)))??;

@@ -18,7 +18,7 @@ use ha_monitor::rules::WatchRules;
 use ha_monitor::state::{EntitiesEvent, EntityState, ShadowState};
 use ha_monitor::storage::MonitorStore;
 use ha_monitor::tier1::{Tier1Action, Tier1Error, Tier1Evaluator, Tier1Verdict};
-use ha_monitor::tier2::{Tier2Error, Tier2Runner, Tier2Verdict};
+use ha_monitor::tier2::{ProposedAction, Tier2Error, Tier2Runner, Tier2Verdict};
 use ha_monitor::watch_tracker::WatchTracker;
 use ha_monitor::ws_client::SyncPhase;
 use ha_monitor::{Severity, build_http_client};
@@ -28,6 +28,8 @@ use tempfile::tempdir;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 use url::Url;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const fn ts(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).unwrap()
@@ -509,6 +511,104 @@ async fn run_audit_uses_compact_journal_summary() {
     let journal_raw = alerts.read_recent_journal(10);
     assert!(journal_raw.contains("\"source\":\"deep_audit\""));
     assert!(journal_raw.contains("\"fingerprint\":\"audit_clean\""));
+}
+
+#[tokio::test]
+async fn run_audit_with_omits_learn_button_and_keeps_safe_actions() {
+    struct ActionableAuditTier2(Tier2Verdict);
+
+    impl Tier2Runner for ActionableAuditTier2 {
+        fn investigate_escalation(
+            &self,
+            _events: &[SemanticEvent],
+            _context_summary: &str,
+            _tier1_verdict: &Tier1Verdict,
+            _recent_episodes: &[String],
+        ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+            std::future::poll_fn(|_| unreachable!())
+        }
+
+        fn run_deep_audit(
+            &self,
+            _journal_excerpt: &str,
+            _active_alerts: &[String],
+            _live_context: Option<&LiveAuditContext>,
+        ) -> impl std::future::Future<Output = Result<Tier2Verdict, Tier2Error>> + Send {
+            std::future::ready(Ok(self.0.clone()))
+        }
+
+        fn run_baseline_review(
+            &self,
+            _baseline_text: &str,
+            _suggested_notes: &[String],
+            _conversation_id: Option<&str>,
+            _model: &str,
+        ) -> impl std::future::Future<Output = Result<(String, String), Tier2Error>> + Send
+        {
+            std::future::poll_fn(|_| unreachable!())
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/webhook/audit"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    std::fs::create_dir_all(cfg.notify_webhook_url_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg.notify_webhook_url_file,
+        format!("{}/api/webhook/audit\n", server.uri()),
+    )
+    .unwrap();
+
+    let store = MonitorStore::open(cfg.db_file()).unwrap();
+    let alerts = AlertManager::from_config(&cfg, store, build_http_client().unwrap());
+    let live = LiveAuditContext {
+        ws_connected: true,
+        entity_count: 1,
+        context_summary: "Household: sebastian=home".to_owned(),
+        active_clearances: vec![],
+        valid_entities: std::collections::BTreeSet::from(["cover.garage_door".to_owned()]),
+    };
+    let stub = ActionableAuditTier2(Tier2Verdict {
+        alert: true,
+        severity: Severity::Warning,
+        fingerprint: "deep_audit_2026_12_29".to_owned(),
+        title: "Daily Deep Audit".to_owned(),
+        summary: "Garage open; two minor issues found.".to_owned(),
+        message: "1. Garage door left open.\n2. Sensor flatline.".to_owned(),
+        evidence: vec!["cover.garage_door=open".to_owned()],
+        suggested_baseline_note: "Review garage door threshold.".to_owned(),
+        proposed_actions: vec![ProposedAction {
+            title: "Close Garage".to_owned(),
+            service: "cover.close_cover".to_owned(),
+            entity_id: "cover.garage_door".to_owned(),
+        }],
+        raw_status: "SUCCESS".to_owned(),
+        conversation_id: String::new(),
+    });
+
+    run_audit_with(&cfg, &stub, &alerts, Some(&live))
+        .await
+        .unwrap();
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let payload: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let actions = payload["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    let action_id = actions[0]["action"].as_str().unwrap();
+    assert!(action_id.starts_with("HAMON|cover.close_cover|cover.garage_door|"));
+    assert_eq!(actions[0]["title"], json!("Close Garage"));
+    assert!(!actions.iter().any(|a| {
+        a["action"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("HAMON_LEARN|"))
+            || a["title"] == json!("Normal (Learn)")
+    }));
 }
 
 #[tokio::test]

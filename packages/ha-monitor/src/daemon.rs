@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
-use crate::alerts::{AlertError, AlertManager};
+use crate::alerts::{AlertError, AlertManager, LearnButton};
 use crate::clearance::{BenignClearanceTracker, is_never_suppress_domain};
 use crate::coalescer::EpisodeCoalescer;
 use crate::config::{ConfigError, MonitorConfig};
@@ -1430,7 +1430,7 @@ where
 
         let notified = match self
             .alerts
-            .dispatch(&t2, done_ts, Some(&valid_entities))
+            .dispatch(&t2, done_ts, Some(&valid_entities), LearnButton::Include)
             .await
         {
             Ok(sent) => sent,
@@ -1866,7 +1866,9 @@ pub async fn run_audit_with<T2: Tier2Runner>(
     // When live entity state is unavailable, pass an empty allowlist so unvalidated actions are skipped.
     let empty_entities = BTreeSet::new();
     let valid_entities = live_context.map_or(&empty_entities, |ctx| &ctx.valid_entities);
-    let notified = alerts.dispatch(&verdict, now, Some(valid_entities)).await?;
+    let notified = alerts
+        .dispatch(&verdict, now, Some(valid_entities), LearnButton::Omit)
+        .await?;
     let saved_transcript = archive_benign_transcript(config, &verdict).await;
     let a = alerts.clone();
     let verdict_for_log = verdict.clone();

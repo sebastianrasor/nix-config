@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use ha_monitor::alerts::{AlertManager, AlertOptions, AlertPaths, build_notification_actions};
+use ha_monitor::alerts::{
+    AlertManager, AlertOptions, AlertPaths, LearnButton, build_notification_actions,
+};
 use ha_monitor::clearance::BenignClearanceTracker;
 use ha_monitor::filter::{EventKind, SemanticEvent};
 use ha_monitor::journal::{
@@ -133,9 +135,17 @@ async fn cooldown_escalation_and_baseline_note_dedup() {
         "Closet 1 hits 88F during backups",
         vec![],
     );
-    assert!(mgr.dispatch(&warn, ts(1000), None).await.unwrap());
+    assert!(
+        mgr.dispatch(&warn, ts(1000), None, LearnButton::Include)
+            .await
+            .unwrap()
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
-    assert!(!mgr.dispatch(&warn, ts(1500), None).await.unwrap());
+    assert!(
+        !mgr.dispatch(&warn, ts(1500), None, LearnButton::Include)
+            .await
+            .unwrap()
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
     let crit = make_verdict(
@@ -147,9 +157,17 @@ async fn cooldown_escalation_and_baseline_note_dedup() {
         "Closet 1 hits 88F during backups",
         vec![],
     );
-    assert!(mgr.dispatch(&crit, ts(1600), None).await.unwrap());
+    assert!(
+        mgr.dispatch(&crit, ts(1600), None, LearnButton::Include)
+            .await
+            .unwrap()
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
-    assert!(mgr.dispatch(&crit, ts(6000), None).await.unwrap());
+    assert!(
+        mgr.dispatch(&crit, ts(6000), None, LearnButton::Include)
+            .await
+            .unwrap()
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
 
     let notes = fs::read_to_string(root.join("notes.md")).unwrap();
@@ -230,7 +248,7 @@ async fn dynamic_actions_validation_and_learn_baseline() {
         .map(str::to_owned)
         .collect();
     assert!(
-        mgr.dispatch(&verdict, ts(1000), Some(&valid))
+        mgr.dispatch(&verdict, ts(1000), Some(&valid), LearnButton::Include)
             .await
             .unwrap()
     );
@@ -289,7 +307,11 @@ async fn apply_learned_baseline_preserves_pending_note_on_write_failure() {
         "Preserve me if baseline write fails.",
         vec![],
     );
-    assert!(mgr.dispatch(&verdict, ts(1000), None).await.unwrap());
+    assert!(
+        mgr.dispatch(&verdict, ts(1000), None, LearnButton::Include)
+            .await
+            .unwrap()
+    );
     assert!(mgr.apply_learned_baseline("unwritable_fp").is_none());
     assert_eq!(
         store
@@ -315,10 +337,112 @@ fn build_notification_actions_caps_at_two_proposed() {
             action("Light 3", "light.turn_off", "light.three"),
         ],
     );
-    let actions = build_notification_actions(&verdict, None, ts(500), Duration::from_mins(10));
+    let actions = build_notification_actions(
+        &verdict,
+        None,
+        ts(500),
+        Duration::from_mins(10),
+        LearnButton::Include,
+    );
     assert_eq!(actions.len(), 3);
     assert!(actions[0].action.ends_with("|1100"));
     assert_eq!(actions[2].action, "HAMON_LEARN|many_lights");
+}
+
+#[test]
+fn build_notification_actions_omits_learn_button_when_requested() {
+    let verdict = make_verdict(
+        Severity::Warning,
+        "audit_findings",
+        "Deep Audit",
+        "Multiple findings.",
+        vec![],
+        "",
+        vec![
+            action("Light 1", "light.turn_off", "light.one"),
+            action("Light 2", "light.turn_off", "light.two"),
+            action("Light 3", "light.turn_off", "light.three"),
+        ],
+    );
+    let actions = build_notification_actions(
+        &verdict,
+        None,
+        ts(500),
+        Duration::from_mins(10),
+        LearnButton::Omit,
+    );
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].action, "HAMON|light.turn_off|light.one|1100");
+    assert_eq!(actions[1].action, "HAMON|light.turn_off|light.two|1100");
+
+    let no_actions = make_verdict(
+        Severity::Info,
+        "audit_digest",
+        "Deep Audit",
+        "Multiple recommendations.",
+        vec![],
+        "",
+        vec![],
+    );
+    assert_eq!(
+        build_notification_actions(
+            &no_actions,
+            None,
+            ts(500),
+            Duration::from_mins(10),
+            LearnButton::Omit,
+        ),
+        [] as [ha_monitor::alerts::NotificationAction; 0]
+    );
+}
+
+#[tokio::test]
+async fn dispatch_omit_learn_button_omits_action_and_keeps_cooldown() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let (server, webhook) = mock_webhook(root).await;
+    let mgr = make_mgr(
+        MonitorStore::open(root.join("ha-monitor.db")).unwrap(),
+        root,
+        webhook,
+        None,
+        AlertOptions {
+            cooldown: Duration::from_hours(1),
+            ..AlertOptions::default()
+        },
+    );
+    let verdict = make_verdict(
+        Severity::Warning,
+        "audit_multi",
+        "Deep Audit",
+        "1. Finding one.\n2. Finding two.",
+        vec![],
+        "Should still record suggested note for review.",
+        vec![action(
+            "Close Garage",
+            "cover.close_cover",
+            "cover.garage_door",
+        )],
+    );
+    assert!(
+        mgr.dispatch(&verdict, ts(1000), None, LearnButton::Omit)
+            .await
+            .unwrap()
+    );
+    let reqs = server.received_requests().await.unwrap();
+    let payload: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let actions = payload["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        actions[0]["action"],
+        json!("HAMON|cover.close_cover|cover.garage_door|2800")
+    );
+    assert_eq!(mgr.active_fingerprints(ts(1100)), vec!["audit_multi"]);
+    assert!(
+        !mgr.dispatch(&verdict, ts(1200), None, LearnButton::Omit)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -383,7 +507,11 @@ async fn dispatch_sends_plain_text_push_summary_and_full_markdown_message() {
     );
     explicit.summary =
         "  - **Mini fridge** `0W` (18.6h)\n\n  - Vacuum stalled in resumable/pause  ".to_owned();
-    assert!(mgr.dispatch(&explicit, ts(1000), None).await.unwrap());
+    assert!(
+        mgr.dispatch(&explicit, ts(1000), None, LearnButton::Include)
+            .await
+            .unwrap()
+    );
 
     let fallback = make_verdict(
         Severity::Warning,
@@ -394,7 +522,11 @@ async fn dispatch_sends_plain_text_push_summary_and_full_markdown_message() {
         "",
         vec![],
     );
-    assert!(mgr.dispatch(&fallback, ts(1010), None).await.unwrap());
+    assert!(
+        mgr.dispatch(&fallback, ts(1010), None, LearnButton::Include)
+            .await
+            .unwrap()
+    );
 
     let reqs = server.received_requests().await.unwrap();
     assert_eq!(reqs.len(), 2);
@@ -655,7 +787,7 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
     );
     assert!(
         audit_mgr
-            .dispatch(&audit_verdict, ts(1000), None)
+            .dispatch(&audit_verdict, ts(1000), None, LearnButton::Omit)
             .await
             .unwrap()
     );
@@ -679,7 +811,7 @@ async fn cross_process_wal_store_shares_state_without_clobbering() {
     );
     assert!(
         daemon_mgr
-            .dispatch(&other_verdict, ts(1200), None)
+            .dispatch(&other_verdict, ts(1200), None, LearnButton::Include)
             .await
             .unwrap()
     );
@@ -814,7 +946,10 @@ async fn webhook_error_redacts_secret_url_and_non_2xx_returns_false() {
         AlertOptions::default(),
     );
     let verdict = make_verdict(Severity::Warning, "fp_secret", "T", "M", vec![], "", vec![]);
-    let err = mgr.dispatch(&verdict, ts(1000), None).await.unwrap_err();
+    let err = mgr
+        .dispatch(&verdict, ts(1000), None, LearnButton::Include)
+        .await
+        .unwrap_err();
     assert!(!err.to_string().contains(secret));
     assert!(!format!("{err:?}").contains(secret));
 
@@ -838,7 +973,12 @@ async fn webhook_error_redacts_secret_url_and_non_2xx_returns_false() {
         None,
         AlertOptions::default(),
     );
-    assert!(!fail_mgr.dispatch(&verdict, ts(1000), None).await.unwrap());
+    assert!(
+        !fail_mgr
+            .dispatch(&verdict, ts(1000), None, LearnButton::Include)
+            .await
+            .unwrap()
+    );
     assert_eq!(fail_mgr.active_fingerprints(ts(1000)), [] as [String; 0]);
 
     // Missing webhook URL file returns Ok(false).
