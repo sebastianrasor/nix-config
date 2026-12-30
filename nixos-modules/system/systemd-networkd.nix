@@ -20,6 +20,12 @@ in
   config = lib.mkIf cfg.enable {
     systemd.network = {
       enable = true;
+      # Preserve foreign policy routing rules and routes installed by tailscaled
+      # (routing table 52) across systemd-networkd reloads and restarts.
+      config.networkConfig = {
+        ManageForeignRoutes = false;
+        ManageForeignRoutingPolicyRules = false;
+      };
       networks =
         let
           sharedConfig = {

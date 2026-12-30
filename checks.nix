@@ -695,6 +695,16 @@ let
         carbonCfg.services.nginx.virtualHosts."hydra.ts.rasor.us".listen or [ ]
       ));
     assert carbonCfg.services.headscale.settings.derp.server.stun_listen_addr == "127.0.0.1:3478";
+    assert !carbonCfg.systemd.network.config.networkConfig.ManageForeignRoutes;
+    assert !carbonCfg.systemd.network.config.networkConfig.ManageForeignRoutingPolicyRules;
+    assert !nepheleCfg.systemd.network.config.networkConfig.ManageForeignRoutingPolicyRules;
+    assert carbonCfg.systemd.network.networks."50-tailscale".linkConfig.Unmanaged;
+    assert nepheleCfg.systemd.network.networks."50-tailscale".linkConfig.Unmanaged;
+    assert
+      carbonCfg.systemd.services ? tailscaled-policy-rules
+      && nepheleCfg.systemd.services ? tailscaled-policy-rules;
+    assert !(self.nixosConfigurations.dahlia.config.systemd.services ? tailscaled-policy-rules);
+    assert lib.hasInfix "--resolve" carbonCfg.systemd.services.headscale.preStart;
     pkgs.runCommand "check-iroh-ingress-eval" { } ''
       for domain in ${lib.escapeShellArgs publicDomains}; do
         grep -qF "$domain" ${edgeConfig}
