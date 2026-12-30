@@ -39,6 +39,10 @@ let
     ++ lib.optionals config.services.openssh.enable [ "sshd.service" ]
     ++ lib.optionals config.services.postgresql.enable [ "postgresql.service" ]
     ++ lib.optionals config.sebastianrasor.headscale.enable [ "headscale.service" ]
+    ++ lib.optionals (config.sebastianrasor.sozu.enable or false) (
+      [ "sozu.service" ]
+      ++ lib.optionals (config.systemd.services ? tailscale-stun) [ "tailscale-stun.service" ]
+    )
     ++ lib.optionals config.sebastianrasor.systemd-networkd.enable [ "systemd-networkd.service" ]
     ++ lib.optionals config.sebastianrasor.networkmanager.enable [ "NetworkManager.service" ];
 

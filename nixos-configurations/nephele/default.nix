@@ -17,6 +17,7 @@ _:
       peerHoldScope = "fleet-shared";
     };
     persistence.enable = true;
+    sozu.enable = true;
     sshd.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIISaqWRMez2mFczqhMmiYe0KzNeENKsqEQw/AsOC+Ay+";
     systemd-networkd.interfacesRequiredForOnline."enp1s0" = "routable";
     tailscale.exitNode = true;

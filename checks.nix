@@ -476,14 +476,6 @@ let
                   type = lib.types.str;
                   default = "fd00::2/64";
                 };
-                domains = lib.mkOption {
-                  type = lib.types.listOf lib.types.str;
-                  default = [ ];
-                };
-                forwardPorts = lib.mkOption {
-                  type = lib.types.listOf lib.types.anything;
-                  default = [ ];
-                };
               };
             };
             options.sops = {
@@ -638,6 +630,91 @@ let
     pkgs.runCommand "check-esphome-eval" { } ''
       touch "$out"
     '';
+  sozuEvalTest =
+    let
+      carbonCfg = self.nixosConfigurations.carbon.config;
+      nepheleCfg = self.nixosConfigurations.nephele.config;
+      sakuraCfg = self.nixosConfigurations.sakura.config;
+      publicDomains = [
+        "www.sebastianrasor.com"
+        "sebastianrasor.com"
+        "tranquil.rasor.us"
+        "headscale.rasor.us"
+        "authentik.rasor.us"
+        "immich.rasor.us"
+        "hydra-webhook.rasor.us"
+      ];
+      publicVhosts = publicDomains ++ [ "_" ];
+      hasListenEntry =
+        vhost: addr: port: proxyProtocol:
+        lib.any (
+          entry:
+          entry.addr == addr
+          && entry.port == port
+          && entry.ssl == true
+          && (entry.proxyProtocol or false) == proxyProtocol
+        ) (vhost.listen or [ ]);
+      sozuConfig = nepheleCfg.environment.etc."sozu/config.toml".source;
+      nginxConfig = carbonCfg.environment.etc."nginx/nginx.conf".source;
+      nepheleHostnames = lib.concatLists (builtins.attrValues nepheleCfg.networking.hosts);
+    in
+    assert nepheleCfg.sebastianrasor.sozu.enable == true;
+    assert !nepheleCfg.networking.nat.enable;
+    assert !(nepheleCfg.networking.hosts ? "10.100.0.2");
+    assert !(nepheleCfg.networking.hosts ? "fd00::2");
+    assert !(lib.any (d: lib.elem d nepheleHostnames) publicDomains);
+    assert
+      lib.elem 80 nepheleCfg.networking.firewall.allowedTCPPorts
+      && lib.elem 443 nepheleCfg.networking.firewall.allowedTCPPorts;
+    assert
+      lib.elem 3478 nepheleCfg.networking.firewall.allowedUDPPorts
+      && lib.elem 51820 nepheleCfg.networking.firewall.allowedUDPPorts;
+    assert !(lib.elem 8010 nepheleCfg.networking.firewall.allowedTCPPorts);
+    assert nepheleCfg.systemd.services ? sozu && nepheleCfg.systemd.services ? tailscale-stun;
+    assert lib.elem "sozu.service" nepheleCfg.sebastianrasor.deploy.rollback.criticalUnits;
+    assert lib.elem "tailscale-stun.service" nepheleCfg.sebastianrasor.deploy.rollback.criticalUnits;
+    assert
+      lib.elem "tcp_bbr" nepheleCfg.boot.kernelModules
+      && nepheleCfg.boot.kernel.sysctl."net.ipv4.tcp_congestion_control" == "bbr";
+    assert
+      lib.elem "tcp_bbr" carbonCfg.boot.kernelModules
+      && carbonCfg.boot.kernel.sysctl."net.ipv4.tcp_congestion_control" == "bbr";
+    assert
+      (lib.head carbonCfg.systemd.network.netdevs."50-wg0".wireguardPeers).AllowedIPs == [
+        "10.100.0.1/32"
+        "fd00::1/128"
+      ];
+    assert (carbonCfg.systemd.network.networks."50-wg0".routingPolicyRules or [ ]) == [ ];
+    assert lib.hasInfix "set_real_ip_from 10.100.0.1;" carbonCfg.services.nginx.commonHttpConfig;
+    assert lib.hasInfix "set_real_ip_from fd00::1;" carbonCfg.services.nginx.commonHttpConfig;
+    assert lib.hasInfix "real_ip_header proxy_protocol;" carbonCfg.services.nginx.commonHttpConfig;
+    assert lib.all (
+      name:
+      let
+        vhost = carbonCfg.services.nginx.virtualHosts.${name};
+      in
+      hasListenEntry vhost "10.100.0.2" 4443 true
+      && hasListenEntry vhost "[fd00::2]" 4443 true
+      && hasListenEntry vhost "0.0.0.0" 443 false
+    ) publicVhosts;
+    assert
+      !(lib.any (entry: (entry.port or null) == 4443) (
+        carbonCfg.services.nginx.virtualHosts."hydra.ts.rasor.us".listen or [ ]
+      ));
+    assert carbonCfg.services.headscale.settings.derp.server.stun_listen_addr == "127.0.0.1:3478";
+    assert !(lib.elem "tcp_bbr" sakuraCfg.boot.kernelModules);
+    pkgs.runCommand "check-sozu-eval" { } ''
+      for domain in ${lib.escapeShellArgs publicDomains}; do
+        grep -qF "$domain" ${sozuConfig}
+      done
+      grep -qF 'send_proxy = true' ${sozuConfig}
+      grep -qF '10.100.0.2:4443' ${sozuConfig}
+      grep -qF '[fd00::2]:4443' ${sozuConfig}
+      grep -qF 'silent_close' ${sozuConfig}
+      ! grep -qF '.ts.rasor.us' ${sozuConfig}
+      test -e ${nginxConfig}
+      touch "$out"
+    '';
   workaroundsTrackedTest =
     let
       permanentOverlays = [
@@ -672,6 +749,7 @@ packages
   antigravity-sandbox-eval = antigravitySandboxEvalTest;
   deploy-iroh-eval = deployEvalTest;
   esphome-eval = esphomeEvalTest;
+  sozu-eval = sozuEvalTest;
   workarounds-tracked = workaroundsTrackedTest;
 }
 // {

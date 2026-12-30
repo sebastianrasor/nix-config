@@ -40,7 +40,7 @@ in
             hostname = "tranquil.${constants.domain}";
             port = 3002;
             # Required for loopback hairpin fetches to authentik.${constants.domain} (OIDC discovery)
-            # and ${constants.domain} (did:web), which wireguard.domains maps to 127.0.0.1/::1.
+            # and ${constants.domain} (did:web), which reverse-proxy maps to 127.0.0.1/::1.
             # Systemd IPAddressDeny cannot filter loopback by port without also breaking nginx -> :3002.
             allow_private_fetch = true;
             invite_code_required = true;
