@@ -162,7 +162,13 @@ async fn serve_edge_session(
             res = conn.accept_bi() => match res {
                 Ok(pair) => pair,
                 Err(err) => {
-                    tracing::info!(error = %err, "edge QUIC session closed");
+                    let stats = conn.stats();
+                    tracing::info!(
+                        error = %err,
+                        sent_packets = stats.sent_packets,
+                        lost_packets = stats.lost_packets,
+                        "edge QUIC session closed"
+                    );
                     return;
                 }
             }

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Parser)]
 #[command(
     name = "iroh-ingress",
-    about = "Unified SNI-routing edge and origin ingress proxy over Iroh multipath QUIC (BBRv3)"
+    about = "Unified SNI-routing edge and origin ingress proxy over Iroh multipath QUIC (BBR)"
 )]
 struct Cli {
     #[command(subcommand)]

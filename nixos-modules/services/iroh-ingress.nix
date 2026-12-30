@@ -115,6 +115,7 @@ let
     RestrictAddressFamilies = [
       "AF_INET"
       "AF_INET6"
+      "AF_NETLINK"
       "AF_UNIX"
     ];
     RestrictNamespaces = true;
@@ -255,7 +256,10 @@ in
 
       boot = {
         kernelModules = [ "tcp_bbr" ];
-        kernel.sysctl."net.ipv4.tcp_congestion_control" = "bbr";
+        kernel.sysctl = {
+          "net.core.default_qdisc" = "fq";
+          "net.ipv4.tcp_congestion_control" = "bbr";
+        };
       };
 
       environment.etc."iroh-ingress/edge.json".source = checkedEdgeConfig;

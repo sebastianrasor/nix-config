@@ -674,7 +674,12 @@ let
     assert lib.elem "iroh-ingress.service" carbonCfg.sebastianrasor.deploy.rollback.criticalUnits;
     assert
       lib.elem "tcp_bbr" nepheleCfg.boot.kernelModules
+      && nepheleCfg.boot.kernel.sysctl."net.core.default_qdisc" == "fq"
       && nepheleCfg.boot.kernel.sysctl."net.ipv4.tcp_congestion_control" == "bbr";
+    assert
+      lib.elem "AF_NETLINK" nepheleCfg.systemd.services.iroh-ingress.serviceConfig.RestrictAddressFamilies
+      && lib.elem "AF_NETLINK" carbonCfg.systemd.services.iroh-ingress.serviceConfig.RestrictAddressFamilies;
+    assert carbonCfg.services.postgresql.settings.max_connections >= 300;
     assert !(lib.elem "tcp_bbr" sakuraCfg.boot.kernelModules);
     assert lib.hasInfix "set_real_ip_from 127.0.0.1;" carbonCfg.services.nginx.commonHttpConfig;
     assert lib.hasInfix "set_real_ip_from ::1;" carbonCfg.services.nginx.commonHttpConfig;

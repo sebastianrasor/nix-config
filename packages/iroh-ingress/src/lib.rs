@@ -1,5 +1,6 @@
 //! Unified SNI-routing edge and origin ingress proxy over Iroh multipath QUIC.
 
+pub mod bbr;
 pub mod config;
 pub mod edge;
 pub mod http_redirect;

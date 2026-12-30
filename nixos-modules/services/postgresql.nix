@@ -19,7 +19,10 @@ in
 
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
-      services.postgresql.enable = true;
+      services.postgresql = {
+        enable = true;
+        settings.max_connections = lib.mkDefault 300;
+      };
 
       sebastianrasor.persistence.directories = [ config.services.postgresql.dataDir ];
     })

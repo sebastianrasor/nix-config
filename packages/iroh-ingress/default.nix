@@ -52,7 +52,7 @@ craneLib.buildPackage (
     };
 
     meta = {
-      description = "Unified SNI-routing edge and origin ingress proxy over Iroh multipath QUIC (BBRv3)";
+      description = "Unified SNI-routing edge and origin ingress proxy over Iroh multipath QUIC (BBR)";
       mainProgram = "iroh-ingress";
       platforms = [ "x86_64-linux" ];
     };

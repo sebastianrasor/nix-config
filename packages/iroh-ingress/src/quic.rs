@@ -1,4 +1,4 @@
-//! Iroh multipath QUIC (`BBRv3`) endpoint and dual-stack TCP listener builders.
+//! Iroh multipath QUIC (`BBR`) endpoint and dual-stack TCP listener builders.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
@@ -8,11 +8,11 @@ use anyhow::Context;
 use iroh::Endpoint;
 use iroh::endpoint::{BindOpts, QuicTransportConfig, VarInt, presets};
 use iroh_base::SecretKey;
-use noq_proto::congestion::Bbr3Config;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
 use crate::ALPN;
+use crate::bbr::BbrConfig;
 
 const MAX_CONCURRENT_BIDI_STREAMS: u32 = 2048;
 const STREAM_RECEIVE_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
@@ -21,7 +21,7 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_BACKLOG: i32 = 1024;
 
-/// Build a multipath QUIC transport config using `BBRv3` instead of loss-based CUBIC.
+/// Build a multipath QUIC transport config using `BBRv1` instead of loss-based CUBIC or `BBRv3`.
 ///
 /// # Errors
 /// Returns an error if the idle timeout exceeds QUIC's `VarInt` representation.
@@ -30,7 +30,7 @@ pub fn build_transport_config() -> anyhow::Result<QuicTransportConfig> {
         .try_into()
         .context("convert idle timeout to QUIC IdleTimeout")?;
     Ok(QuicTransportConfig::builder()
-        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        .congestion_controller_factory(Arc::new(BbrConfig::default()))
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))

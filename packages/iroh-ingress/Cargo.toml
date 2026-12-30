@@ -3,7 +3,7 @@ name = "iroh-ingress"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Unified SNI-routing edge and origin ingress proxy over Iroh multipath QUIC (BBRv3)"
+description = "Unified SNI-routing edge and origin ingress proxy over Iroh multipath QUIC (BBR)"
 
 [lints.rust]
 unsafe_code = "forbid"
