@@ -705,6 +705,8 @@ let
       && nepheleCfg.systemd.services ? tailscaled-policy-rules;
     assert !(self.nixosConfigurations.dahlia.config.systemd.services ? tailscaled-policy-rules);
     assert lib.hasInfix "--resolve" carbonCfg.systemd.services.headscale.preStart;
+    assert (carbonCfg.systemd.services.headscale.environment.GODEBUG or "") == "netdns=go";
+    assert lib.elem "headscale.service" carbonCfg.systemd.services.tailscaled-policy-rules.after;
     pkgs.runCommand "check-iroh-ingress-eval" { } ''
       for domain in ${lib.escapeShellArgs publicDomains}; do
         grep -qF "$domain" ${edgeConfig}

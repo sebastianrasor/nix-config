@@ -44,19 +44,25 @@ in
         "authentik.service"
         "nginx.service"
       ];
+      # Bypass cgo/nss-resolve so Go resolves local /etc/hosts entries (such as
+      # authentik.<domain>) directly via files,dns without stalling on
+      # systemd-resolved during networkd/tailscaled transitions.
+      environment.GODEBUG = "netdns=go";
       preStart = lib.mkIf config.sebastianrasor.secrets.enable ''
         url=${lib.escapeShellArg "${oidcIssuer}.well-known/openid-configuration"}
-        resolve=${lib.escapeShellArg "authentik.${constants.domain}:443:127.0.0.1"}
-        deadline=$((SECONDS + 30))
+        resolve=${lib.escapeShellArg "authentik.${constants.domain}:443:127.0.0.1,::1"}
+        deadline=$((SECONDS + 60))
         while ((SECONDS < deadline)); do
-          if ${lib.getExe pkgs.curl} --silent --fail --max-time 2 --resolve "$resolve" --output /dev/null "$url"; then
+          if ${lib.getExe pkgs.curl} --silent --fail --connect-timeout 2 --max-time 5 --resolve "$resolve" --output /dev/null "$url"; then
             exit 0
           fi
           ${lib.getExe' pkgs.coreutils "sleep"} 1
         done
-        if ! ${lib.getExe pkgs.curl} --silent --show-error --fail --max-time 2 --resolve "$resolve" --output /dev/null "$url"; then
-          echo "Warning: Headscale OIDC discovery endpoint not ready after 30s; continuing to headscale serve: $url" >&2
+        if ${lib.getExe pkgs.curl} --silent --show-error --fail --connect-timeout 2 --max-time 5 --resolve "$resolve" --output /dev/null "$url"; then
+          exit 0
         fi
+        echo "Timed out waiting for Headscale OIDC discovery endpoint: $url" >&2
+        exit 1
       '';
       serviceConfig.TimeoutStartSec = lib.mkIf config.sebastianrasor.secrets.enable "90s";
     };
