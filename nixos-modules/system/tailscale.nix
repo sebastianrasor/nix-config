@@ -62,7 +62,10 @@ in
         "tailscaled.service"
         "headscale.service"
       ];
-      wantedBy = [ "multi-user.target" ];
+      wantedBy = [
+        "multi-user.target"
+        "systemd-networkd.service"
+      ];
       serviceConfig = {
         Type = "oneshot";
       };

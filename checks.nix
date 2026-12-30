@@ -707,6 +707,9 @@ let
     assert lib.hasInfix "--resolve" carbonCfg.systemd.services.headscale.preStart;
     assert (carbonCfg.systemd.services.headscale.environment.GODEBUG or "") == "netdns=go";
     assert lib.elem "headscale.service" carbonCfg.systemd.services.tailscaled-policy-rules.after;
+    assert !carbonCfg.services.headscale.settings.oidc.only_start_if_oidc_is_available;
+    assert lib.elem "systemd-networkd.service"
+      carbonCfg.systemd.services.tailscaled-policy-rules.wantedBy;
     pkgs.runCommand "check-iroh-ingress-eval" { } ''
       for domain in ${lib.escapeShellArgs publicDomains}; do
         grep -qF "$domain" ${edgeConfig}

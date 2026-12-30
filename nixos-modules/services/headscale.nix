@@ -51,18 +51,16 @@ in
       preStart = lib.mkIf config.sebastianrasor.secrets.enable ''
         url=${lib.escapeShellArg "${oidcIssuer}.well-known/openid-configuration"}
         resolve=${lib.escapeShellArg "authentik.${constants.domain}:443:127.0.0.1,::1"}
-        deadline=$((SECONDS + 60))
+        deadline=$((SECONDS + 15))
         while ((SECONDS < deadline)); do
-          if ${lib.getExe pkgs.curl} --silent --fail --connect-timeout 2 --max-time 5 --resolve "$resolve" --output /dev/null "$url"; then
+          if ${lib.getExe pkgs.curl} --silent --fail --connect-timeout 2 --max-time 4 --resolve "$resolve" --output /dev/null "$url"; then
             exit 0
           fi
           ${lib.getExe' pkgs.coreutils "sleep"} 1
         done
-        if ${lib.getExe pkgs.curl} --silent --show-error --fail --connect-timeout 2 --max-time 5 --resolve "$resolve" --output /dev/null "$url"; then
-          exit 0
+        if ! diag=$(${lib.getExe pkgs.curl} --silent --show-error --fail --connect-timeout 2 --max-time 4 --write-out 'http_code=%{http_code} remote_ip=%{remote_ip} ssl_verify=%{ssl_verify_result}' --resolve "$resolve" --output /dev/null "$url" 2>&1); then
+          echo "Warning: Headscale OIDC discovery endpoint not ready after 15s ($diag); continuing with only_start_if_oidc_is_available=false: $url" >&2
         fi
-        echo "Timed out waiting for Headscale OIDC discovery endpoint: $url" >&2
-        exit 1
       '';
       serviceConfig.TimeoutStartSec = lib.mkIf config.sebastianrasor.secrets.enable "90s";
     };
@@ -74,6 +72,10 @@ in
           issuer = oidcIssuer;
           client_id = "t5tdQYkn2zReh1DCHhTwMNiZnSIq5nvLMjsT13nQ";
           client_secret_path = config.sops.secrets."oidc/clientSecrets/headscale".path;
+          # Existing tailnet nodes authenticate via Noise keys; do not crash the
+          # control plane / embedded DERP relay (or trigger a carbon rollback) if
+          # Authentik OIDC discovery is transiently unavailable during switch/boot.
+          only_start_if_oidc_is_available = false;
         };
         derp.urls = [ ];
         derp.server = {
