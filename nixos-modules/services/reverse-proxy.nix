@@ -8,8 +8,6 @@ let
   cfg = config.sebastianrasor.reverse-proxy;
   acmeEnabled = config.sebastianrasor.acme.enable;
   acmeBaseDomain = config.sebastianrasor.acme.baseDomainName;
-  localWgIp = lib.head (lib.splitString "/" config.sebastianrasor.wireguard.address);
-  localWgIp6 = "[${lib.head (lib.splitString "/" config.sebastianrasor.wireguard.ipv6Address)}]";
 
   publicDomains = lib.pipe cfg.proxies [
     builtins.attrValues
@@ -82,6 +80,12 @@ in
 
     openFirewall = lib.mkEnableOption "opening firewall ports for the reverse proxy";
 
+    proxyProtocolPort = lib.mkOption {
+      type = lib.types.port;
+      default = 4443;
+      description = "Loopback-only TLS listen port expecting PROXY protocol v2 from iroh-ingress.";
+    };
+
     proxies = lib.mkOption {
       type = lib.types.attrsOf (
         lib.types.coercedTo lib.types.str (target: { inherit target; }) proxySubmodule
@@ -91,28 +95,47 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = config.sebastianrasor.wireguard.enable;
-        message = "sebastianrasor.reverse-proxy requires sebastianrasor.wireguard.enable = true.";
-      }
-    ];
-
     services.nginx = {
       enable = true;
       proxyResolveWhileRunning = true;
       recommendedProxySettings = true;
       recommendedTlsSettings = true;
       resolver.addresses = [ "127.0.0.53:53" ];
+      commonHttpConfig = lib.mkIf hasPublicProxies ''
+        set_real_ip_from 127.0.0.1;
+        set_real_ip_from ::1;
+        real_ip_header proxy_protocol;
+      '';
       virtualHosts = {
         "_" = {
           default = true;
           rejectSSL = true;
-          listenAddresses =
-            config.services.nginx.defaultListenAddresses
+          listen =
+            lib.concatMap (addr: [
+              {
+                inherit addr;
+                port = config.services.nginx.defaultHTTPListenPort;
+                ssl = false;
+              }
+              {
+                inherit addr;
+                port = config.services.nginx.defaultSSLListenPort;
+                ssl = true;
+              }
+            ]) config.services.nginx.defaultListenAddresses
             ++ lib.optionals hasPublicProxies [
-              localWgIp
-              localWgIp6
+              {
+                addr = "127.0.0.1";
+                port = cfg.proxyProtocolPort;
+                ssl = true;
+                proxyProtocol = true;
+              }
+              {
+                addr = "[::1]";
+                port = cfg.proxyProtocolPort;
+                ssl = true;
+                proxyProtocol = true;
+              }
             ];
           locations."/".return = "444";
         };
@@ -125,11 +148,35 @@ in
             lib.mkForce (if proxyUsesWildcard proxy then cfg.baseDomainName else acmeBaseDomain)
           );
           serverAliases = proxy.aliases;
-          listenAddresses = lib.mkIf proxy.public (
-            config.services.nginx.defaultListenAddresses
-            ++ [
-              localWgIp
-              localWgIp6
+          listen = lib.mkIf proxy.public (
+            lib.concatMap (
+              addr:
+              [
+                {
+                  inherit addr;
+                  port = config.services.nginx.defaultHTTPListenPort;
+                  ssl = false;
+                }
+              ]
+              ++ lib.optional acmeEnabled {
+                inherit addr;
+                port = config.services.nginx.defaultSSLListenPort;
+                ssl = true;
+              }
+            ) config.services.nginx.defaultListenAddresses
+            ++ lib.optionals acmeEnabled [
+              {
+                addr = "127.0.0.1";
+                port = cfg.proxyProtocolPort;
+                ssl = true;
+                proxyProtocol = true;
+              }
+              {
+                addr = "[::1]";
+                port = cfg.proxyProtocolPort;
+                ssl = true;
+                proxyProtocol = true;
+              }
             ]
           );
           locations = lib.mkIf (proxy.target != null) {
@@ -151,32 +198,22 @@ in
       ) cfg.proxies;
     };
 
-    networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [
-      80
-      443
-    ];
-
-    sebastianrasor = {
-      acme = {
-        inherit (config.services.nginx) group;
-        extraDomainNames = publicCertDomains;
-        extraCerts = lib.mkIf hasWildcardProxies {
-          ${cfg.baseDomainName}.domain = "*.${cfg.baseDomainName}";
-        };
+    networking = {
+      firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [
+        80
+        443
+      ];
+      hosts = lib.mkIf hasPublicProxies {
+        "127.0.0.1" = publicDomains;
+        "::1" = publicDomains;
       };
+    };
 
-      wireguard = lib.mkIf hasPublicProxies {
-        domains = publicDomains;
-        forwardPorts = [
-          {
-            port = 80;
-            proto = "tcp";
-          }
-          {
-            port = 443;
-            proto = "tcp";
-          }
-        ];
+    sebastianrasor.acme = {
+      inherit (config.services.nginx) group;
+      extraDomainNames = publicCertDomains;
+      extraCerts = lib.mkIf hasWildcardProxies {
+        ${cfg.baseDomainName}.domain = "*.${cfg.baseDomainName}";
       };
     };
   };

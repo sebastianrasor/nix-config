@@ -11,7 +11,6 @@
 let
   cfg = config.sebastianrasor.headscale;
   oidcIssuer = "https://authentik.${constants.domain}/application/o/headscale/";
-  localWgIp = lib.head (lib.splitString "/" config.sebastianrasor.wireguard.address);
   carbonProxyDomains = lib.pipe config.sebastianrasor.reverse-proxy.proxies [
     builtins.attrValues
     (lib.concatMap (p: [ p.domain ] ++ p.aliases))
@@ -37,13 +36,6 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = config.sebastianrasor.wireguard.enable;
-        message = "sebastianrasor.headscale requires sebastianrasor.wireguard.enable = true.";
-      }
-    ];
-
     sops.secrets."oidc/clientSecrets/headscale" = lib.mkIf config.sebastianrasor.secrets.enable {
       owner = config.systemd.services.headscale.serviceConfig.User;
     };
@@ -82,7 +74,10 @@ in
         derp.server = {
           enabled = true;
           verify_clients = true;
-          stun_listen_addr = "${localWgIp}:3478";
+          # Headscale requires stun_listen_addr when derp.server.enabled is true and
+          # uses its port to advertise STUNPort = 3478 on headscale.rasor.us; public
+          # UDP/3478 STUN is answered at the edge on nephele by tailscale-stun.
+          stun_listen_addr = "127.0.0.1:3478";
           region_id = 999;
           region_code = "headscale";
           region_name = "Headscale Embedded DERP";
@@ -127,13 +122,6 @@ in
         proxyBuffering = false;
         timeout = "600s";
       };
-
-      wireguard.forwardPorts = [
-        {
-          port = 3478;
-          proto = "udp";
-        }
-      ];
     };
 
     systemd.tmpfiles.rules = [

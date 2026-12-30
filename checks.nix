@@ -40,9 +40,12 @@ let
                 laptop.enable = lib.mkEnableOption "laptop";
                 systemd-networkd.enable = lib.mkEnableOption "systemd-networkd";
                 networkmanager.enable = lib.mkEnableOption "networkmanager";
-                wireguard.listenPort = lib.mkOption {
-                  type = lib.types.nullOr lib.types.port;
-                  default = null;
+                iroh-ingress = {
+                  edge = {
+                    enable = lib.mkEnableOption "iroh-ingress edge";
+                    stunEnable = lib.mkEnableOption "tailscale stun";
+                  };
+                  origin.enable = lib.mkEnableOption "iroh-ingress origin";
                 };
                 reverse-proxy = {
                   baseDomainName = lib.mkOption {
@@ -211,7 +214,7 @@ let
           vps = mkCli {
             hostName = "vps";
             extraConfig = {
-              sebastianrasor.wireguard.listenPort = 51820;
+              sebastianrasor.iroh-ingress.edge.enable = true;
               sebastianrasor.deploy.peerHoldScope = "fleet-shared";
             };
           };
@@ -466,25 +469,6 @@ let
                 type = lib.types.listOf lib.types.anything;
                 default = [ ];
               };
-              wireguard = {
-                enable = lib.mkEnableOption "wireguard";
-                address = lib.mkOption {
-                  type = lib.types.str;
-                  default = "10.100.0.2/24";
-                };
-                ipv6Address = lib.mkOption {
-                  type = lib.types.str;
-                  default = "fd00::2/64";
-                };
-                domains = lib.mkOption {
-                  type = lib.types.listOf lib.types.str;
-                  default = [ ];
-                };
-                forwardPorts = lib.mkOption {
-                  type = lib.types.listOf lib.types.anything;
-                  default = [ ];
-                };
-              };
             };
             options.sops = {
               secrets = lib.mkOption {
@@ -582,7 +566,6 @@ let
               };
               sebastianrasor = {
                 secrets.enable = true;
-                wireguard.enable = true;
                 acme.enable = true;
                 reverse-proxy = {
                   enable = true;
@@ -638,6 +621,91 @@ let
     pkgs.runCommand "check-esphome-eval" { } ''
       touch "$out"
     '';
+  irohIngressEvalTest =
+    let
+      carbonCfg = self.nixosConfigurations.carbon.config;
+      nepheleCfg = self.nixosConfigurations.nephele.config;
+      sakuraCfg = self.nixosConfigurations.sakura.config;
+      publicDomains = [
+        "www.sebastianrasor.com"
+        "sebastianrasor.com"
+        "tranquil.rasor.us"
+        "headscale.rasor.us"
+        "authentik.rasor.us"
+        "immich.rasor.us"
+        "hydra-webhook.rasor.us"
+      ];
+      publicVhosts = publicDomains ++ [ "_" ];
+      hasListenEntry =
+        vhost: addr: port: proxyProtocol:
+        lib.any (
+          entry:
+          entry.addr == addr
+          && entry.port == port
+          && entry.ssl == true
+          && (entry.proxyProtocol or false) == proxyProtocol
+        ) (vhost.listen or [ ]);
+      edgeConfig = nepheleCfg.environment.etc."iroh-ingress/edge.json".source;
+      originConfig = carbonCfg.environment.etc."iroh-ingress/origin.json".source;
+      nginxConfig = carbonCfg.environment.etc."nginx/nginx.conf".source;
+      nepheleHostnames = lib.concatLists (builtins.attrValues nepheleCfg.networking.hosts);
+    in
+    assert nepheleCfg.sebastianrasor.iroh-ingress.edge.enable == true;
+    assert !nepheleCfg.sebastianrasor.iroh-ingress.origin.enable;
+    assert carbonCfg.sebastianrasor.iroh-ingress.origin.enable == true;
+    assert !carbonCfg.sebastianrasor.iroh-ingress.edge.enable;
+    assert !sakuraCfg.sebastianrasor.iroh-ingress.edge.enable;
+    assert !sakuraCfg.sebastianrasor.iroh-ingress.origin.enable;
+    assert !(nepheleCfg.systemd.network.netdevs ? "50-wg0");
+    assert !(carbonCfg.systemd.network.netdevs ? "50-wg0");
+    assert !nepheleCfg.networking.nat.enable;
+    assert !(lib.any (d: lib.elem d nepheleHostnames) publicDomains);
+    assert
+      lib.elem 80 nepheleCfg.networking.firewall.allowedTCPPorts
+      && lib.elem 443 nepheleCfg.networking.firewall.allowedTCPPorts;
+    assert
+      lib.elem 3478 nepheleCfg.networking.firewall.allowedUDPPorts
+      && lib.elem 51820 nepheleCfg.networking.firewall.allowedUDPPorts;
+    assert !(lib.elem 8010 nepheleCfg.networking.firewall.allowedTCPPorts);
+    assert nepheleCfg.systemd.services ? iroh-ingress && nepheleCfg.systemd.services ? tailscale-stun;
+    assert carbonCfg.systemd.services ? iroh-ingress;
+    assert lib.elem "iroh-ingress.service" nepheleCfg.sebastianrasor.deploy.rollback.criticalUnits;
+    assert lib.elem "tailscale-stun.service" nepheleCfg.sebastianrasor.deploy.rollback.criticalUnits;
+    assert lib.elem "iroh-ingress.service" carbonCfg.sebastianrasor.deploy.rollback.criticalUnits;
+    assert
+      lib.elem "tcp_bbr" nepheleCfg.boot.kernelModules
+      && nepheleCfg.boot.kernel.sysctl."net.ipv4.tcp_congestion_control" == "bbr";
+    assert !(lib.elem "tcp_bbr" sakuraCfg.boot.kernelModules);
+    assert lib.hasInfix "set_real_ip_from 127.0.0.1;" carbonCfg.services.nginx.commonHttpConfig;
+    assert lib.hasInfix "set_real_ip_from ::1;" carbonCfg.services.nginx.commonHttpConfig;
+    assert lib.hasInfix "real_ip_header proxy_protocol;" carbonCfg.services.nginx.commonHttpConfig;
+    assert lib.all (d: lib.elem d carbonCfg.networking.hosts."127.0.0.1") publicDomains;
+    assert lib.all (d: lib.elem d carbonCfg.networking.hosts."::1") publicDomains;
+    assert lib.all (
+      name:
+      let
+        vhost = carbonCfg.services.nginx.virtualHosts.${name};
+      in
+      hasListenEntry vhost "127.0.0.1" 4443 true
+      && hasListenEntry vhost "[::1]" 4443 true
+      && hasListenEntry vhost "0.0.0.0" 443 false
+    ) publicVhosts;
+    assert
+      !(lib.any (entry: (entry.port or null) == 4443) (
+        carbonCfg.services.nginx.virtualHosts."hydra.ts.rasor.us".listen or [ ]
+      ));
+    assert carbonCfg.services.headscale.settings.derp.server.stun_listen_addr == "127.0.0.1:3478";
+    pkgs.runCommand "check-iroh-ingress-eval" { } ''
+      for domain in ${lib.escapeShellArgs publicDomains}; do
+        grep -qF "$domain" ${edgeConfig}
+      done
+      grep -qF '"quic_port": 51820' ${edgeConfig}
+      ! grep -qF '.ts.rasor.us' ${edgeConfig}
+      grep -qF 'nephele.rasor.us:51820' ${originConfig}
+      grep -qF '127.0.0.1:4443' ${originConfig}
+      test -e ${nginxConfig}
+      touch "$out"
+    '';
   workaroundsTrackedTest =
     let
       permanentOverlays = [
@@ -672,6 +740,7 @@ packages
   antigravity-sandbox-eval = antigravitySandboxEvalTest;
   deploy-iroh-eval = deployEvalTest;
   esphome-eval = esphomeEvalTest;
+  iroh-ingress-eval = irohIngressEvalTest;
   workarounds-tracked = workaroundsTrackedTest;
 }
 // {

@@ -39,6 +39,14 @@ let
     ++ lib.optionals config.services.openssh.enable [ "sshd.service" ]
     ++ lib.optionals config.services.postgresql.enable [ "postgresql.service" ]
     ++ lib.optionals config.sebastianrasor.headscale.enable [ "headscale.service" ]
+    ++ lib.optionals (
+      (config.sebastianrasor.iroh-ingress.edge.enable or false)
+      || (config.sebastianrasor.iroh-ingress.origin.enable or false)
+    ) [ "iroh-ingress.service" ]
+    ++ lib.optionals (
+      (config.sebastianrasor.iroh-ingress.edge.enable or false)
+      && (config.sebastianrasor.iroh-ingress.edge.stunEnable or false)
+    ) [ "tailscale-stun.service" ]
     ++ lib.optionals config.sebastianrasor.systemd-networkd.enable [ "systemd-networkd.service" ]
     ++ lib.optionals config.sebastianrasor.networkmanager.enable [ "NetworkManager.service" ];
 
@@ -89,7 +97,8 @@ in
 
       mdns.enable = lib.mkOption {
         type = lib.types.bool;
-        default = config.sebastianrasor.wireguard.listenPort == null;
+        default =
+          !(config.sebastianrasor.iroh-ingress.edge.enable or false) && cfg.peerHoldScope != "fleet-shared";
         description = "Enable local LAN mDNS discovery for Iroh (opens UDP 5353).";
       };
     };
