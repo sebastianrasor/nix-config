@@ -42,6 +42,13 @@ let
 
   haMonitorDir = "/var/lib/antigravity/home/ha-monitor";
   haMonitorWorkspace = "${haMonitorDir}/workspace";
+  googleCloudSdk = pkgs.google-cloud-sdk.withExtraComponents (
+    with pkgs.google-cloud-sdk.components;
+    [
+      alpha
+      beta
+    ]
+  );
   haMonitorReadonlyTools = [
     "ha_get_skill_guide"
     "ha_eval_template"
@@ -707,7 +714,7 @@ let
           + lib.optionalString (cfg.observability.hydraUrl != null) "`hydra-pr-status`, "
         else
           ""
-      }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-clean-all`, `sccache`, `dix`, `nix-config-dix-diff`, `agy-conversation-annotation`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
+      }`rustc`, `cargo`, `clippy`, `rustfmt`, `mold`, `cargo-nextest`, `cargo-clean-all`, `sccache`, `dix`, `nix-config-dix-diff`, `agy-conversation-annotation`, `nixfmt`, `statix`, `deadnix`, `nix-diff`, `nvd`, `nix-eval-jobs`, `gcloud`, `bq`, `gsutil`, `fd`, `rg`, `jq`, `yq`, `shellcheck`, `shfmt`, `python3`, `sqlite`, `curl`, `file`, `lsof`, `binutils`.
       - **Customization ownership:** `~/.gemini/config/hooks.json`,${
         lib.optionalString (cfg.mcpServers != { }) " `~/.gemini/config/mcp_config.json`,"
       } `~/.gemini/config/rules/{fish-shell.md,home-assistant.md,nix-config.md,rust-guidelines.md${lib.optionalString cfg.githubApp.enable ",github-pr-workflow.md"}${lib.optionalString hasObservability ",deploy-and-hydra-logs.md"}}`, `~/.gemini/config/skills/{rust-guidelines,nix-config-update}`, `~/.gemini/config/plugins/{egm,jj-sensei,rust-guidelines-guard}`, `~/.local/share/rust-docs`, `~/.config/agy-ws/includes.json`, `~/.cargo/config.toml`, and this `AGENTS.md` are Nix-store symlinks declared in `nix-config` (`nixos-modules/services/antigravity-sandbox.nix` and `packages/antigravity-customizations/`) — modify them via a `nix-config` PR, not in place. `~/.gemini/antigravity-cli/settings.json` has its mandatory keys reconciled declaratively on boot and daemon start; ${
@@ -1783,6 +1790,7 @@ in
               "e /var/lib/antigravity/home/.gemini/antigravity-cli/brain/*/scratch - - - 7d"
               "d /var/lib/antigravity/home/.config 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.config/agy-ws 0755 antigravity antigravity -"
+              "d /var/lib/antigravity/home/.config/gcloud 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.config/jj 0755 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini 0700 antigravity antigravity -"
               "d /var/lib/antigravity/home/.gemini/antigravity-cli 0700 antigravity antigravity -"
@@ -1963,6 +1971,7 @@ in
                 file
                 gcc
                 git
+                googleCloudSdk
                 jq
                 jujutsu
                 lsof

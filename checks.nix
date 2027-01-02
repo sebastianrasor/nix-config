@@ -420,6 +420,10 @@ let
     assert hasRulePrefix "L+ /var/lib/antigravity/home/ha-monitor/workspace/AGENTS.md";
     assert hasRulePrefix "L+ /var/lib/antigravity/home/.cargo/config.toml";
     assert hasRulePrefix "L+ /var/lib/antigravity/home/.config/agy-ws/includes.json";
+    assert hasRulePrefix "d /var/lib/antigravity/home/.config/gcloud 0700";
+    assert lib.any (
+      pkg: lib.hasPrefix "google-cloud-sdk-" (pkg.name or "")
+    ) guestCfg.environment.systemPackages;
     assert hasRulePrefix "r /var/lib/antigravity/home/workspace/.agents/rules/sandbox-environment.md";
     assert hasRulePrefix
       "r /var/lib/antigravity/home/.config/systemd/user/antigravity-cli-daemon.service";
