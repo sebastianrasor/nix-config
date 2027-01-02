@@ -9,7 +9,7 @@
 - `WORKAROUNDS.md`: Persistent tracker of temporary upstream workarounds. Add an entry whenever introducing a temporary workaround (with an `assert` or `--replace-fail` guard where practical); proactively test and remove entries once resolved upstream.
 
 ## Flake Inputs & Pins
-- Rolling inputs: `nixpkgs` (`nixos-unstable`), `authentik-nix`, `crane`, `disko`, `hjem`, `impermanence`, `microvm` (follows `nixpkgs`), `sops-nix`.
+- Rolling inputs: `nixpkgs` (`nixos-unstable`), `crane`, `disko`, `hjem`, `impermanence`, `microvm` (follows `nixpkgs`), `sops-nix`.
 - Intentionally pinned inputs (do not change input URLs without user approval): `nixos-hardware` (`pull/1994/head`), `lanzaboote` (`v1.2.0`).
 
 ## Hydra CI (`ci/hydra:required`)

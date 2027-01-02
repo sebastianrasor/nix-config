@@ -391,7 +391,6 @@ let
     assert carbonHealth.unas_host == "10.0.0.103";
     assert lib.elem "redis-immich.service" carbonUnitNames;
     assert carbonImmichUnit != null && carbonImmichUnit.soak_secs == 30;
-    assert lib.elem "authentik-migrate.service" carbonUnitNames;
     assert lib.elem "pocket-id.service" carbonUnitNames;
     assert lib.elem "pocket-id-provision.service" carbonUnitNames;
     assert lib.elem "redis-paperless.service" carbonUnitNames;
@@ -639,7 +638,6 @@ let
         "sebastianrasor.com"
         "tranquil.rasor.us"
         "headscale.rasor.us"
-        "authentik.rasor.us"
         "id.rasor.app"
         "immich.rasor.us"
         "hydra-webhook.rasor.us"
@@ -757,6 +755,7 @@ let
     assert carbonCfg.services.homebox.secrets ? HBOX_AUTH_API_KEY_PEPPER;
     assert carbonCfg.services.homebox.secrets ? HBOX_OIDC_CLIENT_SECRET;
     assert lib.hasInfix "<provider pocket-id>" carbonCfg.services.hydra.extraConfig;
+    assert !(lib.hasInfix "<provider authentik>" carbonCfg.services.hydra.extraConfig);
     assert lib.hasInfix "require_nbf = 0" carbonCfg.services.hydra.extraConfig;
     assert
       carbonCfg.services.paperless.settings.PAPERLESS_LOGOUT_REDIRECT_URL

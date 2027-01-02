@@ -83,7 +83,7 @@ After **all** Hydra checks on the PR are green:
    nix-config-dix-diff <PR#> --split-dir "$tmpdir" --sync-comments
    nix-config-dix-diff <PR#> --mode notable
    ```
-2. Check upstream changelogs / release notes (inspecting `/nix/store` docs where present, plus `search_web` or `gh api` release notes) for every updated flake input and every notably bumped stateful, auth, or core service surfaced by `--mode notable` (e.g., `authentik`, `immich`, `jellyfin`, `paperless`, `vaultwarden`, `headscale`, `postgresql`, `redis`/`valkey`, `llama-cpp`, `radicale`, `homebox`, `tranquil-pds`, `actual`, `age-plugin-tpm`, `pam_u2f`, `pam_rssh`, `btrfs-progs`, `linux`, `lanzaboote`, `jujutsu`, `nix`, `tailscale`, `cosmic-*`, `antigravity-cli`, `v86`).
+2. Check upstream changelogs / release notes (inspecting `/nix/store` docs where present, plus `search_web` or `gh api` release notes) for every updated flake input and every notably bumped stateful, auth, or core service surfaced by `--mode notable` (e.g., `pocket-id`, `immich`, `jellyfin`, `paperless`, `vaultwarden`, `headscale`, `postgresql`, `redis`/`valkey`, `llama-cpp`, `radicale`, `homebox`, `tranquil-pds`, `actual`, `age-plugin-tpm`, `pam_u2f`, `pam_rssh`, `btrfs-progs`, `linux`, `lanzaboote`, `jujutsu`, `nix`, `tailscale`, `cosmic-*`, `antigravity-cli`, `v86`).
 3. If an upstream changelog reveals:
    - A **safe autonomous config fix** (e.g., a newly required option with an unambiguous value): apply it, re-verify locally, amend `@`, push, wait for Hydra green again, and re-run `nix-config-dix-diff <PR#> --split-dir "$tmpdir" --sync-comments`.
    - A **manual migration or breaking change requiring human input**: warn clearly on the PR, do **not** archive the conversation, title it `"nix-config update (YYYY-MM-DD) — needs input"`, and return `status: "needs_human_input"`, `archived: false`.
@@ -91,7 +91,7 @@ After **all** Hydra checks on the PR are green:
 4. Update the PR body via `gh pr edit <PR#> --body-file ...` with:
    - Flake input and package dependency summary
    - Issues resolved and workarounds added/removed (`WORKAROUNDS.md`)
-   - `### Upstream Changelog Notes` (include a compact **Stateful & Auth Service Bumps** bullet listing any bumped stateful/auth/boot components — `authentik`, `immich`, `jellyfin`, `paperless`, `vaultwarden`, `headscale`, `postgresql`, `redis`/`valkey`, `radicale`, `homebox`, `tranquil-pds`, `actual`, `age-plugin-tpm`, `pam_u2f`, `pam_rssh`, `lanzaboote` — and whether their changelogs mention schema, on-disk format, or auth changes)
+   - `### Upstream Changelog Notes` (include a compact **Stateful & Auth Service Bumps** bullet listing any bumped stateful/auth/boot components — `pocket-id`, `immich`, `jellyfin`, `paperless`, `vaultwarden`, `headscale`, `postgresql`, `redis`/`valkey`, `radicale`, `homebox`, `tranquil-pds`, `actual`, `age-plugin-tpm`, `pam_u2f`, `pam_rssh`, `lanzaboote` — and whether their changelogs mention schema, on-disk format, or auth changes)
    - `### Closure Diffs (dix)` (contents of `"$tmpdir/body.md"`)
    - Local and Hydra verification summary
 5. Overflow diff comments (`"$tmpdir"/comment-*.md`) are already synced idempotently by `--sync-comments` in Step 5.1 using HTML markers (`<!-- nix-config-dix-diff:comment-N -->`); confirm the sync summary stderr line reported no errors.

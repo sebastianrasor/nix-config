@@ -61,7 +61,6 @@
 
     # TODO(sebastianrasor): Go back to main when this PR is merged
     nixos-hardware.url = "github:NixOS/nixos-hardware/pull/1994/head";
-    authentik-nix.url = "github:nix-community/authentik-nix";
     crane.url = "github:ipetkov/crane";
     disko.url = "github:nix-community/disko";
     hjem.url = "github:feel-co/hjem";

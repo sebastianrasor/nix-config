@@ -59,7 +59,6 @@
       stateVolumeSize = 65536;
       vcpu = 4;
     };
-    authentik.enable = true;
     cheaters-swear-jar.enable = true;
     deploy = {
       iroh = {

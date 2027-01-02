@@ -260,22 +260,6 @@ in
           Include ${config.sops.templates."hydra/secrets.conf".path}
           local_auth_enabled = 0
           <oidc>
-            <provider authentik>
-              display_name = "Authentik"
-              discovery_url = "https://authentik.${constants.domain}/application/o/hydra/.well-known/openid-configuration"
-              client_id = "9HU3wP6aMT3naM6vLC4WuSJSUaOstPTUoIpD1ppq"
-              client_secret_file = "${config.sops.secrets."oidc/clientSecrets/hydra".path}"
-              extra_scopes = "groups"
-              role_claim = "groups"
-              <role_mapping>
-                hydra-admins = admin
-                hydra-admins = bump-to-front
-                hydra-admins = cancel-build
-                hydra-admins = create-projects
-                hydra-admins = eval-jobset
-                hydra-admins = restart-jobs
-              </role_mapping>
-            </provider>
             <provider pocket-id>
               display_name = "Pocket ID"
               discovery_url = "https://${constants.authDomain}/.well-known/openid-configuration"
@@ -390,7 +374,6 @@ in
           requires = [ "hydra-init.service" ];
         };
         hydra-server.after = [
-          "authentik.service"
           "pocket-id.service"
           "nginx.service"
         ];
