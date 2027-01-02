@@ -392,6 +392,8 @@ let
     assert lib.elem "redis-immich.service" carbonUnitNames;
     assert carbonImmichUnit != null && carbonImmichUnit.soak_secs == 30;
     assert lib.elem "authentik-migrate.service" carbonUnitNames;
+    assert lib.elem "pocket-id.service" carbonUnitNames;
+    assert lib.elem "pocket-id-provision.service" carbonUnitNames;
     assert lib.elem "redis-paperless.service" carbonUnitNames;
     assert carbonPaperlessUnit != null && carbonPaperlessUnit.soak_secs == 30;
     assert !(lib.elem "hydra-auto-merge.service" carbonUnitNames);
@@ -402,6 +404,8 @@ let
     assert lib.elem "x-systemd.automount" carbonCfg.fileSystems."/srv/immich/backups".options;
     assert lib.elem "noauto" carbonCfg.fileSystems."/srv/immich/upload".options;
     assert lib.elem "x-systemd.automount" carbonCfg.fileSystems."/srv/immich/upload".options;
+    assert lib.elem "noauto" carbonCfg.fileSystems."/media/pocket-id".options;
+    assert lib.elem "x-systemd.automount" carbonCfg.fileSystems."/media/pocket-id".options;
     pkgs.runCommand "check-deploy-iroh-eval" { } ''
       touch "$out"
     '';
@@ -636,6 +640,7 @@ let
         "tranquil.rasor.us"
         "headscale.rasor.us"
         "authentik.rasor.us"
+        "id.rasor.app"
         "immich.rasor.us"
         "hydra-webhook.rasor.us"
       ];
@@ -730,6 +735,70 @@ let
       test -e ${nginxConfig}
       touch "$out"
     '';
+  pocketIdEvalTest =
+    let
+      carbonCfg = self.nixosConfigurations.carbon.config;
+      nginxConfig = carbonCfg.environment.etc."nginx/nginx.conf".source;
+    in
+    assert lib.elem "id.rasor.app" carbonCfg.sebastianrasor.acme.extraDomainNames;
+    assert carbonCfg.services.pocket-id.credentials.STATIC_API_KEY == "/run/pocket-id-apikey/key";
+    assert carbonCfg.systemd.services.pocket-id-provision.serviceConfig.IPAddressDeny == "any";
+    assert carbonCfg.systemd.services.pocket-id-provision.serviceConfig.IPAddressAllow == "localhost";
+    assert carbonCfg.systemd.services.pocket-id-provision.serviceConfig.MemoryDenyWriteExecute == true;
+    pkgs.runCommand "check-pocket-id-eval"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+      }
+      ''
+        python3 - "${nginxConfig}" <<'PY'
+        import sys
+
+        text = open(sys.argv[1], "r", encoding="utf-8").read()
+        blocks = []
+        i = 0
+        while True:
+            idx = text.find("server {", i)
+            if idx == -1:
+                break
+            depth = 0
+            for j in range(idx, len(text)):
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        blocks.append(text[idx : j + 1])
+                        i = j + 1
+                        break
+            else:
+                raise AssertionError("unterminated server block in nginx.conf")
+
+        matches = [
+            b
+            for b in blocks
+            if "server_name id.rasor.app;" in b and "return 301 https://$host$request_uri;" not in b
+        ]
+        assert len(matches) == 1, f"expected 1 id.rasor.app TLS server block, got {len(matches)}"
+        server_block = matches[0]
+        loc_idx = server_block.find("location / {")
+        assert loc_idx != -1, "missing location / block in id.rasor.app server block"
+        depth = 0
+        loc_block = None
+        for j in range(loc_idx, len(server_block)):
+            if server_block[j] == "{":
+                depth += 1
+            elif server_block[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    loc_block = server_block[loc_idx : j + 1]
+                    break
+        assert loc_block is not None, "unterminated location / block"
+        assert 'proxy_set_header X-API-Key "";' in loc_block, (
+            f'missing X-API-Key strip inside location /:\n{loc_block}'
+        )
+        PY
+        touch "$out"
+      '';
   workaroundsTrackedTest =
     let
       permanentOverlays = [
@@ -765,6 +834,7 @@ packages
   deploy-iroh-eval = deployEvalTest;
   esphome-eval = esphomeEvalTest;
   iroh-ingress-eval = irohIngressEvalTest;
+  pocket-id-eval = pocketIdEvalTest;
   workarounds-tracked = workaroundsTrackedTest;
 }
 // {

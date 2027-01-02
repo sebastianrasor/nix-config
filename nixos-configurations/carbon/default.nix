@@ -95,6 +95,58 @@
     pam.u2f.enable = true;
     paperless.enable = true;
     persistence.enable = true;
+    pocket-id = {
+      enable = true;
+      users.sebastian = {
+        id = "8b3c4d9e-5a12-4f6b-9c01-2d3e4f5a6b7c";
+        username = "sebastian";
+        email = "print@${constants.domain}";
+        emailVerified = true;
+        firstName = "Sebastian";
+        lastName = "Rasor";
+        isAdmin = true;
+      };
+      groups.hydra-admins = {
+        friendlyName = "Hydra Admins";
+        members = [ "sebastian" ];
+      };
+      clients = {
+        headscale = {
+          name = "Headscale";
+          callbackURLs = [ "https://headscale.${constants.domain}/oidc/callback" ];
+          secretFile = config.sops.secrets."oidc/clientSecrets/headscale".path;
+        };
+        hydra = {
+          name = "Hydra";
+          callbackURLs = [ "https://hydra.ts.${constants.domain}/oidc-callback/pocket-id" ];
+          logoutCallbackURLs = [ "https://hydra.ts.${constants.domain}/" ];
+          launchURL = "https://hydra.ts.${constants.domain}";
+          secretFile = config.sops.secrets."oidc/clientSecrets/hydra".path;
+        };
+        paperless = {
+          name = "Paperless-ngx";
+          callbackURLs = [
+            "https://paperless.ts.${constants.domain}/accounts/oidc/pocket-id/login/callback/"
+          ];
+          logoutCallbackURLs = [ "https://paperless.ts.${constants.domain}/" ];
+          launchURL = "https://paperless.ts.${constants.domain}";
+          pkceEnabled = true;
+          secretFile = config.sops.secrets."oidc/clientSecrets/paperless".path;
+        };
+        tranquil-pds = {
+          name = "Tranquil PDS";
+          callbackURLs = [ "https://tranquil.${constants.domain}/oauth/sso/callback" ];
+          launchURL = "https://tranquil.${constants.domain}";
+          secretFile = config.sops.secrets."oidc/clientSecrets/tranquil-pds".path;
+        };
+        vaultwarden = {
+          name = "Vaultwarden";
+          callbackURLs = [ "https://vaultwarden.ts.${constants.domain}/identity/connect/oidc-signin" ];
+          launchURL = "https://vaultwarden.ts.${constants.domain}";
+          secretFile = config.sops.secrets."oidc/clientSecrets/vaultwarden".path;
+        };
+      };
+    };
     postgresql.enable = true;
     radicale.enable = true;
     reverse-proxy = {

@@ -66,6 +66,12 @@ let
           type = lib.types.str;
           default = "60s";
         };
+
+        extraConfig = lib.mkOption {
+          type = lib.types.lines;
+          default = "";
+          description = "Additional nginx directives appended inside location \"/\".";
+        };
       };
     }
   );
@@ -191,6 +197,7 @@ in
                 proxy_send_timeout ${proxy.timeout};
                 proxy_ssl_server_name on;
                 send_timeout ${proxy.timeout};
+                ${lib.optionalString (proxy.extraConfig != "") proxy.extraConfig}
               '';
             };
           };
