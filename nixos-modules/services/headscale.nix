@@ -10,7 +10,7 @@
 }:
 let
   cfg = config.sebastianrasor.headscale;
-  oidcIssuer = "https://authentik.${constants.domain}/application/o/headscale/";
+  oidcIssuer = "https://${constants.authDomain}";
   carbonProxyDomains = lib.pipe config.sebastianrasor.reverse-proxy.proxies [
     builtins.attrValues
     (lib.concatMap (p: [ p.domain ] ++ p.aliases))
@@ -41,16 +41,16 @@ in
     };
     systemd.services.headscale = {
       after = [
-        "authentik.service"
+        "pocket-id.service"
         "nginx.service"
       ];
       # Bypass cgo/nss-resolve so Go resolves local /etc/hosts entries (such as
-      # authentik.<domain>) directly via files,dns without stalling on
+      # ${constants.authDomain}) directly via files,dns without stalling on
       # systemd-resolved during networkd/tailscaled transitions.
       environment.GODEBUG = "netdns=go";
       preStart = lib.mkIf config.sebastianrasor.secrets.enable ''
-        url=${lib.escapeShellArg "${oidcIssuer}.well-known/openid-configuration"}
-        resolve=${lib.escapeShellArg "authentik.${constants.domain}:443:127.0.0.1,::1"}
+        url=${lib.escapeShellArg "${oidcIssuer}/.well-known/openid-configuration"}
+        resolve=${lib.escapeShellArg "${constants.authDomain}:443:127.0.0.1,::1"}
         deadline=$((SECONDS + 15))
         while ((SECONDS < deadline)); do
           if ${lib.getExe pkgs.curl} --silent --fail --connect-timeout 2 --max-time 4 --resolve "$resolve" --output /dev/null "$url"; then
@@ -70,11 +70,11 @@ in
         server_url = "https://headscale.${constants.domain}";
         oidc = lib.mkIf config.sebastianrasor.secrets.enable {
           issuer = oidcIssuer;
-          client_id = "t5tdQYkn2zReh1DCHhTwMNiZnSIq5nvLMjsT13nQ";
+          client_id = "headscale";
           client_secret_path = config.sops.secrets."oidc/clientSecrets/headscale".path;
           # Existing tailnet nodes authenticate via Noise keys; do not crash the
           # control plane / embedded DERP relay (or trigger a carbon rollback) if
-          # Authentik OIDC discovery is transiently unavailable during switch/boot.
+          # Pocket ID OIDC discovery is transiently unavailable during switch/boot.
           only_start_if_oidc_is_available = false;
         };
         derp.urls = [ ];

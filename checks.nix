@@ -772,6 +772,11 @@ let
     assert carbonCfg.services.tranquil-pds.settings.sso.oidc.client_id == "tranquil-pds";
     assert carbonCfg.services.vaultwarden.config.SSO_AUTHORITY == "https://id.rasor.app";
     assert carbonCfg.services.vaultwarden.config.SSO_CLIENT_ID == "vaultwarden";
+    assert carbonCfg.services.headscale.settings.oidc.issuer == "https://id.rasor.app";
+    assert carbonCfg.services.headscale.settings.oidc.client_id == "headscale";
+    assert lib.hasInfix "https://id.rasor.app/.well-known/openid-configuration"
+      carbonCfg.systemd.services.headscale.preStart;
+    assert lib.hasInfix "id.rasor.app:443:127.0.0.1,::1" carbonCfg.systemd.services.headscale.preStart;
     pkgs.runCommand "check-pocket-id-eval"
       {
         nativeBuildInputs = [ pkgs.python3 ];
