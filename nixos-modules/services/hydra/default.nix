@@ -276,6 +276,22 @@ in
                 hydra-admins = restart-jobs
               </role_mapping>
             </provider>
+            <provider pocket-id>
+              display_name = "Pocket ID"
+              discovery_url = "https://${constants.authDomain}/.well-known/openid-configuration"
+              client_id = "hydra"
+              client_secret_file = "${config.sops.secrets."oidc/clientSecrets/hydra".path}"
+              extra_scopes = "groups"
+              role_claim = "groups"
+              <role_mapping>
+                hydra-admins = admin
+                hydra-admins = bump-to-front
+                hydra-admins = cancel-build
+                hydra-admins = create-projects
+                hydra-admins = eval-jobset
+                hydra-admins = restart-jobs
+              </role_mapping>
+            </provider>
           </oidc>
           <githubstatus>
             jobs = nix-config:(main|pr-.*):required
@@ -374,6 +390,7 @@ in
         };
         hydra-server.after = [
           "authentik.service"
+          "pocket-id.service"
           "nginx.service"
         ];
         hydra-notify.after = lib.mkIf irohServerActive [ "deploy-server.service" ];

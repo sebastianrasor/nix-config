@@ -745,6 +745,25 @@ let
     assert carbonCfg.systemd.services.pocket-id-provision.serviceConfig.IPAddressDeny == "any";
     assert carbonCfg.systemd.services.pocket-id-provision.serviceConfig.IPAddressAllow == "localhost";
     assert carbonCfg.systemd.services.pocket-id-provision.serviceConfig.MemoryDenyWriteExecute == true;
+    assert carbonCfg.sebastianrasor.pocket-id.clients ? actual;
+    assert carbonCfg.sebastianrasor.pocket-id.clients ? homebox;
+    assert carbonCfg.services.actual.settings.openId.discoveryURL == "https://id.rasor.app";
+    assert
+      carbonCfg.systemd.services.actual.environment.ACTUAL_OPENID_CLIENT_SECRET_FILE
+      == "%d/oidc-client-secret";
+    assert lib.any (lib.hasPrefix "oidc-client-secret:")
+      carbonCfg.systemd.services.actual.serviceConfig.LoadCredential;
+    assert carbonCfg.services.homebox.settings.HBOX_OIDC_ISSUER_URL == "https://id.rasor.app";
+    assert carbonCfg.services.homebox.secrets ? HBOX_AUTH_API_KEY_PEPPER;
+    assert carbonCfg.services.homebox.secrets ? HBOX_OIDC_CLIENT_SECRET;
+    assert lib.hasInfix "<provider pocket-id>" carbonCfg.services.hydra.extraConfig;
+    assert
+      carbonCfg.services.paperless.settings.PAPERLESS_LOGOUT_REDIRECT_URL
+      == "https://id.rasor.app/api/oidc/end-session";
+    assert lib.hasInfix "https://id.rasor.app/.well-known/openid-configuration"
+      carbonCfg.sops.templates."paperless.env".content;
+    assert lib.hasInfix ''"email_authentication":true''
+      carbonCfg.sops.templates."paperless.env".content;
     pkgs.runCommand "check-pocket-id-eval"
       {
         nativeBuildInputs = [ pkgs.python3 ];

@@ -1,5 +1,6 @@
 rec {
   domain = "rasor.us";
+  authDomain = "id.rasor.app";
   binaryCachePublicKey = "cache.ts.${domain}-1:f2inISwhx2bWqv3HkEjsZw6VXJpKGxKqzTAqRl6rJWc=";
   gpgKey = builtins.toFile "0xE346A2A083D90F7D.asc" ''
     -----BEGIN PGP PUBLIC KEY BLOCK-----

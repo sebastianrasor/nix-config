@@ -1,4 +1,4 @@
-_:
+{ constants, ... }:
 {
   config,
   lib,
@@ -235,7 +235,7 @@ in
 
     domain = lib.mkOption {
       type = lib.types.str;
-      default = "id.rasor.app";
+      default = constants.authDomain;
     };
 
     port = lib.mkOption {

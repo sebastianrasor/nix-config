@@ -23,9 +23,14 @@ in
         PAPERLESS_APPS = "allauth.socialaccount.providers.openid_connect";
         PAPERLESS_AUTO_LOGIN = true;
         PAPERLESS_AUTO_CREATE = true;
-        PAPERLESS_LOGOUT_REDIRECT_URL = "https://authentik.${constants.domain}/application/o/paperless/end-session/";
+        PAPERLESS_LOGOUT_REDIRECT_URL = "https://${constants.authDomain}/api/oidc/end-session";
       };
     };
+
+    systemd.services.paperless-web.after = [
+      "pocket-id.service"
+      "nginx.service"
+    ];
 
     sops = {
       secrets."oidc/clientSecrets/paperless" = { };
@@ -35,14 +40,14 @@ in
             "openid_connect" = {
               "APPS" = [
                 {
-                  "provider_id" = "authentik";
-                  "name" = "authentik";
-                  "client_id" = "mEHjbCfj26egw2cZ1IJPQs9coBJbOCYw0j7hDPOd";
+                  "provider_id" = "pocket-id";
+                  "name" = "Pocket ID";
+                  "client_id" = "paperless";
                   "secret" = config.sops.placeholder."oidc/clientSecrets/paperless";
                   "settings" = {
-                    "server_url" =
-                      "https://authentik.${constants.domain}/application/o/paperless/.well-known/openid-configuration";
+                    "server_url" = "https://${constants.authDomain}/.well-known/openid-configuration";
                     "claims"."username" = "email";
+                    "email_authentication" = true;
                   };
                 }
               ];

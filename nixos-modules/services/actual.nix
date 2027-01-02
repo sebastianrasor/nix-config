@@ -1,4 +1,4 @@
-_:
+{ constants, ... }:
 {
   config,
   lib,
@@ -19,8 +19,28 @@ in
         hostname = "127.0.0.1";
         loginMethod = "openid";
         allowedLoginMethods = [ "openid" ];
+        enforceOpenId = true;
+        openId = {
+          discoveryURL = "https://${constants.authDomain}";
+          client_id = "actual";
+          server_hostname = "https://actual.ts.${constants.domain}";
+          authMethod = "openid";
+        };
         port = 5006;
       };
+    };
+
+    sops.secrets."oidc/clientSecrets/actual" = { };
+
+    systemd.services.actual = {
+      after = [
+        "pocket-id.service"
+        "nginx.service"
+      ];
+      environment.ACTUAL_OPENID_CLIENT_SECRET_FILE = "%d/oidc-client-secret";
+      serviceConfig.LoadCredential = [
+        "oidc-client-secret:${config.sops.secrets."oidc/clientSecrets/actual".path}"
+      ];
     };
 
     sebastianrasor = {

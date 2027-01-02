@@ -111,10 +111,24 @@
         members = [ "sebastian" ];
       };
       clients = {
+        actual = {
+          name = "Actual Budget";
+          callbackURLs = [ "https://actual.ts.${constants.domain}/openid/callback" ];
+          launchURL = "https://actual.ts.${constants.domain}";
+          pkceEnabled = true;
+          secretFile = config.sops.secrets."oidc/clientSecrets/actual".path;
+        };
         headscale = {
           name = "Headscale";
           callbackURLs = [ "https://headscale.${constants.domain}/oidc/callback" ];
           secretFile = config.sops.secrets."oidc/clientSecrets/headscale".path;
+        };
+        homebox = {
+          name = "Homebox";
+          callbackURLs = [ "https://homebox.ts.${constants.domain}/api/v1/users/login/oidc/callback" ];
+          launchURL = "https://homebox.ts.${constants.domain}";
+          pkceEnabled = true;
+          secretFile = config.sops.secrets."oidc/clientSecrets/homebox".path;
         };
         hydra = {
           name = "Hydra";
