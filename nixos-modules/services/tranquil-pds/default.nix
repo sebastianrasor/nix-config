@@ -39,7 +39,7 @@ in
           server = {
             hostname = "tranquil.${constants.domain}";
             port = 3002;
-            # Required for loopback hairpin fetches to authentik.${constants.domain} (OIDC discovery)
+            # Required for loopback hairpin fetches to ${constants.authDomain} (OIDC discovery)
             # and ${constants.domain} (did:web), which reverse-proxy maps to 127.0.0.1/::1.
             # Systemd IPAddressDeny cannot filter loopback by port without also breaking nginx -> :3002.
             allow_private_fetch = true;
@@ -48,9 +48,9 @@ in
           };
           database.max_connections = 20;
           sso.oidc = {
-            client_id = "sFglPtSStjbfjQMtxFXH4N3K5pcGEnNrqPyjt8OP";
-            display_name = "authentik";
-            issuer = "https://authentik.${constants.domain}/application/o/tranquil-pds/";
+            client_id = "tranquil-pds";
+            display_name = "Pocket ID";
+            issuer = "https://${constants.authDomain}";
           };
         };
       };
@@ -58,7 +58,7 @@ in
 
     systemd.services.tranquil-pds = {
       after = [
-        "authentik.service"
+        "pocket-id.service"
         "nginx.service"
       ];
       unitConfig.RequiresMountsFor = [ config.services.tranquil-pds.dataDir ];

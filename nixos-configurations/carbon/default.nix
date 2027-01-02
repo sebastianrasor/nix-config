@@ -137,6 +137,18 @@
           launchURL = "https://hydra.ts.${constants.domain}";
           secretFile = config.sops.secrets."oidc/clientSecrets/hydra".path;
         };
+        immich = {
+          name = "Immich";
+          callbackURLs = [
+            "https://immich.ts.${constants.domain}/auth/login"
+            "https://immich.ts.${constants.domain}/user-settings"
+            "app.immich:///oauth-callback"
+          ];
+          logoutCallbackURLs = [ "https://immich.ts.${constants.domain}/" ];
+          launchURL = "https://immich.ts.${constants.domain}";
+          pkceEnabled = true;
+          secretFile = config.sops.secrets."oidc/clientSecrets/immich".path;
+        };
         paperless = {
           name = "Paperless-ngx";
           callbackURLs = [
@@ -157,6 +169,7 @@
           name = "Vaultwarden";
           callbackURLs = [ "https://vaultwarden.ts.${constants.domain}/identity/connect/oidc-signin" ];
           launchURL = "https://vaultwarden.ts.${constants.domain}";
+          pkceEnabled = true;
           secretFile = config.sops.secrets."oidc/clientSecrets/vaultwarden".path;
         };
       };

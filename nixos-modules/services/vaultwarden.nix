@@ -20,14 +20,19 @@ in
         ROCKET_PORT = 8222;
         SSO_ENABLED = true;
         SSO_ONLY = true;
-        SSO_AUTHORITY = "https://authentik.${constants.domain}/application/o/vaultwarden/";
+        SSO_AUTHORITY = "https://${constants.authDomain}";
         SSO_SCOPES = "profile email offline_access";
-        SSO_CLIENT_ID = "6CajPGwvVDreu3HQZvepITXdxFGGAxJK3ltaHuNJ";
+        SSO_CLIENT_ID = "vaultwarden";
       };
       configurePostgres = true;
       domain = "vaultwarden.ts.${constants.domain}";
       environmentFile = config.sops.templates."vaultwarden.env".path;
     };
+
+    systemd.services.vaultwarden.after = [
+      "pocket-id.service"
+      "nginx.service"
+    ];
 
     sops = {
       secrets = {

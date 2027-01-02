@@ -19,6 +19,16 @@ in
         enable = true;
 
         mediaLocation = "/srv/immich";
+        settings.oauth = {
+          enabled = true;
+          issuerUrl = "https://${constants.authDomain}";
+          clientId = "immich";
+          clientSecret._secret = config.sops.secrets."oidc/clientSecrets/immich".path;
+          scope = "openid email profile";
+          buttonText = "Login with Pocket ID";
+          autoRegister = true;
+          autoLaunch = false;
+        };
       };
 
       immich-public-proxy = {
@@ -100,13 +110,21 @@ in
       "/srv/immich/thumbs"
     ];
 
-    systemd.services.immich-server.unitConfig.RequiresMountsFor = [
-      "/srv/immich/backups"
-      "/srv/immich/encoded-video"
-      "/srv/immich/library"
-      "/srv/immich/profile"
-      "/srv/immich/thumbs"
-      "/srv/immich/upload"
-    ];
+    sops.secrets."oidc/clientSecrets/immich" = { };
+
+    systemd.services.immich-server = {
+      after = [
+        "pocket-id.service"
+        "nginx.service"
+      ];
+      unitConfig.RequiresMountsFor = [
+        "/srv/immich/backups"
+        "/srv/immich/encoded-video"
+        "/srv/immich/library"
+        "/srv/immich/profile"
+        "/srv/immich/thumbs"
+        "/srv/immich/upload"
+      ];
+    };
   };
 }

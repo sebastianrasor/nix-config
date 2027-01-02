@@ -764,6 +764,14 @@ let
       carbonCfg.sops.templates."paperless.env".content;
     assert lib.hasInfix ''"email_authentication":true''
       carbonCfg.sops.templates."paperless.env".content;
+    assert carbonCfg.sebastianrasor.pocket-id.clients ? immich;
+    assert carbonCfg.services.immich.settings.oauth.enabled == true;
+    assert carbonCfg.services.immich.settings.oauth.issuerUrl == "https://id.rasor.app";
+    assert !carbonCfg.services.immich.ignoreDBConfig;
+    assert carbonCfg.services.tranquil-pds.settings.sso.oidc.issuer == "https://id.rasor.app";
+    assert carbonCfg.services.tranquil-pds.settings.sso.oidc.client_id == "tranquil-pds";
+    assert carbonCfg.services.vaultwarden.config.SSO_AUTHORITY == "https://id.rasor.app";
+    assert carbonCfg.services.vaultwarden.config.SSO_CLIENT_ID == "vaultwarden";
     pkgs.runCommand "check-pocket-id-eval"
       {
         nativeBuildInputs = [ pkgs.python3 ];
