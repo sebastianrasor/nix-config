@@ -768,6 +768,9 @@ let
     assert carbonCfg.sebastianrasor.pocket-id.clients ? immich;
     assert carbonCfg.services.immich.settings.oauth.enabled == true;
     assert carbonCfg.services.immich.settings.oauth.issuerUrl == "https://id.rasor.app";
+    assert carbonCfg.services.immich.settings.oauth.signingAlgorithm == "RS256";
+    assert carbonCfg.services.immich.settings.oauth.profileSigningAlgorithm == "none";
+    assert carbonCfg.services.immich.settings.oauth.tokenEndpointAuthMethod == "client_secret_post";
     assert !carbonCfg.services.immich.ignoreDBConfig;
     assert carbonCfg.services.tranquil-pds.settings.sso.oidc.issuer == "https://id.rasor.app";
     assert carbonCfg.services.tranquil-pds.settings.sso.oidc.client_id == "tranquil-pds";

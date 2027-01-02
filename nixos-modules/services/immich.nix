@@ -25,9 +25,15 @@ in
           clientId = "immich";
           clientSecret._secret = config.sops.secrets."oidc/clientSecrets/immich".path;
           scope = "openid email profile";
+          signingAlgorithm = "RS256";
+          profileSigningAlgorithm = "none";
+          tokenEndpointAuthMethod = "client_secret_post";
+          endSessionEndpoint = "";
           buttonText = "Login with Pocket ID";
           autoRegister = true;
           autoLaunch = false;
+          mobileOverrideEnabled = false;
+          mobileRedirectUri = "";
         };
       };
 
