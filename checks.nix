@@ -757,6 +757,7 @@ let
     assert carbonCfg.services.homebox.secrets ? HBOX_AUTH_API_KEY_PEPPER;
     assert carbonCfg.services.homebox.secrets ? HBOX_OIDC_CLIENT_SECRET;
     assert lib.hasInfix "<provider pocket-id>" carbonCfg.services.hydra.extraConfig;
+    assert lib.hasInfix "require_nbf = 0" carbonCfg.services.hydra.extraConfig;
     assert
       carbonCfg.services.paperless.settings.PAPERLESS_LOGOUT_REDIRECT_URL
       == "https://id.rasor.app/api/oidc/end-session";

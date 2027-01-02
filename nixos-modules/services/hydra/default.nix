@@ -281,6 +281,7 @@ in
               discovery_url = "https://${constants.authDomain}/.well-known/openid-configuration"
               client_id = "hydra"
               client_secret_file = "${config.sops.secrets."oidc/clientSecrets/hydra".path}"
+              require_nbf = 0
               extra_scopes = "groups"
               role_claim = "groups"
               <role_mapping>
