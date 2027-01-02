@@ -746,35 +746,45 @@ let
     assert carbonCfg.sebastianrasor.pocket-id.clients ? actual;
     assert carbonCfg.sebastianrasor.pocket-id.clients ? homebox;
     assert carbonCfg.services.actual.settings.openId.discoveryURL == "https://id.rasor.app";
+    assert carbonCfg.services.actual.settings.enforceOpenId == true;
+    assert carbonCfg.services.actual.settings.allowedLoginMethods == [ "openid" ];
     assert
       carbonCfg.systemd.services.actual.environment.ACTUAL_OPENID_CLIENT_SECRET_FILE
       == "%d/oidc-client-secret";
     assert lib.any (lib.hasPrefix "oidc-client-secret:")
       carbonCfg.systemd.services.actual.serviceConfig.LoadCredential;
     assert carbonCfg.services.homebox.settings.HBOX_OIDC_ISSUER_URL == "https://id.rasor.app";
+    assert carbonCfg.services.homebox.settings.HBOX_OIDC_AUTO_REDIRECT == "true";
+    assert carbonCfg.services.homebox.settings.HBOX_OPTIONS_ALLOW_LOCAL_LOGIN == "false";
     assert carbonCfg.services.homebox.secrets ? HBOX_AUTH_API_KEY_PEPPER;
     assert carbonCfg.services.homebox.secrets ? HBOX_OIDC_CLIENT_SECRET;
     assert lib.hasInfix "<provider pocket-id>" carbonCfg.services.hydra.extraConfig;
     assert !(lib.hasInfix "<provider authentik>" carbonCfg.services.hydra.extraConfig);
+    assert lib.hasInfix "local_auth_enabled = 0" carbonCfg.services.hydra.extraConfig;
     assert lib.hasInfix "require_nbf = 0" carbonCfg.services.hydra.extraConfig;
     assert
       carbonCfg.services.paperless.settings.PAPERLESS_LOGOUT_REDIRECT_URL
       == "https://id.rasor.app/api/oidc/end-session";
+    assert carbonCfg.services.paperless.settings.PAPERLESS_DISABLE_REGULAR_LOGIN == true;
+    assert carbonCfg.services.paperless.settings.PAPERLESS_REDIRECT_LOGIN_TO_SSO == true;
     assert lib.hasInfix "https://id.rasor.app/.well-known/openid-configuration"
       carbonCfg.sops.templates."paperless.env".content;
     assert lib.hasInfix ''"email_authentication":true''
       carbonCfg.sops.templates."paperless.env".content;
     assert carbonCfg.sebastianrasor.pocket-id.clients ? immich;
     assert carbonCfg.services.immich.settings.oauth.enabled == true;
+    assert carbonCfg.services.immich.settings.oauth.autoLaunch == true;
     assert carbonCfg.services.immich.settings.oauth.issuerUrl == "https://id.rasor.app";
     assert carbonCfg.services.immich.settings.oauth.signingAlgorithm == "RS256";
     assert carbonCfg.services.immich.settings.oauth.profileSigningAlgorithm == "none";
     assert carbonCfg.services.immich.settings.oauth.tokenEndpointAuthMethod == "client_secret_post";
+    assert carbonCfg.services.immich.settings.passwordLogin.enabled == false;
     assert !carbonCfg.services.immich.ignoreDBConfig;
     assert carbonCfg.services.tranquil-pds.settings.sso.oidc.issuer == "https://id.rasor.app";
     assert carbonCfg.services.tranquil-pds.settings.sso.oidc.client_id == "tranquil-pds";
     assert carbonCfg.services.vaultwarden.config.SSO_AUTHORITY == "https://id.rasor.app";
     assert carbonCfg.services.vaultwarden.config.SSO_CLIENT_ID == "vaultwarden";
+    assert carbonCfg.services.vaultwarden.config.SSO_ONLY == true;
     assert carbonCfg.services.headscale.settings.oidc.issuer == "https://id.rasor.app";
     assert carbonCfg.services.headscale.settings.oidc.client_id == "headscale";
     assert lib.hasInfix "https://id.rasor.app/.well-known/openid-configuration"
